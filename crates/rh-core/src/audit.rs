@@ -206,6 +206,8 @@ pub fn list_audit_items(conn: &Connection, month_id: Option<&str>) -> RhResult<V
     Ok(items)
 }
 
+type AuditMetaRow = Option<(String, Option<String>, Option<String>, Option<String>)>;
+
 pub fn update_audit_status(
     conn: &mut Connection,
     actor: &UserAccount,
@@ -226,7 +228,7 @@ pub fn update_audit_status(
     let tx = conn.transaction()?;
     let now = Utc::now().to_rfc3339();
     for id in ids {
-        let row: Option<(String, Option<String>, Option<String>, Option<String>)> = tx
+        let row: AuditMetaRow = tx
             .query_row(
                 "SELECT month_id, worker_id, field_key, suggested_value
                  FROM audit_items WHERE id = ?1",

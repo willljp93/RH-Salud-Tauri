@@ -1015,7 +1015,7 @@ pub fn export_months_with_schema_to_xlsx(
                 .write_string_with_format(
                     row_cursor,
                     0,
-                    &format!("TOTAL GENERAL ({} plazas)", workers.len()),
+                    format!("TOTAL GENERAL ({} plazas)", workers.len()),
                     &total_label_fmt,
                 )
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
