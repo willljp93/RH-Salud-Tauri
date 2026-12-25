@@ -1,11 +1,18 @@
 # Changelog
 
+## 0.1.2 — 2026-12-25
+
+### Corregido (CI run #2)
+- Eliminado el paso `oven-sh/setup-bun` de `.github/workflows/windows-ci.yml` (el SHA `0c5077e5...` no pudo resolverse en GitHub Actions).
+- Frontend y build Tauri en CI ahora usan exclusivamente `actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af` (el SHA verificado en run #1, sin `cache: npm`), con `npm install --no-audit --no-fund`, `npm run lint`, `npm run build` y `npx --yes @tauri-apps/cli@2 build -- --locked`. Ningún paso depende ya de `bun`.
+- Verificados en fuentes públicas los 4 SHAs restantes del workflow: `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (`v4.2.2`), `actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af` (`v4.1.0`), `dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9` y `actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882` (`v4.4.3`).
+
 ## 0.1.1 — 2026-12-25
 
 ### Corregido (CI Windows)
-- Workflow `.github/workflows/windows-ci.yml`: eliminado `cache: npm` en `actions/setup-node` (el repositorio usa `bun.lock`, no `package-lock.json`), añadido `oven-sh/setup-bun` fijado por SHA real e instalación coherente mediante `bun install --frozen-lockfile`, `bun run lint` y `bun run build`.
+- Workflow `.github/workflows/windows-ci.yml`: eliminado `cache: npm` en `actions/setup-node` (el repositorio usa `bun.lock`, no `package-lock.json`), añadido `oven-sh/setup-bun` fijado por SHA real e instalación coherente mediante `bun install --frozen-lockfile`, `bun run lint` y `bun run build` (sustituido en `0.1.2` por `npm install --no-audit --no-fund` sin `setup-bun`).
 - `Cargo.lock`: añadido paso `Ensure Cargo.lock exists` en PowerShell para ejecutar `cargo generate-lockfile` solo si falta el archivo antes de `clippy`/`test`/`build`, manteniendo `--locked` después.
-- Build Tauri en CI: invocado con `bunx @tauri-apps/cli@2 build -- --locked` (el CLI no figura en `package.json`).
+- Build Tauri en CI: invocado con `bunx @tauri-apps/cli@2 build -- --locked` (el CLI no figura en `package.json`; sustituido en `0.1.2` por `npx --yes @tauri-apps/cli@2 build -- --locked`).
 - `crates/rh-core/src/excel.rs` y `src-tauri/src/lib.rs`: delegada la lectura `.xlsx` a `rh_core::excel::read_sheet_for_import` (eliminando uso directo de `calamine` sin declarar en `src-tauri/Cargo.toml`), reemplazada transacción `unchecked_transaction()` por `transaction()`, corregidos tipos `f64` en `set_column_width` y eliminados paréntesis redundantes (`unused_parens`) en `detect_month_from_sheet_name`.
 - `crates/rh-core/src/db.rs`: reemplazadas tuplas extensas de columnas base por `struct BaseColumnSeed<'a>` para cumplir `clippy::type_complexity` bajo `-D warnings`.
 - Ajustes de formato (`rustfmt`) en `crates/rh-core/src/audit.rs`, `db.rs`, `excel.rs`, `tests.rs` y `src-tauri/src/lib.rs`.
