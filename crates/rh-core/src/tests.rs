@@ -644,7 +644,7 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
         p2.fields.get("f_bool").and_then(|v| v.as_bool()),
         Some(false)
     );
-    assert!(p2.fields.get("f_date").is_none());
+    assert!(!p2.fields.contains_key("f_date"));
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
