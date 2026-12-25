@@ -568,6 +568,14 @@ pub fn parse_sheet_rows_with_schema(
     parse_sheet_rows_positional(month_id, rows, overrides)
 }
 
+fn cell_at<'a>(
+    header_map: &HashMap<String, usize>,
+    row: &'a [Data],
+    key: &str,
+) -> Option<&'a Data> {
+    header_map.get(key).map(|&c| row.get(c).unwrap_or(&Data::Empty))
+}
+
 fn parse_sheet_rows_by_headers(
     month_id: &str,
     rows: &[Vec<Data>],
@@ -586,24 +594,14 @@ fn parse_sheet_rows_by_headers(
     let mut seen_slots: HashSet<(String, String)> = HashSet::new();
     let now = Utc::now().to_rfc3339();
 
-    let get_opt = |row: &[Data], key: &str| -> Option<&Data> {
-        header_map
-            .get(key)
-            .map(|&c| row.get(c).unwrap_or(&Data::Empty))
-    };
-
     for (idx, row) in rows.iter().enumerate().skip(2) {
-        let col_a = get_opt(row, "nombre").map(cell_to_text).unwrap_or_default();
-        let col_b = get_opt(row, "categoria")
-            .map(cell_to_text)
-            .unwrap_or_default();
-        let col_c = get_opt(row, "grupo").map(cell_to_text).unwrap_or_default();
-        let col_d_cell = get_opt(row, "ci").unwrap_or(&Data::Empty);
+        let col_a = cell_at(header_map, row, "nombre").map(cell_to_text).unwrap_or_default();
+        let col_b = cell_at(header_map, row, "categoria").map(cell_to_text).unwrap_or_default();
+        let col_c = cell_at(header_map, row, "grupo").map(cell_to_text).unwrap_or_default();
+        let col_d_cell = cell_at(header_map, row, "ci").unwrap_or(&Data::Empty);
         let col_d_text = cell_to_text(col_d_cell);
-        let col_e = get_opt(row, "cargo").map(cell_to_text).unwrap_or_default();
-        let col_f = get_opt(row, "sal_escala")
-            .map(cell_to_text)
-            .unwrap_or_default();
+        let col_e = cell_at(header_map, row, "cargo").map(cell_to_text).unwrap_or_default();
+        let col_f = cell_at(header_map, row, "sal_escala").map(cell_to_text).unwrap_or_default();
 
         if col_a.is_empty() && col_b.is_empty() && col_d_text.is_empty() && col_e.is_empty() {
             continue;
@@ -782,9 +780,9 @@ fn parse_sheet_rows_by_headers(
             }
         }
 
-        let excel_total_cents = get_opt(row, "total_calculado").and_then(|cell| match cell {
+        let excel_total_cents = cell_at(header_map, row, "total_calculado").and_then(|c| match c {
             Data::Empty => None,
-            _ => parse_money_cell(cell).ok(),
+            _ => parse_money_cell(c).ok(),
         });
         if let Some(et) = excel_total_cents {
             total_excel = total_excel + et;
@@ -812,15 +810,15 @@ fn parse_sheet_rows_by_headers(
         }
 
         total_calc = total_calc + row_calc;
-        let estamento = get_opt(row, "estamento")
+        let estamento = cell_at(header_map, row, "estamento")
             .map(cell_to_text)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| current_estamento.clone());
-        let vinculo = get_opt(row, "vinculo")
+        let vinculo = cell_at(header_map, row, "vinculo")
             .map(cell_to_text)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| current_vinculo.clone());
-        let plaza_raw = get_opt(row, "plaza")
+        let plaza_raw = cell_at(header_map, row, "plaza")
             .map(cell_to_text)
             .filter(|s| !s.is_empty());
         let mut plaza = plaza_raw.unwrap_or_else(|| {
@@ -851,10 +849,10 @@ fn parse_sheet_rows_by_headers(
             }
         }
 
-        let plaza_ocupada = get_opt(row, "__plaza_ocupada")
+        let plaza_ocupada = cell_at(header_map, row, "__plaza_ocupada")
             .and_then(|c| parse_bool_cell(c).ok().flatten())
             .unwrap_or(!col_d_text.is_empty());
-        let en_mision = get_opt(row, "__en_mision")
+        let en_mision = cell_at(header_map, row, "__en_mision")
             .and_then(|c| parse_bool_cell(c).ok().flatten())
             .unwrap_or_else(|| {
                 vinculo.to_lowercase().contains("misión") || col_e.to_lowercase().contains("misión")

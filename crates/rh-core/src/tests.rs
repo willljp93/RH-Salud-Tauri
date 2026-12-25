@@ -939,7 +939,7 @@ fn backup_restore_roundtrip_and_corrupt_rejection() {
         Some(&bkp.sha256),
     )
     .unwrap();
-    assert!(res.sessions_revoked >= 1);
+    assert!(res.revoked_sessions >= 1);
     let count_after: i64 = conn
         .query_row("SELECT COUNT(*) FROM months", [], |r| r.get(0))
         .unwrap();

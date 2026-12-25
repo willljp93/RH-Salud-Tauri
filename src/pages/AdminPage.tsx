@@ -1383,7 +1383,7 @@ export function AdminPage() {
                     pushBanner({
                       intent: 'success',
                       title: 'Base de datos restaurada',
-                      body: `Restaurado desde ${res.restoredFrom}. Respaldo previo: ${res.safetyBackupPath}. Inicie sesión nuevamente.`,
+                      body: `Restaurado desde ${res.restoredFromPath}. Respaldo previo: ${res.safetyBackup.path}. Inicie sesión nuevamente.`,
                     });
                   } catch (err) {
                     pushBanner({

@@ -318,11 +318,11 @@ export interface BackupInfo {
 }
 
 export interface RestoreBackupResult {
-  restoredFrom: string;
-  safetyBackupPath: string;
+  restoredFromPath: string;
   restoredSha256: string;
+  safetyBackup: BackupInfo;
   verifiedTables: string;
-  sessionsRevoked: number;
+  revokedSessions: number;
 }
 
 export interface ImportSheetPreview {

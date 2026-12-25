@@ -619,7 +619,7 @@ fn cmd_restore_backup(
     .map_err(map_err)?;
     let detail = format!(
         "Restaurado respaldo '{}' (previo: '{}', {} sesiones revocadas).",
-        res.restored_from, res.safety_backup_path, res.sessions_revoked
+        res.restored_from_path, res.safety_backup.path, res.revoked_sessions
     );
     let _ = record_auth_audit(
         &conn,
