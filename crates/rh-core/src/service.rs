@@ -1144,10 +1144,8 @@ fn validate_and_normalize_dynamic_fields(
                             "si" | "sí" | "true" | "1" | "x" => true,
                             "no" | "false" | "0" => false,
                             _ => {
-                                let msg = format!(
-                                    "Valor booleano inválido en '{}': '{s}'.",
-                                    col.label
-                                );
+                                let msg =
+                                    format!("Valor booleano inválido en '{}': '{s}'.", col.label);
                                 return Err(RhError::Validation(msg));
                             }
                         }

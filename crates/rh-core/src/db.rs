@@ -1281,14 +1281,10 @@ fn validate_standalone_backup(
         return Err(RhError::BackupFailed(msg.into()));
     }
     let actual_sha = sha256_hex(&bytes);
-    if let Some(exp) = expected_sha256
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
         if !actual_sha.eq_ignore_ascii_case(exp) {
-            let msg = format!(
-                "El hash SHA-256 no coincide (esperado: {exp}, obtenido: {actual_sha})."
-            );
+            let msg =
+                format!("El hash SHA-256 no coincide (esperado: {exp}, obtenido: {actual_sha}).");
             return Err(RhError::BackupFailed(msg));
         }
     }
@@ -1425,7 +1421,9 @@ pub fn restore_verified_backup(
 
     if let Err(e) = fs::rename(&tmp_restore, db_path) {
         let _ = fs::remove_file(&tmp_restore);
-        rollback_db_files(db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path);
+        rollback_db_files(
+            db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path,
+        );
         if let Ok(reopened) = open_database(db_path) {
             *conn = reopened;
         }
@@ -1436,7 +1434,9 @@ pub fn restore_verified_backup(
     let reopened = match open_database(db_path) {
         Ok(c) => c,
         Err(err) => {
-            rollback_db_files(db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path);
+            rollback_db_files(
+                db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path,
+            );
             if let Ok(orig) = open_database(db_path) {
                 *conn = orig;
             }

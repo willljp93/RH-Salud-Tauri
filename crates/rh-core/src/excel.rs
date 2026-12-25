@@ -587,7 +587,9 @@ fn parse_sheet_rows_by_headers(
     let now = Utc::now().to_rfc3339();
 
     let get_opt = |row: &[Data], key: &str| -> Option<&Data> {
-        header_map.get(key).map(|&c| row.get(c).unwrap_or(&Data::Empty))
+        header_map
+            .get(key)
+            .map(|&c| row.get(c).unwrap_or(&Data::Empty))
     };
 
     for (idx, row) in rows.iter().enumerate().skip(2) {

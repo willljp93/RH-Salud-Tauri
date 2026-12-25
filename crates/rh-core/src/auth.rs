@@ -325,7 +325,14 @@ pub fn login_session(conn: &Connection, username: &str, password: &str) -> RhRes
     let uname = username.trim().to_lowercase();
     let rate_key = format!("login:{uname}");
     if let Err(err) = check_rate_limit(conn, &rate_key) {
-        let _ = record_auth_audit(conn, "login", &uname, None, false, "Intento durante bloqueo.");
+        let _ = record_auth_audit(
+            conn,
+            "login",
+            &uname,
+            None,
+            false,
+            "Intento durante bloqueo.",
+        );
         return Err(err);
     }
 
@@ -638,8 +645,7 @@ pub fn reset_password_with_recovery_code(
             false,
             "Código de recuperación incorrecto.",
         );
-        if let Ok(Some(secs)) =
-            register_rate_failure(conn, &rate_key, "recover", &uname, Some(&id))
+        if let Ok(Some(secs)) = register_rate_failure(conn, &rate_key, "recover", &uname, Some(&id))
         {
             let msg = format!("Demasiados intentos de recuperación. Reintente en {secs} s.");
             return Err(RhError::RateLimited(msg));

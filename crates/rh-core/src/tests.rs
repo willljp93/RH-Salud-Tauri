@@ -537,18 +537,29 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
     let m = create_empty_month(&conn, &admin, "2025-04", "Abril 2025").unwrap();
     let mut w1 = sample_worker("", &m.month_id, "00120545678", "Plantilla", "Plantilla");
     w1.nombre = "María Ñúñez García".into();
-    w1.fields.insert("f_txt".into(), serde_json::json!("Área Clínico-Quirúrgica"));
     w1.fields
-        .insert("f_long".into(), serde_json::json!("Con guardia de sábado y domingo"));
+        .insert("f_txt".into(), serde_json::json!("Área Clínico-Quirúrgica"));
+    w1.fields.insert(
+        "f_long".into(),
+        serde_json::json!("Con guardia de sábado y domingo"),
+    );
     w1.fields.insert("f_int".into(), serde_json::json!(14));
     w1.fields.insert("f_dec".into(), serde_json::json!(12.5));
-    w1.fields.insert("f_date".into(), serde_json::json!("2024-09-15"));
+    w1.fields
+        .insert("f_date".into(), serde_json::json!("2024-09-15"));
     w1.fields.insert("f_bool".into(), serde_json::json!(true));
-    w1.fields.insert("f_ci2".into(), serde_json::json!("01020304056"));
+    w1.fields
+        .insert("f_ci2".into(), serde_json::json!("01020304056"));
     w1.fields.insert("f_mon".into(), serde_json::json!(25_050));
     save_worker(&mut conn, &admin, w1).unwrap();
 
-    let mut w2 = sample_worker("", &m.month_id, "00120545678", "Pluriempleo Noct.", "Pluriempleo");
+    let mut w2 = sample_worker(
+        "",
+        &m.month_id,
+        "00120545678",
+        "Pluriempleo Noct.",
+        "Pluriempleo",
+    );
     w2.nombre = "María Ñúñez García".into();
     w2.plaza_ocupada = false;
     w2.en_mision = true;
@@ -597,13 +608,28 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
     assert_eq!(p1.ci, "00120545678");
     assert!(p1.plaza_ocupada);
     assert!(!p1.en_mision);
-    assert_eq!(p1.fields.get("f_txt").and_then(|v| v.as_str()), Some("Área Clínico-Quirúrgica"));
+    assert_eq!(
+        p1.fields.get("f_txt").and_then(|v| v.as_str()),
+        Some("Área Clínico-Quirúrgica")
+    );
     assert_eq!(p1.fields.get("f_int").and_then(|v| v.as_i64()), Some(14));
     assert_eq!(p1.fields.get("f_dec").and_then(|v| v.as_f64()), Some(12.5));
-    assert_eq!(p1.fields.get("f_date").and_then(|v| v.as_str()), Some("2024-09-15"));
-    assert_eq!(p1.fields.get("f_bool").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(p1.fields.get("f_ci2").and_then(|v| v.as_str()), Some("01020304056"));
-    assert_eq!(p1.fields.get("f_mon").and_then(|v| v.as_i64()), Some(25_050));
+    assert_eq!(
+        p1.fields.get("f_date").and_then(|v| v.as_str()),
+        Some("2024-09-15")
+    );
+    assert_eq!(
+        p1.fields.get("f_bool").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        p1.fields.get("f_ci2").and_then(|v| v.as_str()),
+        Some("01020304056")
+    );
+    assert_eq!(
+        p1.fields.get("f_mon").and_then(|v| v.as_i64()),
+        Some(25_050)
+    );
     assert_eq!(p1.calculated_total_cents.0, 510_050);
 
     let p2 = may
@@ -614,7 +640,10 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
     assert_eq!(p2.ci, "00120545678");
     assert!(!p2.plaza_ocupada);
     assert!(p2.en_mision);
-    assert_eq!(p2.fields.get("f_bool").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        p2.fields.get("f_bool").and_then(|v| v.as_bool()),
+        Some(false)
+    );
     assert!(p2.fields.get("f_date").is_none());
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -684,7 +713,11 @@ fn full_month_subtotals_and_dashboard_filter_consistency() {
         let mut w = sample_worker("", &m.month_id, &ci, "Plantilla", "Plantilla");
         w.nombre = format!("Persona Ficticia {i}");
         w.grupo = if i < 7 { "XV".into() } else { "XII".into() };
-        w.estamento = if i < 7 { "Médicos".into() } else { "Técnicos".into() };
+        w.estamento = if i < 7 {
+            "Médicos".into()
+        } else {
+            "Técnicos".into()
+        };
         save_worker(&mut conn, &admin, w).unwrap();
     }
 
@@ -701,7 +734,11 @@ fn full_month_subtotals_and_dashboard_filter_consistency() {
     .unwrap();
     assert_eq!(page.items.len(), 4);
     assert_eq!(page.total_count, 12);
-    let xv = page.group_summaries.iter().find(|g| g.group_key == "XV").unwrap();
+    let xv = page
+        .group_summaries
+        .iter()
+        .find(|g| g.group_key == "XV")
+        .unwrap();
     assert_eq!(xv.count, 7);
     assert_eq!(xv.total_cents.0, 7 * 485_000);
 
@@ -712,7 +749,11 @@ fn full_month_subtotals_and_dashboard_filter_consistency() {
     let dash = compute_dashboard_summary(&conn, &m.month_id, Some(filter)).unwrap();
     assert_eq!(dash.total_worker_count, 12);
     assert_eq!(dash.worker_count, 7);
-    let nomina = dash.kpis.iter().find(|k| k.widget_id == "kpi-nomina").unwrap();
+    let nomina = dash
+        .kpis
+        .iter()
+        .find(|k| k.widget_id == "kpi-nomina")
+        .unwrap();
     assert_eq!(nomina.value, 7 * 485_000);
 }
 
@@ -752,8 +793,10 @@ fn worker_edit_preserves_untouched_fields_and_validates_types() {
 
     let m = create_empty_month(&conn, &admin, "2025-07", "Julio 2025").unwrap();
     let mut w = sample_worker("", &m.month_id, "88020212345", "Plantilla", "Plantilla");
-    w.fields.insert("f_fecha_eval".into(), serde_json::json!("2025-01-20"));
-    w.fields.insert("antig_anios".into(), serde_json::json!("11"));
+    w.fields
+        .insert("f_fecha_eval".into(), serde_json::json!("2025-01-20"));
+    w.fields
+        .insert("antig_anios".into(), serde_json::json!("11"));
     let saved = save_worker(&mut conn, &admin, w).unwrap();
 
     // Editar omitiendo f_fecha_eval y antig_anios debe preservarlos
@@ -762,13 +805,23 @@ fn worker_edit_preserves_untouched_fields_and_validates_types() {
     edited.fields.remove("f_fecha_eval");
     edited.fields.remove("antig_anios");
     let res = save_worker(&mut conn, &admin, edited).unwrap();
-    assert_eq!(res.fields.get("f_fecha_eval").and_then(|v| v.as_str()), Some("2025-01-20"));
-    assert_eq!(res.fields.get("antig_anios").and_then(|v| v.as_str()), Some("11"));
+    assert_eq!(
+        res.fields.get("f_fecha_eval").and_then(|v| v.as_str()),
+        Some("2025-01-20")
+    );
+    assert_eq!(
+        res.fields.get("antig_anios").and_then(|v| v.as_str()),
+        Some("11")
+    );
 
     // Fecha inválida debe rechazarse
     let mut bad = res.clone();
-    bad.fields.insert("f_fecha_eval".into(), serde_json::json!("32-13-2025"));
-    assert!(matches!(save_worker(&mut conn, &admin, bad), Err(RhError::Validation(_))));
+    bad.fields
+        .insert("f_fecha_eval".into(), serde_json::json!("32-13-2025"));
+    assert!(matches!(
+        save_worker(&mut conn, &admin, bad),
+        Err(RhError::Validation(_))
+    ));
 }
 
 #[test]
@@ -839,8 +892,8 @@ fn catalog_delete_in_use_conflicts_and_honest_audit_batch() {
     assert_eq!(batch.not_applied_count, 1);
 
     // Reaplicar aud-grp ya aplicado debe negarse
-    let batch2 = update_audit_status(&mut conn, &admin, &["aud-grp".into()], AuditStatus::Applied)
-        .unwrap();
+    let batch2 =
+        update_audit_status(&mut conn, &admin, &["aud-grp".into()], AuditStatus::Applied).unwrap();
     assert_eq!(batch2.applied_count, 0);
     assert_eq!(batch2.not_applied_count, 1);
 }
@@ -866,10 +919,13 @@ fn backup_restore_roundtrip_and_corrupt_rejection() {
     let corrupt = tmp_dir.join("bad.sqlite");
     fs::write(&corrupt, b"corrupto").unwrap();
     assert!(restore_verified_backup(&mut conn, &db_path, &corrupt, None).is_err());
-    assert!(
-        restore_verified_backup(&mut conn, &db_path, std::path::Path::new(&bkp.path), Some("0000"))
-            .is_err()
-    );
+    assert!(restore_verified_backup(
+        &mut conn,
+        &db_path,
+        std::path::Path::new(&bkp.path),
+        Some("0000")
+    )
+    .is_err());
     let count_before: i64 = conn
         .query_row("SELECT COUNT(*) FROM months", [], |r| r.get(0))
         .unwrap();
