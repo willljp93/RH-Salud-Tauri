@@ -129,8 +129,8 @@ fn separator_rows_never_become_workers() {
             Data::Float(90010112345.0),
             Data::String("Médico Especialista".into()),
             Data::Int(5000), // F: Sal Escala
-            Data::Int(8),   // G: Antig. años (oculta, no suma)
-            Data::Int(400), // H: Antigüedad
+            Data::Int(8),    // G: Antig. años (oculta, no suma)
+            Data::Int(400),  // H: Antigüedad
             Data::Empty,
             Data::Empty,
             Data::Empty,
