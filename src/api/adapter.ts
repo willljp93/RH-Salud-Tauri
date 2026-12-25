@@ -20,6 +20,8 @@ import {
 import type {
   AdminUserSaveInput,
   AdminUserSaveResult,
+  AuditBatchOutcome,
+  AuditBatchResult,
   AuditItem,
   AuditStatus,
   AuthAuditEntry,
@@ -30,14 +32,17 @@ import type {
   ComparisonMovement,
   ComparisonReport,
   DashboardChartData,
+  DashboardFilter,
   DashboardSummaryResponse,
   DashboardWidget,
   ExportScope,
+  GroupSummary,
   ImportSheetMapping,
   ImportSheetPreview,
   ImportSummary,
   MonthRecord,
   PasswordResetResult,
+  RestoreBackupResult,
   SalaryScale,
   SchemaColumn,
   SessionInfo,
@@ -194,6 +199,65 @@ function computePreviewMetric(widget: DashboardWidget, workers: WorkerRecord[]):
       : Math.round(workers.reduce((acc, w) => acc + getVal(w), 0) / workers.length);
   }
   return 0;
+}
+
+function previewWorkerMatches(w: WorkerRecord, filter?: DashboardFilter | WorkerQuery): boolean {
+  if (!filter) return true;
+  if (filter.plazaOcupada !== undefined && w.plazaOcupada !== filter.plazaOcupada) return false;
+  if (filter.estamentos && filter.estamentos.length > 0 && !filter.estamentos.includes(w.estamento)) return false;
+  if (filter.vinculos && filter.vinculos.length > 0 && !filter.vinculos.includes(w.vinculo)) return false;
+  if (filter.grupos && filter.grupos.length > 0 && !filter.grupos.includes(w.grupo)) return false;
+  if (filter.cargos && filter.cargos.length > 0 && !filter.cargos.includes(w.cargo)) return false;
+  if (filter.plazas && filter.plazas.length > 0 && !filter.plazas.includes(w.plaza)) return false;
+  const q = (filter.search ?? '').trim().toLowerCase();
+  if (q) {
+    const base = `${w.nombre} ${w.ci} ${w.plaza} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo} ${w.categoria}`.toLowerCase();
+    if (base.includes(q)) return true;
+    return Object.values(w.fields).some((val) => {
+      if (val === null || val === undefined) return false;
+      if (typeof val === 'boolean') return (val ? 'si sí true' : 'no false').includes(q);
+      return String(val).toLowerCase().includes(q);
+    });
+  }
+  return true;
+}
+
+function computePreviewGroupSummaries(workers: WorkerRecord[], groupBy: string): GroupSummary[] {
+  if (groupBy === 'none') return [];
+  const map = new Map<string, GroupSummary>();
+  for (const w of workers) {
+    const rawKey =
+      groupBy === 'categoria'
+        ? w.categoria
+        : groupBy === 'grupo'
+          ? w.grupo
+          : groupBy === 'cargo'
+            ? w.cargo
+            : groupBy === 'vinculo'
+              ? w.vinculo
+              : groupBy === 'plaza'
+                ? w.plaza
+                : w.estamento;
+    const key = rawKey && rawKey.trim() ? rawKey : 'Sin clasificar';
+    const cur = map.get(key) ?? {
+      groupKey: key,
+      label: key,
+      count: 0,
+      occupiedCount: 0,
+      vacantCount: 0,
+      misionCount: 0,
+      pluriempleoCount: 0,
+      totalCents: 0,
+    };
+    cur.count += 1;
+    if (w.plazaOcupada) cur.occupiedCount += 1;
+    else cur.vacantCount += 1;
+    if (w.enMision || w.vinculo === 'Misión') cur.misionCount += 1;
+    if (w.vinculo === 'Pluriempleo') cur.pluriempleoCount += 1;
+    cur.totalCents += w.calculatedTotalCents;
+    map.set(key, cur);
+  }
+  return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'es'));
 }
 
 export const dataAdapter = {
@@ -502,22 +566,9 @@ export const dataAdapter = {
     }
     const db = loadPreviewDb();
     const all = db.workersByMonth[query.monthId] ?? [];
-    const q = (query.search ?? '').trim().toLowerCase();
-    const estSet = new Set(query.estamentos ?? []);
-    const vinSet = new Set(query.vinculos ?? []);
-
-    const filtered = all.filter((w) => {
-      if (query.plazaOcupada !== undefined && w.plazaOcupada !== query.plazaOcupada) return false;
-      if (estSet.size > 0 && !estSet.has(w.estamento)) return false;
-      if (vinSet.size > 0 && !vinSet.has(w.vinculo)) return false;
-      if (q) {
-        const hay = `${w.nombre} ${w.ci} ${w.plaza} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
+    const filtered = all.filter((w) => previewWorkerMatches(w, query));
     const grandTotalCents = filtered.reduce((acc, w) => acc + w.calculatedTotalCents, 0);
+    const groupSummaries = computePreviewGroupSummaries(filtered, query.groupBy ?? 'estamento');
     const page = Math.max(1, query.page ?? 1);
     const pageSize = Math.max(1, query.pageSize ?? 500);
     const start = (page - 1) * pageSize;
@@ -526,6 +577,7 @@ export const dataAdapter = {
       totalCount: all.length,
       filteredCount: filtered.length,
       grandTotalCents,
+      groupSummaries,
       page,
       pageSize,
     };
@@ -666,6 +718,27 @@ export const dataAdapter = {
       return tauriInvoke<CatalogItem[]>('cmd_delete_catalog_item', { id });
     }
     const db = loadPreviewDb();
+    const target = db.catalogs.find((c) => c.id === id);
+    if (target) {
+      const colField =
+        target.catalogKey === 'estamentos'
+          ? 'estamento'
+          : target.catalogKey === 'categorias'
+            ? 'categoria'
+            : target.catalogKey === 'grupos'
+              ? 'grupo'
+              : target.catalogKey === 'vinculos'
+                ? 'vinculo'
+                : 'cargo';
+      const usedCount = Object.values(db.workersByMonth)
+        .flat()
+        .filter((w) => w[colField] === target.label || (target.code && w[colField] === target.code)).length;
+      if (usedCount > 0) {
+        throw new Error(
+          `No se puede eliminar '${target.label}' porque está en uso por ${usedCount} registro(s). Desactívelo en lugar de eliminarlo.`
+        );
+      }
+    }
     db.catalogs = db.catalogs.filter((c) => c.id !== id);
     savePreviewDb(db);
     return db.catalogs;
@@ -722,27 +795,88 @@ export const dataAdapter = {
     return monthId ? items.filter((a) => a.monthId === monthId) : items;
   },
 
-  async updateAuditStatus(ids: string[], status: AuditStatus): Promise<AuditItem[]> {
+  async updateAuditStatus(ids: string[], status: AuditStatus): Promise<AuditBatchResult> {
     if (IS_TAURI_RUNTIME) {
-      return tauriInvoke<AuditItem[]>('cmd_update_audit_status', { ids, status });
+      return tauriInvoke<AuditBatchResult>('cmd_update_audit_status', { ids, status });
     }
     const db = loadPreviewDb();
-    const idSet = new Set(ids);
-    for (const item of db.auditItems) {
-      if (!idSet.has(item.id)) continue;
-      item.status = status;
-      if (status === 'applied' && item.workerId && item.fieldKey && item.suggestedValue) {
-        const list = db.workersByMonth[item.monthId] ?? [];
-        const w = list.find((x) => x.id === item.workerId);
-        if (w && item.fieldKey === 'grupo') {
-          w.grupo = item.suggestedValue;
-        } else if (w && item.fieldKey === 'total_calculado') {
-          w.excelTotalCents = w.calculatedTotalCents;
-        }
+    const outcomes: AuditBatchOutcome[] = [];
+    let appliedCount = 0;
+    let ignoredCount = 0;
+    let reopenedCount = 0;
+    let notAppliedCount = 0;
+    let errorCount = 0;
+
+    for (const id of ids) {
+      const item = db.auditItems.find((a) => a.id === id);
+      if (!item) {
+        errorCount++;
+        outcomes.push({ id, status: 'error', reason: 'Hallazgo no encontrado.' });
+        continue;
+      }
+      if (status === 'open') {
+        item.status = 'open';
+        reopenedCount++;
+        outcomes.push({ id, status: 'reopened', reason: 'Reabierto para revisión.' });
+        continue;
+      }
+      if (status === 'ignored') {
+        item.status = 'ignored';
+        ignoredCount++;
+        outcomes.push({ id, status: 'ignored', reason: 'Marcado como ignorado.' });
+        continue;
+      }
+      if (item.status === 'applied' || item.status === 'ignored') {
+        notAppliedCount++;
+        outcomes.push({
+          id,
+          status: 'not_applied',
+          reason: `Ya está '${item.status}'; reábralo antes de volver a aplicar.`,
+        });
+        continue;
+      }
+      const month = db.months.find((m) => m.monthId === item.monthId);
+      if (month?.closed) {
+        notAppliedCount++;
+        outcomes.push({ id, status: 'not_applied', reason: 'El mes está cerrado.' });
+        continue;
+      }
+      const list = db.workersByMonth[item.monthId] ?? [];
+      const w = item.workerId ? list.find((x) => x.id === item.workerId) : undefined;
+      if (!w) {
+        notAppliedCount++;
+        outcomes.push({ id, status: 'not_applied', reason: 'No se encontró trabajador vinculado.' });
+        continue;
+      }
+      if (item.fieldKey === 'grupo' && item.suggestedValue && item.suggestedValue.trim()) {
+        w.grupo = item.suggestedValue.trim();
+        item.status = 'applied';
+        appliedCount++;
+        outcomes.push({ id, status: 'applied', reason: 'Grupo actualizado.' });
+      } else if (item.fieldKey === 'total_calculado') {
+        w.excelTotalCents = w.calculatedTotalCents;
+        item.status = 'applied';
+        appliedCount++;
+        outcomes.push({ id, status: 'applied', reason: 'Total conciliado con el cálculo.' });
+      } else {
+        notAppliedCount++;
+        outcomes.push({
+          id,
+          status: 'not_applied',
+          reason: `Tipo '${item.kind}' requiere corrección manual en el formulario.`,
+        });
       }
     }
     savePreviewDb(db);
-    return db.auditItems;
+    return {
+      items: db.auditItems,
+      appliedCount,
+      ignoredCount,
+      reopenedCount,
+      notAppliedCount,
+      errorCount,
+      outcomes,
+    };
   },
 
   // --- Dashboard ---
@@ -763,12 +897,19 @@ export const dataAdapter = {
     return db.dashboardWidgets;
   },
 
-  async getDashboardSummary(monthId: string): Promise<DashboardSummaryResponse> {
+  async getDashboardSummary(
+    monthId: string,
+    filter?: DashboardFilter
+  ): Promise<DashboardSummaryResponse> {
     if (IS_TAURI_RUNTIME) {
-      return tauriInvoke<DashboardSummaryResponse>('cmd_get_dashboard_summary', { monthId });
+      return tauriInvoke<DashboardSummaryResponse>('cmd_get_dashboard_summary', {
+        monthId,
+        filter: filter ?? null,
+      });
     }
     const db = loadPreviewDb();
-    const workers = db.workersByMonth[monthId] ?? [];
+    const allWorkers = db.workersByMonth[monthId] ?? [];
+    const workers = allWorkers.filter((w) => previewWorkerMatches(w, filter));
     const widgets = [...db.dashboardWidgets].sort((a, b) => a.sortOrder - b.sortOrder);
     const kpis = widgets
       .filter((w) => w.kind === 'kpi')
@@ -797,7 +938,13 @@ export const dataAdapter = {
           }),
         };
       });
-    return { monthId, workerCount: workers.length, kpis, charts };
+    return {
+      monthId,
+      totalWorkerCount: allWorkers.length,
+      workerCount: workers.length,
+      kpis,
+      charts,
+    };
   },
 
   // --- Comparativo ---
@@ -1066,5 +1213,36 @@ export const dataAdapter = {
     db.backups.unshift(backup);
     savePreviewDb(db);
     return backup;
+  },
+
+  async pickBackupFile(): Promise<string | null> {
+    if (!IS_TAURI_RUNTIME) {
+      throw new Error('La selección de archivos de respaldo requiere la aplicación Windows Tauri.');
+    }
+    const chosen = await openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Respaldo SQLite', extensions: ['sqlite', 'db'] }],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+
+  async restoreBackup(
+    backupPath: string,
+    expectedSha256: string | null,
+    typedConfirmation: string
+  ): Promise<RestoreBackupResult> {
+    if (IS_TAURI_RUNTIME) {
+      const res = await tauriInvoke<RestoreBackupResult>('cmd_restore_backup', {
+        backupPath,
+        expectedSha256: expectedSha256 && expectedSha256.trim() ? expectedSha256.trim() : null,
+        typedConfirmation,
+      });
+      useAppStore.getState().setSession(null);
+      return res;
+    }
+    throw new Error(
+      'La restauración verificada con intercambio atómico solo se ejecuta en la aplicación Windows SQLite.'
+    );
   },
 };

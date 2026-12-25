@@ -28,12 +28,14 @@ import {
 } from '@fluentui/react-icons';
 import { EChartPanel } from '../components/EChartPanel';
 import {
+  useCatalogsQuery,
   useDashboardSummaryQuery,
   useDashboardWidgetsQuery,
   useMonthsQuery,
+  useSalaryScalesQuery,
   useSaveDashboardMutation,
 } from '../api/hooks';
-import type { DashboardWidget } from '../api/types';
+import type { DashboardFilter, DashboardWidget } from '../api/types';
 import { useAppStore } from '../store/useAppStore';
 import { formatCubanCents, formatCubanCentsCompact, formatIntegerLocale } from '../utils/format';
 
@@ -130,9 +132,41 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     ? dashboardMonthId
     : months[0]?.monthId ?? '';
 
+  const [filterEstamento, setFilterEstamento] = useState('');
+  const [filterGrupo, setFilterGrupo] = useState('');
+  const [filterCargo, setFilterCargo] = useState('');
+  const [filterPlaza, setFilterPlaza] = useState('');
+  const [filterSearch, setFilterSearch] = useState('');
+
+  const dashboardFilter = useMemo<DashboardFilter | undefined>(() => {
+    const f: DashboardFilter = {};
+    if (filterEstamento.trim()) f.estamentos = [filterEstamento.trim()];
+    if (filterGrupo.trim()) f.grupos = [filterGrupo.trim()];
+    if (filterCargo.trim()) f.cargos = [filterCargo.trim()];
+    if (filterPlaza.trim()) f.plazas = [filterPlaza.trim()];
+    if (filterSearch.trim()) f.search = filterSearch.trim();
+    return Object.keys(f).length > 0 ? f : undefined;
+  }, [filterEstamento, filterGrupo, filterCargo, filterPlaza, filterSearch]);
+
+  const { data: catalogs = [] } = useCatalogsQuery();
+  const { data: scales = [] } = useSalaryScalesQuery();
   const { data: widgets = [] } = useDashboardWidgetsQuery();
-  const { data: summary, error: summaryError } = useDashboardSummaryQuery(selectedMonthId);
+  const { data: summary, error: summaryError } = useDashboardSummaryQuery(selectedMonthId, dashboardFilter);
   const saveDashboard = useSaveDashboardMutation();
+
+  const estamentoOpts = useMemo(
+    () => catalogs.filter((c) => c.catalogKey === 'estamentos' && c.active),
+    [catalogs]
+  );
+  const activeFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (filterEstamento) parts.push(`Estamento: ${filterEstamento}`);
+    if (filterGrupo) parts.push(`Grupo: ${filterGrupo}`);
+    if (filterCargo.trim()) parts.push(`Cargo: ${filterCargo.trim()}`);
+    if (filterPlaza.trim()) parts.push(`Plaza: ${filterPlaza.trim()}`);
+    if (filterSearch.trim()) parts.push(`Búsqueda: "${filterSearch.trim()}"`);
+    return parts;
+  }, [filterEstamento, filterGrupo, filterCargo, filterPlaza, filterSearch]);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
@@ -329,6 +363,111 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
         </div>
       </div>
 
+      {months.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
+            padding: '8px 10px',
+            borderRadius: '6px',
+            border: `1px solid ${tokens.colorNeutralStroke2}`,
+            backgroundColor: tokens.colorNeutralBackground2,
+          }}
+        >
+          <Dropdown
+            size="small"
+            placeholder="Estamento: Todos"
+            value={filterEstamento || 'Todos los estamentos'}
+            selectedOptions={[filterEstamento || '__all']}
+            onOptionSelect={(_, d) =>
+              setFilterEstamento(d.optionValue === '__all' ? '' : String(d.optionValue ?? ''))
+            }
+            style={{ minWidth: '155px' }}
+          >
+            <Option value="__all">Todos los estamentos</Option>
+            {estamentoOpts.map((e) => (
+              <Option key={e.id} value={e.label}>
+                {e.label}
+              </Option>
+            ))}
+          </Dropdown>
+          <Dropdown
+            size="small"
+            placeholder="Grupo: Todos"
+            value={filterGrupo || 'Todos los grupos'}
+            selectedOptions={[filterGrupo || '__all']}
+            onOptionSelect={(_, d) =>
+              setFilterGrupo(d.optionValue === '__all' ? '' : String(d.optionValue ?? ''))
+            }
+            style={{ minWidth: '130px' }}
+          >
+            <Option value="__all">Todos los grupos</Option>
+            {scales.map((s) => (
+              <Option key={s.grupo} value={s.grupo}>
+                {s.grupo}
+              </Option>
+            ))}
+          </Dropdown>
+          <Input
+            size="small"
+            placeholder="Cargo exacto…"
+            value={filterCargo}
+            onChange={(_, d) => setFilterCargo(d.value)}
+            style={{ width: '145px' }}
+          />
+          <Input
+            size="small"
+            placeholder="Plaza exacta…"
+            value={filterPlaza}
+            onChange={(_, d) => setFilterPlaza(d.value)}
+            style={{ width: '130px' }}
+          />
+          <Input
+            size="small"
+            placeholder="Buscar trabajador / CI…"
+            value={filterSearch}
+            onChange={(_, d) => setFilterSearch(d.value)}
+            style={{ width: '175px' }}
+          />
+          {activeFilterSummary.length > 0 && (
+            <Button
+              size="small"
+              appearance="subtle"
+              onClick={() => {
+                setFilterEstamento('');
+                setFilterGrupo('');
+                setFilterCargo('');
+                setFilterPlaza('');
+                setFilterSearch('');
+              }}
+            >
+              Limpiar filtros
+            </Button>
+          )}
+          {summary && (
+            <Text
+              size={100}
+              style={{ marginLeft: 'auto', color: tokens.colorNeutralForeground3 }}
+              className="tabular-nums"
+            >
+              {activeFilterSummary.length > 0
+                ? `Filtros activos (${summary.workerCount} de ${summary.totalWorkerCount} plazas)`
+                : `${summary.workerCount} plazas del mes`}
+            </Text>
+          )}
+        </div>
+      )}
+
+      {activeFilterSummary.length > 0 && (
+        <MessageBar intent="info">
+          <MessageBarBody>
+            Mostrando indicadores filtrados por: {activeFilterSummary.join(' · ')}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+
       {summaryError && (
         <MessageBar intent="error">
           <MessageBarBody>
@@ -378,10 +517,14 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
           {summary && summary.workerCount === 0 ? (
             <div className={styles.emptyCard}>
               <Text size={400} weight="semibold">
-                Este mes aún no tiene trabajadores cargados
+                {activeFilterSummary.length > 0
+                  ? 'Sin trabajadores que coincidan con los filtros activos'
+                  : 'Este mes aún no tiene trabajadores cargados'}
               </Text>
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                Los gráficos aparecerán automáticamente en cuanto registre o importe trabajadores en {activeMonthObj?.label}.
+                {activeFilterSummary.length > 0
+                  ? 'Limpie o ajuste los filtros del encabezado para volver a visualizar los gráficos del mes.'
+                  : `Los gráficos aparecerán automáticamente en cuanto registre o importe trabajadores en ${activeMonthObj?.label}.`}
               </Text>
             </div>
           ) : (

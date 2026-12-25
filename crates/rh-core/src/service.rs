@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -10,9 +10,9 @@ use crate::db::create_verified_backup;
 use crate::error::{RhError, RhResult};
 use crate::models::{
     BackupInfo, CatalogItem, ComparisonEstamentoRow, ComparisonMovement, ComparisonReport,
-    DashboardChartData, DashboardChartPoint, DashboardKpiValue, DashboardSummaryResponse,
-    DashboardWidget, FieldType, MonthRecord, Role, SalaryScale, SchemaColumn, UserAccount,
-    WorkerPageResult, WorkerQuery, WorkerRecord,
+    DashboardChartData, DashboardChartPoint, DashboardFilter, DashboardKpiValue,
+    DashboardSummaryResponse, DashboardWidget, FieldType, GroupSummary, MonthRecord, Role,
+    SalaryScale, SchemaColumn, UserAccount, WorkerPageResult, WorkerQuery, WorkerRecord,
 };
 use crate::money::MoneyCents;
 
@@ -616,6 +616,55 @@ pub fn delete_catalog_item(
     id: &str,
 ) -> RhResult<Vec<CatalogItem>> {
     require_admin(actor)?;
+    let meta: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT catalog_key, code, label FROM catalogs WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((catalog_key, code, label)) = meta else {
+        let msg = format!("Elemento de catálogo '{id}' no encontrado.");
+        return Err(RhError::NotFound(msg));
+    };
+
+    let usage: i64 = match catalog_key.as_str() {
+        "estamentos" => conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE estamento = ?1",
+            params![label],
+            |r| r.get(0),
+        )?,
+        "categorias" => conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE categoria = ?1 OR categoria = ?2",
+            params![code, label],
+            |r| r.get(0),
+        )?,
+        "vinculos" => conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE vinculo = ?1",
+            params![label],
+            |r| r.get(0),
+        )?,
+        "cargos" => conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE cargo = ?1",
+            params![label],
+            |r| r.get(0),
+        )?,
+        "grupos" => conn.query_row(
+            "SELECT COUNT(*) FROM workers WHERE grupo = ?1 OR grupo = ?2",
+            params![code, label],
+            |r| r.get(0),
+        )?,
+        _ => 0,
+    };
+
+    if usage > 0 {
+        let msg = format!(
+            "No se puede eliminar '{label}' porque está en uso por {usage} trabajador(es). \
+             Desactívelo en su lugar."
+        );
+        return Err(RhError::Conflict(msg));
+    }
+
     conn.execute("DELETE FROM catalogs WHERE id = ?1", params![id])?;
     get_catalogs(conn)
 }
@@ -803,6 +852,109 @@ fn load_month_workers(conn: &Connection, month_id: &str) -> RhResult<Vec<WorkerR
     Ok(rows)
 }
 
+struct ActiveFilters<'a> {
+    search_q: &'a str,
+    estamentos: &'a [String],
+    vinculos: &'a [String],
+    grupos: &'a [String],
+    cargos: &'a [String],
+    plazas: &'a [String],
+    plaza_ocupada: Option<bool>,
+}
+
+fn worker_matches_filters(w: &WorkerRecord, f: &ActiveFilters<'_>) -> bool {
+    if let Some(occ) = f.plaza_ocupada {
+        if w.plaza_ocupada != occ {
+            return false;
+        }
+    }
+    if !f.estamentos.is_empty() && !f.estamentos.contains(&w.estamento) {
+        return false;
+    }
+    if !f.vinculos.is_empty() && !f.vinculos.contains(&w.vinculo) {
+        return false;
+    }
+    if !f.grupos.is_empty() && !f.grupos.contains(&w.grupo) {
+        return false;
+    }
+    if !f.cargos.is_empty() && !f.cargos.contains(&w.cargo) {
+        return false;
+    }
+    if !f.plazas.is_empty() && !f.plazas.contains(&w.plaza) {
+        return false;
+    }
+    if !f.search_q.is_empty() {
+        let base_match = format!(
+            "{} {} {} {} {} {} {} {}",
+            w.nombre, w.ci, w.plaza, w.cargo, w.estamento, w.grupo, w.vinculo, w.categoria
+        )
+        .to_lowercase()
+        .contains(f.search_q);
+        if base_match {
+            return true;
+        }
+        let field_match = w.fields.values().any(|v| match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => s.to_lowercase().contains(f.search_q),
+            serde_json::Value::Bool(b) => {
+                let txt = if *b { "si sí true" } else { "no false" };
+                txt.contains(f.search_q)
+            }
+            other => other.to_string().to_lowercase().contains(f.search_q),
+        });
+        if !field_match {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_group_summaries(workers: &[WorkerRecord], group_by: &str) -> Vec<GroupSummary> {
+    if group_by == "none" {
+        return Vec::new();
+    }
+    let mut map: BTreeMap<String, GroupSummary> = BTreeMap::new();
+    for w in workers {
+        let raw_key = match group_by {
+            "categoria" => w.categoria.as_str(),
+            "grupo" => w.grupo.as_str(),
+            "cargo" => w.cargo.as_str(),
+            "vinculo" => w.vinculo.as_str(),
+            "plaza" => w.plaza.as_str(),
+            _ => w.estamento.as_str(),
+        };
+        let key = if raw_key.trim().is_empty() {
+            "Sin clasificar".to_string()
+        } else {
+            raw_key.to_string()
+        };
+        let entry = map.entry(key.clone()).or_insert_with(|| GroupSummary {
+            group_key: key.clone(),
+            label: key,
+            count: 0,
+            occupied_count: 0,
+            vacant_count: 0,
+            mision_count: 0,
+            pluriempleo_count: 0,
+            total_cents: MoneyCents::ZERO,
+        });
+        entry.count += 1;
+        if w.plaza_ocupada {
+            entry.occupied_count += 1;
+        } else {
+            entry.vacant_count += 1;
+        }
+        if w.en_mision || w.vinculo == "Misión" {
+            entry.mision_count += 1;
+        }
+        if w.vinculo == "Pluriempleo" {
+            entry.pluriempleo_count += 1;
+        }
+        entry.total_cents = entry.total_cents + w.calculated_total_cents;
+    }
+    map.into_values().collect()
+}
+
 pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult<WorkerPageResult> {
     if query.month_id.trim().is_empty() {
         return Ok(WorkerPageResult {
@@ -810,6 +962,7 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
             total_count: 0,
             filtered_count: 0,
             grand_total_cents: MoneyCents::ZERO,
+            group_summaries: Vec::new(),
             page: 1,
             page_size: query.page_size.unwrap_or(500),
         });
@@ -819,39 +972,30 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
     let search_q = query.search.unwrap_or_default().trim().to_lowercase();
     let est_filter = query.estamentos.unwrap_or_default();
     let vin_filter = query.vinculos.unwrap_or_default();
+    let grp_filter = query.grupos.unwrap_or_default();
+    let crg_filter = query.cargos.unwrap_or_default();
+    let plz_filter = query.plazas.unwrap_or_default();
+    let filters = ActiveFilters {
+        search_q: &search_q,
+        estamentos: &est_filter,
+        vinculos: &vin_filter,
+        grupos: &grp_filter,
+        cargos: &crg_filter,
+        plazas: &plz_filter,
+        plaza_ocupada: query.plaza_ocupada,
+    };
 
     let filtered: Vec<WorkerRecord> = all
         .into_iter()
-        .filter(|w| {
-            if let Some(occ) = query.plaza_ocupada {
-                if w.plaza_ocupada != occ {
-                    return false;
-                }
-            }
-            if !est_filter.is_empty() && !est_filter.contains(&w.estamento) {
-                return false;
-            }
-            if !vin_filter.is_empty() && !vin_filter.contains(&w.vinculo) {
-                return false;
-            }
-            if !search_q.is_empty() {
-                let hay = format!(
-                    "{} {} {} {} {} {} {} {}",
-                    w.nombre, w.ci, w.plaza, w.cargo, w.estamento, w.grupo, w.vinculo, w.categoria
-                )
-                .to_lowercase();
-                if !hay.contains(&search_q) {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|w| worker_matches_filters(w, &filters))
         .collect();
 
     let filtered_count = filtered.len();
     let grand_total_cents = filtered
         .iter()
         .fold(MoneyCents::ZERO, |acc, w| acc + w.calculated_total_cents);
+    let group_by = query.group_by.as_deref().unwrap_or("estamento");
+    let group_summaries = compute_group_summaries(&filtered, group_by);
 
     let page_size = query.page_size.unwrap_or(5000).clamp(1, 10_000);
     let page = query.page.unwrap_or(1).max(1);
@@ -867,9 +1011,183 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
         total_count,
         filtered_count,
         grand_total_cents,
+        group_summaries,
         page,
         page_size,
     })
+}
+
+fn is_base_schema_key(key: &str) -> bool {
+    matches!(
+        key,
+        "nombre"
+            | "categoria"
+            | "grupo"
+            | "ci"
+            | "cargo"
+            | "estamento"
+            | "vinculo"
+            | "plaza"
+            | "total_calculado"
+    )
+}
+
+fn validate_and_normalize_dynamic_fields(
+    schema: &[SchemaColumn],
+    fields: &mut BTreeMap<String, serde_json::Value>,
+) -> RhResult<()> {
+    for col in schema {
+        if is_base_schema_key(&col.key) || col.field_type == FieldType::Calculated {
+            continue;
+        }
+        let val = fields.get(&col.key).cloned();
+        let is_empty = match &val {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if col.required && is_empty {
+            let msg = format!("El campo '{}' es obligatorio.", col.label);
+            return Err(RhError::Validation(msg));
+        }
+        if is_empty {
+            if col.field_type == FieldType::Money {
+                fields.insert(col.key.clone(), serde_json::json!(0_i64));
+            }
+            continue;
+        }
+
+        let raw = val.unwrap_or(serde_json::Value::Null);
+        match col.field_type {
+            FieldType::Money => {
+                let cents = match raw {
+                    serde_json::Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            i
+                        } else {
+                            let msg = format!(
+                                "El campo monetario '{}' debe expresarse en centavos enteros.",
+                                col.label
+                            );
+                            return Err(RhError::Validation(msg));
+                        }
+                    }
+                    serde_json::Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
+                        RhError::Validation(format!(
+                            "Valor monetario inválido en '{}': '{s}'.",
+                            col.label
+                        ))
+                    })?,
+                    _ => {
+                        let msg = format!("Valor monetario inválido en '{}'.", col.label);
+                        return Err(RhError::Validation(msg));
+                    }
+                };
+                fields.insert(col.key.clone(), serde_json::json!(cents));
+            }
+            FieldType::Integer => {
+                let int_val = match raw {
+                    serde_json::Value::Number(n) => n.as_i64().ok_or_else(|| {
+                        RhError::Validation(format!("'{}' debe ser un número entero.", col.label))
+                    })?,
+                    serde_json::Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
+                        RhError::Validation(format!(
+                            "Valor entero inválido en '{}': '{s}'.",
+                            col.label
+                        ))
+                    })?,
+                    _ => {
+                        let msg = format!("'{}' debe ser un número entero.", col.label);
+                        return Err(RhError::Validation(msg));
+                    }
+                };
+                fields.insert(col.key.clone(), serde_json::json!(int_val));
+            }
+            FieldType::DecimalPercent => {
+                let dec_val = match raw {
+                    serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| {
+                        RhError::Validation(format!("'{}' debe ser un decimal válido.", col.label))
+                    })?,
+                    serde_json::Value::String(s) => {
+                        s.trim().replace(',', ".").parse::<f64>().map_err(|_| {
+                            RhError::Validation(format!(
+                                "Valor decimal inválido en '{}': '{s}'.",
+                                col.label
+                            ))
+                        })?
+                    }
+                    _ => {
+                        let msg = format!("'{}' debe ser un decimal válido.", col.label);
+                        return Err(RhError::Validation(msg));
+                    }
+                };
+                if !dec_val.is_finite() {
+                    let msg = format!("'{}' debe ser un número finito.", col.label);
+                    return Err(RhError::Validation(msg));
+                }
+                fields.insert(col.key.clone(), serde_json::json!(dec_val));
+            }
+            FieldType::Boolean => {
+                let b_val = match raw {
+                    serde_json::Value::Bool(b) => b,
+                    serde_json::Value::Number(n) => match n.as_i64() {
+                        Some(1) => true,
+                        Some(0) => false,
+                        _ => {
+                            let msg = format!("'{}' debe ser Sí/No.", col.label);
+                            return Err(RhError::Validation(msg));
+                        }
+                    },
+                    serde_json::Value::String(s) => {
+                        let norm = s.trim().to_lowercase();
+                        match norm.as_str() {
+                            "si" | "sí" | "true" | "1" | "x" => true,
+                            "no" | "false" | "0" => false,
+                            _ => {
+                                let msg = format!(
+                                    "Valor booleano inválido en '{}': '{s}'.",
+                                    col.label
+                                );
+                                return Err(RhError::Validation(msg));
+                            }
+                        }
+                    }
+                    _ => {
+                        let msg = format!("'{}' debe ser Sí/No.", col.label);
+                        return Err(RhError::Validation(msg));
+                    }
+                };
+                fields.insert(col.key.clone(), serde_json::json!(b_val));
+            }
+            FieldType::Date => {
+                let s = raw.as_str().map(str::trim).ok_or_else(|| {
+                    RhError::Validation(format!("'{}' debe ser fecha AAAA-MM-DD.", col.label))
+                })?;
+                if NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err() {
+                    let msg = format!(
+                        "Fecha inválida en '{}' ('{s}'). Use formato AAAA-MM-DD.",
+                        col.label
+                    );
+                    return Err(RhError::Validation(msg));
+                }
+                fields.insert(col.key.clone(), serde_json::json!(s));
+            }
+            FieldType::Ci11 => {
+                let s = raw.as_str().map(str::trim).ok_or_else(|| {
+                    RhError::Validation(format!("'{}' debe ser un CI de 11 dígitos.", col.label))
+                })?;
+                let parsed = Ci11::parse(s)?.into_inner();
+                fields.insert(col.key.clone(), serde_json::json!(parsed));
+            }
+            FieldType::Text | FieldType::LongText | FieldType::Catalog => {
+                if let serde_json::Value::String(s) = raw {
+                    fields.insert(col.key.clone(), serde_json::json!(s.trim()));
+                }
+            }
+            FieldType::Calculated => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn save_worker(
@@ -945,6 +1263,30 @@ pub fn save_worker(
     }
 
     let schema = get_schema(conn)?;
+
+    // Al editar un trabajador, conserva campos dinámicos previos no enviados por el formulario
+    // para evitar borrados accidentales.
+    if !is_new {
+        let prev_json: Option<String> = conn
+            .query_row(
+                "SELECT fields_json FROM workers WHERE id = ?1",
+                params![worker.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(json_str) = prev_json {
+            if let Ok(prev_map) =
+                serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&json_str)
+            {
+                for (k, v) in prev_map {
+                    worker.fields.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    validate_and_normalize_dynamic_fields(&schema, &mut worker.fields)?;
+
     let total_cents: i64 = schema
         .iter()
         .filter(|c| c.sums_to_total && c.field_type == FieldType::Money)
@@ -1153,13 +1495,37 @@ fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) ->
 pub fn compute_dashboard_summary(
     conn: &Connection,
     month_id: &str,
+    filter: Option<DashboardFilter>,
 ) -> RhResult<DashboardSummaryResponse> {
     let widgets = get_dashboard_widgets(conn)?;
-    let workers = if month_id.trim().is_empty() {
+    let all_workers = if month_id.trim().is_empty() {
         Vec::new()
     } else {
         load_month_workers(conn, month_id)?
     };
+    let total_worker_count = all_workers.len();
+
+    let f_val = filter.unwrap_or_default();
+    let search_q = f_val.search.unwrap_or_default().trim().to_lowercase();
+    let est_filter = f_val.estamentos.unwrap_or_default();
+    let vin_filter = f_val.vinculos.unwrap_or_default();
+    let grp_filter = f_val.grupos.unwrap_or_default();
+    let crg_filter = f_val.cargos.unwrap_or_default();
+    let plz_filter = f_val.plazas.unwrap_or_default();
+    let active_filters = ActiveFilters {
+        search_q: &search_q,
+        estamentos: &est_filter,
+        vinculos: &vin_filter,
+        grupos: &grp_filter,
+        cargos: &crg_filter,
+        plazas: &plz_filter,
+        plaza_ocupada: None,
+    };
+
+    let workers: Vec<WorkerRecord> = all_workers
+        .into_iter()
+        .filter(|w| worker_matches_filters(w, &active_filters))
+        .collect();
     let refs: Vec<&WorkerRecord> = workers.iter().collect();
 
     let mut kpis = Vec::new();
@@ -1180,6 +1546,7 @@ pub fn compute_dashboard_summary(
                     "grupo" => row.grupo.as_str(),
                     "vinculo" => row.vinculo.as_str(),
                     "cargo" => row.cargo.as_str(),
+                    "plaza" => row.plaza.as_str(),
                     _ => row.estamento.as_str(),
                 };
                 let clean = if key.trim().is_empty() {
@@ -1215,6 +1582,7 @@ pub fn compute_dashboard_summary(
 
     Ok(DashboardSummaryResponse {
         month_id: month_id.to_string(),
+        total_worker_count,
         worker_count: workers.len(),
         kpis,
         charts,

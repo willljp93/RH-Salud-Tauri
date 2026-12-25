@@ -90,6 +90,8 @@ const useStyles = makeStyles({
 
 interface AuthGateProps {
   onAuthenticated: (session: SessionInfo) => void;
+  forceChangeSession?: SessionInfo | null;
+  onLogout?: () => void;
 }
 
 type AuthMode =
@@ -100,17 +102,24 @@ type AuthMode =
   | 'force_change'
   | 'show_recovery_once';
 
-export function AuthGate({ onAuthenticated }: AuthGateProps) {
+export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: AuthGateProps) {
   const styles = useStyles();
-  const [mode, setMode] = useState<AuthMode>(IS_TAURI_RUNTIME ? 'checking' : 'login');
+  const [mode, setMode] = useState<AuthMode>(
+    forceChangeSession ? 'force_change' : IS_TAURI_RUNTIME ? 'checking' : 'login'
+  );
 
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(forceChangeSession?.user.username ?? '');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [recoveryInput, setRecoveryInput] = useState('');
+  const [needsCurrentPasswordInput, setNeedsCurrentPasswordInput] = useState(
+    Boolean(forceChangeSession)
+  );
 
-  const [pendingSession, setPendingSession] = useState<SessionInfo | null>(null);
+  const [pendingSession, setPendingSession] = useState<SessionInfo | null>(
+    forceChangeSession ?? null
+  );
   const [oneTimeRecoveryCode, setOneTimeRecoveryCode] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -119,6 +128,12 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    if (forceChangeSession) {
+      setPendingSession(forceChangeSession);
+      setUsername(forceChangeSession.user.username);
+      setMode((prev) => (prev === 'show_recovery_once' ? prev : 'force_change'));
+      return;
+    }
     if (!IS_TAURI_RUNTIME) return;
     let active = true;
     dataAdapter
@@ -135,7 +150,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [forceChangeSession]);
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,10 +195,11 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     try {
       const session = await dataAdapter.login(username.trim(), password);
       if (session.user.mustChangePassword) {
-        // Guardamos el token temporal en pendingSession y pedimos cambio obligatorio antes de entrar
         const { useAppStore } = await import('../store/useAppStore');
         useAppStore.getState().setSession(session);
         setPendingSession(session);
+        setNeedsCurrentPasswordInput(false);
+        setRecoveryInput('');
         setConfirmPassword('');
         setMode('force_change');
       } else {
@@ -203,9 +219,17 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
       setMode('login');
       return;
     }
+    if (!password) {
+      setError('Ingrese su contraseña actual o temporal.');
+      return;
+    }
     const newPwd = recoveryInput;
     if (newPwd.length < 8) {
       setError('La nueva contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (newPwd === password) {
+      setError('La nueva contraseña debe ser diferente a la actual o temporal.');
       return;
     }
     if (newPwd !== confirmPassword) {
@@ -222,6 +246,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
       setPassword('');
       setRecoveryInput('');
       setConfirmPassword('');
+      setNeedsCurrentPasswordInput(false);
       setMode('show_recovery_once');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo actualizar la contraseña.');
@@ -491,9 +516,19 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
             <MessageBar intent="warning" layout="multiline">
               <MessageBarBody>
                 <MessageBarTitle>Cambio obligatorio de contraseña</MessageBarTitle>
-                Su cuenta requiere definir una contraseña personal antes de acceder.
+                Su cuenta ({username}) requiere definir una contraseña personal antes de acceder.
               </MessageBarBody>
             </MessageBar>
+            {needsCurrentPasswordInput && (
+              <Field label="Contraseña actual o temporal *">
+                <Input
+                  type="password"
+                  value={password}
+                  onChange={(_, d) => setPassword(d.value)}
+                  autoComplete="current-password"
+                />
+              </Field>
+            )}
             <Field label="Nueva contraseña (mín. 8 caracteres) *">
               <Input
                 type="password"
@@ -512,6 +547,23 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
             </Field>
             <Button type="submit" appearance="primary" disabled={loading} icon={<ShieldLockRegular />}>
               {loading ? 'Guardando…' : 'Actualizar contraseña y continuar'}
+            </Button>
+            <Button
+              type="button"
+              appearance="subtle"
+              size="small"
+              icon={<SignOutRegular />}
+              onClick={() => {
+                setPendingSession(null);
+                setPassword('');
+                setRecoveryInput('');
+                setConfirmPassword('');
+                setError(null);
+                setMode('login');
+                onLogout?.();
+              }}
+            >
+              Cerrar sesión
             </Button>
           </form>
         )}

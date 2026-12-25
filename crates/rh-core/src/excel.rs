@@ -1,8 +1,8 @@
 use calamine::{open_workbook_auto, Data, Reader};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -12,11 +12,26 @@ use crate::ci::{normalize_grupo, validate_period, Ci11};
 use crate::db::create_verified_backup;
 use crate::error::{RhError, RhResult};
 use crate::models::{
-    AuditItem, AuditSeverity, AuditStatus, ExportScope, FieldType, ImportSheetMapping,
+    AuditItem, AuditSeverity, AuditStatus, CatalogItem, ExportScope, FieldType, ImportSheetMapping,
     ImportSummary, MonthRecord, SchemaColumn, SheetPreview, UserAccount, WorkerRecord, ESTAMENTOS,
 };
 use crate::money::MoneyCents;
-use crate::service::{get_schema, list_months};
+use crate::service::{get_catalogs, get_schema, list_months};
+
+/// Etiquetas fijas de los dos indicadores booleanos base exportados tras el esquema dinámico.
+/// Orden estable de exportación:
+/// 1. Todas las columnas exportables de `schema_columns` ordenadas por `sort_order`.
+/// 2. `Plaza cubierta` (`plaza_ocupada`).
+/// 3. `En misión` (`en_mision`).
+///
+/// Campos internos excluidos explícitamente de Excel (sin representación funcional de nómina):
+/// - `id`: UUID interno de SQLite (al reimportar se genera un identificador nuevo).
+/// - `month_id`: clave foránea al periodo de SQLite (se define al importar la hoja).
+/// - `row_order`: posición interna de ordenación (recalculada desde el orden de filas).
+/// - `updated_at`: marca de tiempo interna de auditoría de última escritura.
+/// - `excel_total_cents`: valor auxiliar de contraste solo presente al importar hojas heredadas.
+pub const EXPORT_COL_PLAZA_OCUPADA: &str = "Plaza cubierta";
+pub const EXPORT_COL_EN_MISION: &str = "En misión";
 
 /// Mapa oficial de columnas de la hoja tipo `FEBRERO` (índices 0-based).
 pub const MONEY_COLUMN_MAP: &[(usize, &str)] = &[
@@ -196,6 +211,228 @@ fn parse_money_cell(cell: &Data) -> Result<MoneyCents, String> {
     }
 }
 
+fn parse_bool_cell(cell: &Data) -> Result<Option<bool>, String> {
+    match cell {
+        Data::Empty => Ok(None),
+        Data::Bool(b) => Ok(Some(*b)),
+        Data::Int(1) => Ok(Some(true)),
+        Data::Int(0) => Ok(Some(false)),
+        Data::String(s) => {
+            let norm = normalize_separator_text(s);
+            match norm.as_str() {
+                "" => Ok(None),
+                "si" | "true" | "1" | "x" => Ok(Some(true)),
+                "no" | "false" | "0" => Ok(Some(false)),
+                _ => Err(format!("valor booleano inválido '{s}'")),
+            }
+        }
+        other => Err(format!("tipo inesperado para booleano: {other:?}")),
+    }
+}
+
+fn parse_integer_cell(cell: &Data) -> Result<Option<i64>, String> {
+    match cell {
+        Data::Empty => Ok(None),
+        Data::Int(i) => Ok(Some(*i)),
+        Data::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 {
+                Ok(Some(*f as i64))
+            } else {
+                Err(format!("se esperaba un entero, recibido '{f}'"))
+            }
+        }
+        Data::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t == "-" {
+                Ok(None)
+            } else {
+                t.parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| format!("entero inválido '{s}'"))
+            }
+        }
+        other => Err(format!("tipo inesperado para entero: {other:?}")),
+    }
+}
+
+fn parse_decimal_cell(cell: &Data) -> Result<Option<f64>, String> {
+    match cell {
+        Data::Empty => Ok(None),
+        Data::Int(i) => Ok(Some(*i as f64)),
+        Data::Float(f) => {
+            if f.is_finite() {
+                Ok(Some(*f))
+            } else {
+                Err("número decimal no finito".to_string())
+            }
+        }
+        Data::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t == "-" {
+                Ok(None)
+            } else {
+                t.replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| format!("decimal inválido '{s}'"))
+            }
+        }
+        other => Err(format!("tipo inesperado para decimal: {other:?}")),
+    }
+}
+
+fn parse_date_cell(cell: &Data) -> Result<Option<String>, String> {
+    match cell {
+        Data::Empty => Ok(None),
+        Data::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok() {
+                Ok(Some(t.to_string()))
+            } else {
+                Err(format!("fecha inválida '{s}' (use AAAA-MM-DD)"))
+            }
+        }
+        Data::DateTime(dt) => {
+            let days = dt.as_f64().floor() as i64;
+            let epoch = NaiveDate::from_ymd_opt(1899, 12, 30)
+                .ok_or_else(|| "fecha base Excel inválida".to_string())?;
+            epoch
+                .checked_add_signed(chrono::Duration::days(days))
+                .map(|d| Some(d.format("%Y-%m-%d").to_string()))
+                .ok_or_else(|| "fecha serial Excel fuera de rango".to_string())
+        }
+        other => Err(format!("tipo inesperado para fecha: {other:?}")),
+    }
+}
+
+fn default_schema() -> Vec<SchemaColumn> {
+    let Ok(mem) = Connection::open_in_memory() else {
+        return Vec::new();
+    };
+    if crate::db::run_migrations(&mem).is_err() {
+        return Vec::new();
+    }
+    get_schema(&mem).unwrap_or_default()
+}
+
+fn detect_dynamic_header_map(
+    header_row: Option<&Vec<Data>>,
+    schema: &[SchemaColumn],
+) -> Option<HashMap<String, usize>> {
+    let row = header_row?;
+    if schema.is_empty() {
+        return None;
+    }
+    let mut map: HashMap<String, usize> = HashMap::new();
+    for (idx, cell) in row.iter().enumerate() {
+        let norm = normalize_separator_text(&cell_to_text(cell));
+        if norm.is_empty() {
+            continue;
+        }
+        if norm == "plaza cubierta" || norm == "plaza_ocupada" || norm == "plaza ocupada" {
+            map.insert("__plaza_ocupada".to_string(), idx);
+            continue;
+        }
+        if norm == "en mision" || norm == "en_mision" {
+            map.insert("__en_mision".to_string(), idx);
+            continue;
+        }
+        for col in schema {
+            let label_norm = normalize_separator_text(&col.label);
+            let key_norm = normalize_separator_text(&col.key);
+            if norm == label_norm || norm == key_norm {
+                map.entry(col.key.clone()).or_insert(idx);
+                break;
+            }
+        }
+    }
+    if map.contains_key("nombre") && map.contains_key("ci") && map.len() >= 4 {
+        Some(map)
+    } else {
+        None
+    }
+}
+
+fn is_base_field_key(key: &str) -> bool {
+    matches!(
+        key,
+        "nombre"
+            | "categoria"
+            | "grupo"
+            | "ci"
+            | "cargo"
+            | "estamento"
+            | "vinculo"
+            | "plaza"
+            | "total_calculado"
+    )
+}
+
+fn find_unknown_catalog_items(
+    month_id: &str,
+    workers: &[WorkerRecord],
+    catalogs: &[CatalogItem],
+) -> Vec<AuditItem> {
+    let mut valid_by_key: HashMap<&str, HashSet<String>> = HashMap::new();
+    for item in catalogs.iter().filter(|c| c.active) {
+        let set = valid_by_key.entry(item.catalog_key.as_str()).or_default();
+        set.insert(normalize_separator_text(&item.label));
+        if !item.code.trim().is_empty() {
+            set.insert(normalize_separator_text(&item.code));
+        }
+    }
+    let now = Utc::now().to_rfc3339();
+    let mut items = Vec::new();
+    for w in workers {
+        let checks = [
+            ("estamentos", "estamento", w.estamento.as_str()),
+            ("categorias", "categoria", w.categoria.as_str()),
+            ("grupos", "grupo", w.grupo.as_str()),
+            ("vinculos", "vinculo", w.vinculo.as_str()),
+            ("cargos", "cargo", w.cargo.as_str()),
+        ];
+        for (cat_key, field_key, val) in checks {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(allowed) = valid_by_key.get(cat_key) else {
+                continue;
+            };
+            if allowed.is_empty() {
+                continue;
+            }
+            let norm = normalize_separator_text(trimmed);
+            if !allowed.contains(&norm) {
+                let msg = format!(
+                    "Valor '{trimmed}' en '{field_key}' no existe en el catálogo '{cat_key}'."
+                );
+                items.push(AuditItem {
+                    id: Uuid::new_v4().to_string(),
+                    month_id: month_id.to_string(),
+                    worker_id: Some(w.id.clone()),
+                    worker_name: w.nombre.clone(),
+                    ci: w.ci.clone(),
+                    kind: "unknown_catalog".to_string(),
+                    severity: AuditSeverity::Warning,
+                    message: msg,
+                    field_key: Some(field_key.to_string()),
+                    current_value: trimmed.to_string(),
+                    suggested_value: None,
+                    status: AuditStatus::Open,
+                    created_at: now.clone(),
+                });
+            }
+        }
+    }
+    items
+}
+
 pub fn preview_xlsx(path: &Path) -> RhResult<Vec<SheetPreview>> {
     let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
     let sheet_names = wb.sheet_names().to_vec();
@@ -205,13 +442,14 @@ pub fn preview_xlsx(path: &Path) -> RhResult<Vec<SheetPreview>> {
     }
     let mut previews = Vec::new();
     let empty_overrides = BTreeMap::new();
+    let schema = default_schema();
 
     for name in sheet_names {
         let range = wb
             .worksheet_range(&name)
             .map_err(|e| RhError::ExcelRead(format!("Hoja '{name}': {e}")))?;
         let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-        let parsed = parse_sheet_rows_with_overrides("preview", &rows, &empty_overrides);
+        let parsed = parse_sheet_rows_with_schema("preview", &rows, &empty_overrides, &schema);
         let sample_rows = parsed
             .workers
             .iter()
@@ -250,12 +488,25 @@ pub fn read_sheet_for_import_with_overrides(
     month_id: &str,
     overrides: &BTreeMap<String, String>,
 ) -> RhResult<ParsedSheetResult> {
+    let schema = default_schema();
+    read_sheet_for_import_with_schema(path, sheet_name, month_id, overrides, &schema)
+}
+
+pub fn read_sheet_for_import_with_schema(
+    path: &Path,
+    sheet_name: &str,
+    month_id: &str,
+    overrides: &BTreeMap<String, String>,
+    schema: &[SchemaColumn],
+) -> RhResult<ParsedSheetResult> {
     let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
     let range = wb
         .worksheet_range(sheet_name)
         .map_err(|e| RhError::ExcelRead(format!("Hoja '{sheet_name}': {e}")))?;
     let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-    Ok(parse_sheet_rows_with_overrides(month_id, &rows, overrides))
+    Ok(parse_sheet_rows_with_schema(
+        month_id, &rows, overrides, schema,
+    ))
 }
 
 pub fn detect_month_from_sheet_name(name: &str) -> Option<String> {
@@ -293,6 +544,353 @@ pub fn parse_sheet_rows(month_id: &str, rows: &[Vec<Data>]) -> ParsedSheetResult
 /// Procesa las filas desde fila 3 (índice 2) respetando la estructura oficial FEBRERO
 /// y mapeos de columna personalizados si fueron indicados por el usuario.
 pub fn parse_sheet_rows_with_overrides(
+    month_id: &str,
+    rows: &[Vec<Data>],
+    overrides: &BTreeMap<String, String>,
+) -> ParsedSheetResult {
+    let schema = default_schema();
+    parse_sheet_rows_with_schema(month_id, rows, overrides, &schema)
+}
+
+/// Procesa filas reconociendo encabezados dinámicos del esquema exportado (A–Z y extra)
+/// o cayendo al mapa posicional heredado `FEBRERO` si la hoja no trae encabezados coincidentes.
+pub fn parse_sheet_rows_with_schema(
+    month_id: &str,
+    rows: &[Vec<Data>],
+    overrides: &BTreeMap<String, String>,
+    schema: &[SchemaColumn],
+) -> ParsedSheetResult {
+    if overrides.is_empty() {
+        if let Some(header_map) = detect_dynamic_header_map(rows.get(1), schema) {
+            return parse_sheet_rows_by_headers(month_id, rows, schema, &header_map);
+        }
+    }
+    parse_sheet_rows_positional(month_id, rows, overrides)
+}
+
+fn parse_sheet_rows_by_headers(
+    month_id: &str,
+    rows: &[Vec<Data>],
+    schema: &[SchemaColumn],
+    header_map: &HashMap<String, usize>,
+) -> ParsedSheetResult {
+    let mut workers = Vec::new();
+    let mut audit_items = Vec::new();
+    let mut detected_separators = Vec::new();
+    let mut row_errors = Vec::new();
+    let mut separators_skipped = 0_usize;
+    let mut current_estamento = "Sin clasificar".to_string();
+    let mut current_vinculo = "Plantilla".to_string();
+    let mut total_excel = MoneyCents::ZERO;
+    let mut total_calc = MoneyCents::ZERO;
+    let mut seen_slots: HashSet<(String, String)> = HashSet::new();
+    let now = Utc::now().to_rfc3339();
+
+    let get_opt = |row: &[Data], key: &str| -> Option<&Data> {
+        header_map.get(key).map(|&c| row.get(c).unwrap_or(&Data::Empty))
+    };
+
+    for (idx, row) in rows.iter().enumerate().skip(2) {
+        let col_a = get_opt(row, "nombre").map(cell_to_text).unwrap_or_default();
+        let col_b = get_opt(row, "categoria")
+            .map(cell_to_text)
+            .unwrap_or_default();
+        let col_c = get_opt(row, "grupo").map(cell_to_text).unwrap_or_default();
+        let col_d_cell = get_opt(row, "ci").unwrap_or(&Data::Empty);
+        let col_d_text = cell_to_text(col_d_cell);
+        let col_e = get_opt(row, "cargo").map(cell_to_text).unwrap_or_default();
+        let col_f = get_opt(row, "sal_escala")
+            .map(cell_to_text)
+            .unwrap_or_default();
+
+        if col_a.is_empty() && col_b.is_empty() && col_d_text.is_empty() && col_e.is_empty() {
+            continue;
+        }
+
+        if let Some(sep) = classify_separator(&col_a, &col_b, &col_d_text, &col_e, &col_f) {
+            separators_skipped += 1;
+            match sep {
+                SeparatorKind::Estamento(est) => {
+                    current_estamento = est.clone();
+                    current_vinculo = "Plantilla".to_string();
+                    if !detected_separators.contains(&est) {
+                        detected_separators.push(est);
+                    }
+                }
+                SeparatorKind::Vinculo(vin) => {
+                    current_vinculo = vin.clone();
+                    if !detected_separators.contains(&vin) {
+                        detected_separators.push(vin);
+                    }
+                }
+                SeparatorKind::Ignore => {}
+            }
+            continue;
+        }
+
+        let worker_id = Uuid::new_v4().to_string();
+        let (grupo_norm, grupo_warn) = normalize_grupo(&col_c);
+        if let Some(msg) = grupo_warn {
+            audit_items.push(AuditItem {
+                id: Uuid::new_v4().to_string(),
+                month_id: month_id.to_string(),
+                worker_id: Some(worker_id.clone()),
+                worker_name: col_a.clone(),
+                ci: col_d_text.clone(),
+                kind: "group_normalized".to_string(),
+                severity: AuditSeverity::Warning,
+                message: msg,
+                field_key: Some("grupo".to_string()),
+                current_value: col_c.clone(),
+                suggested_value: Some(grupo_norm.clone()),
+                status: AuditStatus::Open,
+                created_at: now.clone(),
+            });
+        }
+
+        let ci_res = match col_d_cell {
+            Data::Float(f) => Ci11::from_excel_numeric(*f),
+            Data::Int(i) => Ci11::from_excel_numeric(*i as f64),
+            _ => Ci11::parse(&col_d_text),
+        };
+        let ci_string = match ci_res {
+            Ok(ci) => ci.into_inner(),
+            Err(e) => {
+                let err_txt = format!("Fila {}: CI inválido en '{col_a}' ({e}).", idx + 1);
+                row_errors.push(err_txt);
+                audit_items.push(AuditItem {
+                    id: Uuid::new_v4().to_string(),
+                    month_id: month_id.to_string(),
+                    worker_id: Some(worker_id.clone()),
+                    worker_name: col_a.clone(),
+                    ci: col_d_text.clone(),
+                    kind: "invalid_ci".to_string(),
+                    severity: AuditSeverity::Error,
+                    message: e.to_string(),
+                    field_key: Some("ci".to_string()),
+                    current_value: col_d_text.clone(),
+                    suggested_value: None,
+                    status: AuditStatus::Open,
+                    created_at: now.clone(),
+                });
+                col_d_text.clone()
+            }
+        };
+
+        let mut fields = BTreeMap::new();
+        let mut row_calc = MoneyCents::ZERO;
+
+        for col in schema {
+            if is_base_field_key(&col.key) || col.field_type == FieldType::Calculated {
+                continue;
+            }
+            let Some(&c_idx) = header_map.get(&col.key) else {
+                continue;
+            };
+            let cell = row.get(c_idx).unwrap_or(&Data::Empty);
+            match col.field_type {
+                FieldType::Money => match parse_money_cell(cell) {
+                    Ok(m) => {
+                        fields.insert(col.key.clone(), serde_json::json!(m.0));
+                        if col.sums_to_total {
+                            row_calc = row_calc + m;
+                        }
+                    }
+                    Err(err_msg) => {
+                        let key = &col.key;
+                        let row_num = idx + 1;
+                        let msg = format!(
+                            "Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero."
+                        );
+                        row_errors.push(msg.clone());
+                        audit_items.push(AuditItem {
+                            id: Uuid::new_v4().to_string(),
+                            month_id: month_id.to_string(),
+                            worker_id: Some(worker_id.clone()),
+                            worker_name: col_a.clone(),
+                            ci: ci_string.clone(),
+                            kind: "invalid_money".to_string(),
+                            severity: AuditSeverity::Error,
+                            message: msg,
+                            field_key: Some(key.clone()),
+                            current_value: cell_to_text(cell),
+                            suggested_value: None,
+                            status: AuditStatus::Open,
+                            created_at: now.clone(),
+                        });
+                    }
+                },
+                FieldType::Integer => match parse_integer_cell(cell) {
+                    Ok(Some(i)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(i));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::DecimalPercent => match parse_decimal_cell(cell) {
+                    Ok(Some(f)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(f));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Boolean => match parse_bool_cell(cell) {
+                    Ok(Some(b)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(b));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Date => match parse_date_cell(cell) {
+                    Ok(Some(d)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(d));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Ci11 => {
+                    let raw_ci = match cell {
+                        Data::Float(f) => Ci11::from_excel_numeric(*f)
+                            .map(|c| c.into_inner())
+                            .unwrap_or_else(|_| cell_to_text(cell)),
+                        Data::Int(i) => Ci11::from_excel_numeric(*i as f64)
+                            .map(|c| c.into_inner())
+                            .unwrap_or_else(|_| cell_to_text(cell)),
+                        _ => cell_to_text(cell),
+                    };
+                    if !raw_ci.is_empty() {
+                        fields.insert(col.key.clone(), serde_json::json!(raw_ci));
+                    }
+                }
+                FieldType::Text | FieldType::LongText | FieldType::Catalog => {
+                    let txt = cell_to_text(cell);
+                    if !txt.is_empty() {
+                        fields.insert(col.key.clone(), serde_json::json!(txt));
+                    }
+                }
+                FieldType::Calculated => {}
+            }
+        }
+
+        let excel_total_cents = get_opt(row, "total_calculado").and_then(|cell| match cell {
+            Data::Empty => None,
+            _ => parse_money_cell(cell).ok(),
+        });
+        if let Some(et) = excel_total_cents {
+            total_excel = total_excel + et;
+            if et != row_calc {
+                audit_items.push(AuditItem {
+                    id: Uuid::new_v4().to_string(),
+                    month_id: month_id.to_string(),
+                    worker_id: Some(worker_id.clone()),
+                    worker_name: col_a.clone(),
+                    ci: ci_string.clone(),
+                    kind: "total_mismatch".to_string(),
+                    severity: AuditSeverity::Error,
+                    message: format!(
+                        "Calculado ({}) difiere del total en Excel ({}).",
+                        row_calc.format_cuban(),
+                        et.format_cuban()
+                    ),
+                    field_key: Some("total_calculado".to_string()),
+                    current_value: et.format_cuban(),
+                    suggested_value: Some(row_calc.format_cuban()),
+                    status: AuditStatus::Open,
+                    created_at: now.clone(),
+                });
+            }
+        }
+
+        total_calc = total_calc + row_calc;
+        let estamento = get_opt(row, "estamento")
+            .map(cell_to_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_estamento.clone());
+        let vinculo = get_opt(row, "vinculo")
+            .map(cell_to_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_vinculo.clone());
+        let plaza_raw = get_opt(row, "plaza")
+            .map(cell_to_text)
+            .filter(|s| !s.is_empty());
+        let mut plaza = plaza_raw.unwrap_or_else(|| {
+            if vinculo == "Pluriempleo" {
+                "Pluriempleo".to_string()
+            } else {
+                "Plantilla".to_string()
+            }
+        });
+        if !seen_slots.insert((ci_string.clone(), plaza.clone())) {
+            let prefix = if vinculo == "Pluriempleo" {
+                "Pluriempleo"
+            } else {
+                row_errors.push(format!(
+                    "Fila {}: CI '{ci_string}' duplicado en plaza '{plaza}' ({col_a}).",
+                    idx + 1
+                ));
+                "Duplicado"
+            };
+            let mut seq = 2_usize;
+            loop {
+                let cand = format!("{prefix} #{seq}");
+                if seen_slots.insert((ci_string.clone(), cand.clone())) {
+                    plaza = cand;
+                    break;
+                }
+                seq += 1;
+            }
+        }
+
+        let plaza_ocupada = get_opt(row, "__plaza_ocupada")
+            .and_then(|c| parse_bool_cell(c).ok().flatten())
+            .unwrap_or(!col_d_text.is_empty());
+        let en_mision = get_opt(row, "__en_mision")
+            .and_then(|c| parse_bool_cell(c).ok().flatten())
+            .unwrap_or_else(|| {
+                vinculo.to_lowercase().contains("misión") || col_e.to_lowercase().contains("misión")
+            });
+
+        workers.push(WorkerRecord {
+            id: worker_id,
+            month_id: month_id.to_string(),
+            row_order: idx as i64,
+            estamento,
+            nombre: col_a,
+            categoria: col_b,
+            grupo: grupo_norm,
+            ci: ci_string,
+            plaza,
+            cargo: col_e,
+            vinculo,
+            plaza_ocupada,
+            en_mision,
+            excel_total_cents,
+            fields,
+            calculated_total_cents: row_calc,
+            updated_at: now.clone(),
+        });
+    }
+
+    ParsedSheetResult {
+        workers,
+        audit_items,
+        separators_skipped,
+        detected_separators,
+        total_excel_cents: total_excel,
+        total_calculated_cents: total_calc,
+        row_errors,
+    }
+}
+
+fn parse_sheet_rows_positional(
     month_id: &str,
     rows: &[Vec<Data>],
     overrides: &BTreeMap<String, String>,
@@ -578,15 +1176,18 @@ pub fn import_sheets_from_xlsx(
     }
 
     let backup = create_verified_backup(conn, db_path)?;
+    let schema = get_schema(conn)?;
+    let catalogs = get_catalogs(conn)?;
     let mut summaries = Vec::new();
 
     for map in selected {
         let month_id = format!("m-{}", Uuid::new_v4());
-        let parsed = read_sheet_for_import_with_overrides(
+        let parsed = read_sheet_for_import_with_schema(
             excel_path,
             &map.sheet_name,
             &month_id,
             &map.column_overrides,
+            &schema,
         )?;
         let now = Utc::now().to_rfc3339();
         let mut combined_audit = parsed.audit_items;
@@ -596,6 +1197,8 @@ pub fn import_sheets_from_xlsx(
                 combined_audit.push(item);
             }
         }
+        let cat_audit = find_unknown_catalog_items(&month_id, &parsed.workers, &catalogs);
+        combined_audit.extend(cat_audit);
 
         let tx = conn.transaction()?;
         if map.replace_existing {
@@ -843,9 +1446,23 @@ pub fn export_months_with_schema_to_xlsx(
         .set_num_format("#,##0.00")
         .set_align(FormatAlign::Right);
 
+    let int_fmt = Format::new()
+        .set_num_format("0")
+        .set_align(FormatAlign::Right);
+
+    let dec_fmt = Format::new()
+        .set_num_format("0.##")
+        .set_align(FormatAlign::Right);
+
+    let ci_fmt = Format::new()
+        .set_num_format("@")
+        .set_align(FormatAlign::Left);
+
     let text_fmt = Format::new().set_align(FormatAlign::Left);
 
-    let last_col_idx = schema.len().saturating_sub(1) as u16;
+    let extra_cols = [EXPORT_COL_PLAZA_OCUPADA, EXPORT_COL_EN_MISION];
+    let total_cols = schema.len() + extra_cols.len();
+    let last_col_idx = total_cols.saturating_sub(1) as u16;
     let mut used_names: HashSet<String> = HashSet::new();
 
     for (idx, (month, workers)) in sheets.iter().enumerate() {
@@ -898,6 +1515,13 @@ pub fn export_months_with_schema_to_xlsx(
             let width_chars = ((col.width as f64) / 7.5).clamp(10.0, 42.0);
             sheet.set_column_width(c as u16, width_chars).ok();
         }
+        for (offset, label) in extra_cols.iter().enumerate() {
+            let c = (schema.len() + offset) as u16;
+            sheet
+                .write_string_with_format(1, c, *label, &header_fmt)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+            sheet.set_column_width(c, 15.0).ok();
+        }
 
         let mut row_cursor: u32 = 2;
         let mut last_estamento = String::new();
@@ -945,7 +1569,7 @@ pub fn export_months_with_schema_to_xlsx(
                     }
                     "ci" => {
                         sheet
-                            .write_string_with_format(row_cursor, col_u16, &w.ci, &text_fmt)
+                            .write_string_with_format(row_cursor, col_u16, &w.ci, &ci_fmt)
                             .ok();
                     }
                     "plaza" => {
@@ -978,8 +1602,8 @@ pub fn export_months_with_schema_to_xlsx(
                             )
                             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
-                    _ => {
-                        if col.field_type == FieldType::Money {
+                    _ => match col.field_type {
+                        FieldType::Money => {
                             let cents =
                                 w.fields.get(&col.key).and_then(|v| v.as_i64()).unwrap_or(0);
                             sheet
@@ -990,7 +1614,44 @@ pub fn export_months_with_schema_to_xlsx(
                                     &money_fmt,
                                 )
                                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-                        } else {
+                        }
+                        FieldType::Integer => {
+                            if let Some(n) = w.fields.get(&col.key).and_then(|v| v.as_i64()) {
+                                sheet
+                                    .write_number_with_format(
+                                        row_cursor, col_u16, n as f64, &int_fmt,
+                                    )
+                                    .ok();
+                            }
+                        }
+                        FieldType::DecimalPercent => {
+                            if let Some(f) = w.fields.get(&col.key).and_then(|v| v.as_f64()) {
+                                sheet
+                                    .write_number_with_format(row_cursor, col_u16, f, &dec_fmt)
+                                    .ok();
+                            }
+                        }
+                        FieldType::Boolean => {
+                            if let Some(b) = w.fields.get(&col.key).and_then(|v| v.as_bool()) {
+                                let txt = if b { "Sí" } else { "No" };
+                                sheet
+                                    .write_string_with_format(row_cursor, col_u16, txt, &text_fmt)
+                                    .ok();
+                            }
+                        }
+                        FieldType::Ci11 => {
+                            let val_str = w
+                                .fields
+                                .get(&col.key)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !val_str.is_empty() {
+                                sheet
+                                    .write_string_with_format(row_cursor, col_u16, val_str, &ci_fmt)
+                                    .ok();
+                            }
+                        }
+                        _ => {
                             let val_str = w
                                 .fields
                                 .get(&col.key)
@@ -1004,9 +1665,18 @@ pub fn export_months_with_schema_to_xlsx(
                                 .write_string_with_format(row_cursor, col_u16, &val_str, &text_fmt)
                                 .ok();
                         }
-                    }
+                    },
                 }
             }
+            let base_extra = schema.len() as u16;
+            let occ_txt = if w.plaza_ocupada { "Sí" } else { "No" };
+            let mis_txt = if w.en_mision { "Sí" } else { "No" };
+            sheet
+                .write_string_with_format(row_cursor, base_extra, occ_txt, &text_fmt)
+                .ok();
+            sheet
+                .write_string_with_format(row_cursor, base_extra + 1, mis_txt, &text_fmt)
+                .ok();
             row_cursor += 1;
         }
 

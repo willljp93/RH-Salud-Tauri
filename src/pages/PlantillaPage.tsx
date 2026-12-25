@@ -63,6 +63,7 @@ const GROUP_BY_OPTIONS = [
   { value: 'categoria', label: 'Agrupar: Categoría' },
   { value: 'grupo', label: 'Agrupar: Grupo' },
   { value: 'cargo', label: 'Agrupar: Cargo' },
+  { value: 'plaza', label: 'Agrupar: Plaza' },
   { value: 'vinculo', label: 'Agrupar: Vínculo' },
   { value: 'none', label: 'Sin agrupar' },
 ];
@@ -118,16 +119,24 @@ export function PlantillaPage() {
       estamentos: filterEstamentos.length > 0 ? filterEstamentos : undefined,
       vinculos: vinculos.length > 0 ? vinculos : undefined,
       plazaOcupada: plantillaQuickFilter?.key === 'plazaOcupada' ? false : undefined,
+      groupBy: prefs.groupBy,
       page,
       pageSize: PAGE_SIZE,
     };
-  }, [currentMonthId, searchText, filterEstamentos, filterVinculos, plantillaQuickFilter, page]);
+  }, [currentMonthId, searchText, filterEstamentos, filterVinculos, plantillaQuickFilter, prefs.groupBy, page]);
 
   const { data: pageResult, error: workersError } = useWorkersPageQuery(queryParams);
   const workers = pageResult?.items ?? [];
   const totalCount = pageResult?.totalCount ?? 0;
   const filteredCount = pageResult?.filteredCount ?? 0;
   const grandTotalCents = pageResult?.grandTotalCents ?? 0;
+  const groupSummaryMap = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof pageResult>['groupSummaries'][number]>();
+    for (const s of pageResult?.groupSummaries ?? []) {
+      map.set(s.groupKey, s);
+    }
+    return map;
+  }, [pageResult?.groupSummaries]);
   const totalPages = Math.max(1, Math.ceil(filteredCount / PAGE_SIZE));
 
   const { data: schema = [] } = useSchemaQuery();
@@ -356,12 +365,13 @@ export function PlantillaPage() {
         rows={workers}
         columns={columns}
         rowHeight={prefs.cargoMode === 'under-name' ? 44 : 35}
-        searchPlaceholder="Buscar por nombre, CI (11 dígitos), plaza, cargo o estamento…"
+        searchPlaceholder="Buscar por nombre, CI, cargo, plaza o campo visible…"
         searchValue={searchText}
         onSearchChange={(val) => {
           setSearchText(val);
           setPage(1);
         }}
+        getSearchText={(w) => `${w.nombre} ${w.ci} ${w.cargo} ${w.plaza}`}
         disableClientSearchFilter
         groupByOptions={GROUP_BY_OPTIONS}
         groupBy={prefs.groupBy}
@@ -370,10 +380,22 @@ export function PlantillaPage() {
           if (prefs.groupBy === 'categoria') return w.categoria;
           if (prefs.groupBy === 'grupo') return w.grupo;
           if (prefs.groupBy === 'cargo') return w.cargo;
+          if (prefs.groupBy === 'plaza') return w.plaza;
           if (prefs.groupBy === 'vinculo') return w.vinculo;
           return w.estamento;
         }}
         summarizeGroup={(groupKey, items) => {
+          const serverSum = groupSummaryMap.get(groupKey);
+          if (serverSum) {
+            const pageNote = serverSum.count > items.length ? ` (mostrando ${items.length})` : '';
+            return {
+              groupKey,
+              label: groupKey,
+              count: serverSum.count,
+              detailText: `${serverSum.count} plazas${pageNote} · ${serverSum.occupiedCount} cubiertas · ${serverSum.vacantCount} vacantes · ${serverSum.misionCount} misión · ${serverSum.pluriempleoCount} pluriempleo`,
+              totalText: formatCubanCents(serverSum.totalCents, true),
+            };
+          }
           const cubiertas = items.filter((i) => i.plazaOcupada).length;
           const vacantes = items.length - cubiertas;
           const mision = items.filter((i) => i.enMision || i.vinculo === 'Misión').length;
@@ -462,19 +484,52 @@ export function PlantillaPage() {
           </div>
         }
         quickFilterTags={
-          plantillaQuickFilter ? (
-            <Button
-              size="small"
-              appearance="subtle"
-              icon={<DismissRegular />}
-              iconPosition="after"
-              onClick={() => {
-                setPage(1);
-                setPlantillaQuickFilter(null);
-              }}
-            >
-              Filtro activo: {plantillaQuickFilter.label}
-            </Button>
+          searchText.trim() || plantillaQuickFilter || activeFilterCount > 0 ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+              {plantillaQuickFilter && (
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  icon={<DismissRegular />}
+                  iconPosition="after"
+                  onClick={() => {
+                    setPage(1);
+                    setPlantillaQuickFilter(null);
+                  }}
+                >
+                  Filtro: {plantillaQuickFilter.label}
+                </Button>
+              )}
+              {searchText.trim() && (
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  icon={<DismissRegular />}
+                  iconPosition="after"
+                  onClick={() => {
+                    setSearchText('');
+                    setPage(1);
+                  }}
+                >
+                  Búsqueda: "{searchText.trim()}"
+                </Button>
+              )}
+              {(activeFilterCount > 0 || searchText.trim()) && (
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  onClick={() => {
+                    setSearchText('');
+                    setFilterEstamentos([]);
+                    setFilterVinculos([]);
+                    setPlantillaQuickFilter(null);
+                    setPage(1);
+                  }}
+                >
+                  Limpiar todo
+                </Button>
+              )}
+            </span>
           ) : null
         }
         topActions={
@@ -548,14 +603,18 @@ export function PlantillaPage() {
         emptyTitle={
           months.length === 0
             ? 'No hay meses creados en SQLite'
-            : 'Sin trabajadores registrados en este mes'
+            : searchText.trim() || activeFilterCount > 0
+              ? 'Sin resultados para la búsqueda o filtros activos'
+              : 'Sin trabajadores registrados en este mes'
         }
         emptyDescription={
           months.length === 0
             ? 'Cree un mes desde la pestaña Meses o importe un Excel desde Administración.'
-            : canMutate
-              ? 'Agregue un trabajador manualmente o importe una hoja Excel desde Administración.'
-              : 'Seleccione otro mes o ajuste los filtros.'
+            : searchText.trim() || activeFilterCount > 0
+              ? 'Ningún registro coincide con el criterio actual. Pulse "Limpiar todo" para ver la nómina completa del mes.'
+              : canMutate
+                ? 'Agregue un trabajador manualmente o importe una hoja Excel desde Administración.'
+                : 'Seleccione otro mes o ajuste los filtros.'
         }
       />
 

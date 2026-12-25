@@ -1,5 +1,5 @@
-export const APP_VERSION = '0.2.0';
-export const APP_BUILD = 'build 2025.02.2';
+export const APP_VERSION = '0.3.0';
+export const APP_BUILD = 'build 2025.03.0';
 
 export const ESTAMENTOS = [
   'Cuadros',
@@ -99,12 +99,27 @@ export interface WorkerRecord {
   updatedAt: string;
 }
 
+export interface GroupSummary {
+  groupKey: string;
+  label: string;
+  count: number;
+  occupiedCount: number;
+  vacantCount: number;
+  misionCount: number;
+  pluriempleoCount: number;
+  totalCents: number;
+}
+
 export interface WorkerQuery {
   monthId: string;
   search?: string;
   estamentos?: string[];
   vinculos?: string[];
+  grupos?: string[];
+  cargos?: string[];
+  plazas?: string[];
   plazaOcupada?: boolean;
+  groupBy?: string;
   page?: number;
   pageSize?: number;
 }
@@ -114,6 +129,7 @@ export interface WorkerPageResult {
   totalCount: number;
   filteredCount: number;
   grandTotalCents: number;
+  groupSummaries: GroupSummary[];
   page: number;
   pageSize: number;
 }
@@ -153,7 +169,7 @@ export interface SchemaColumn {
 
 export interface CatalogItem {
   id: string;
-  catalogKey: 'estamentos' | 'categorias' | 'vinculos' | 'cargos';
+  catalogKey: 'estamentos' | 'categorias' | 'grupos' | 'vinculos' | 'cargos';
   code: string;
   label: string;
   sortOrder: number;
@@ -177,7 +193,13 @@ export interface AuditItem {
   workerId: string | null;
   workerName: string;
   ci: string;
-  kind: 'total_mismatch' | 'invalid_ci' | 'group_normalized' | 'invalid_money' | 'duplicate_ci';
+  kind:
+    | 'total_mismatch'
+    | 'invalid_ci'
+    | 'group_normalized'
+    | 'invalid_money'
+    | 'duplicate_ci'
+    | 'unknown_catalog';
   severity: AuditSeverity;
   message: string;
   fieldKey: string | null;
@@ -185,6 +207,22 @@ export interface AuditItem {
   suggestedValue: string | null;
   status: AuditStatus;
   createdAt: string;
+}
+
+export interface AuditBatchOutcome {
+  id: string;
+  status: 'applied' | 'ignored' | 'reopened' | 'not_applied' | 'error';
+  reason: string;
+}
+
+export interface AuditBatchResult {
+  items: AuditItem[];
+  appliedCount: number;
+  ignoredCount: number;
+  reopenedCount: number;
+  notAppliedCount: number;
+  errorCount: number;
+  outcomes: AuditBatchOutcome[];
 }
 
 export interface DashboardWidget {
@@ -217,8 +255,19 @@ export interface DashboardChartData {
   points: DashboardChartPoint[];
 }
 
+export interface DashboardFilter {
+  search?: string;
+  estamentos?: string[];
+  vinculos?: string[];
+  grupos?: string[];
+  cargos?: string[];
+  plazas?: string[];
+  plazaOcupada?: boolean;
+}
+
 export interface DashboardSummaryResponse {
   monthId: string;
+  totalWorkerCount: number;
   workerCount: number;
   kpis: DashboardKpiValue[];
   charts: DashboardChartData[];
@@ -266,6 +315,14 @@ export interface BackupInfo {
   integrityOk: boolean;
   verifiedTables: string;
   createdAt: string;
+}
+
+export interface RestoreBackupResult {
+  restoredFrom: string;
+  safetyBackupPath: string;
+  restoredSha256: string;
+  verifiedTables: string;
+  sessionsRevoked: number;
 }
 
 export interface ImportSheetPreview {

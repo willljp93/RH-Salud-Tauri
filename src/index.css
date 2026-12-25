@@ -1,8 +1,8 @@
 /* Fluent UI React v9 Windows 11 base styling — sin Tailwind ni shadcn */
 
 :root {
-  --font-ui: "Segoe UI Variable", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --font-ui: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
   --radius-control: 6px;
   --radius-surface: 8px;
 }

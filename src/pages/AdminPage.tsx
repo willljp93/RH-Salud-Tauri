@@ -226,6 +226,7 @@ export function AdminPage() {
   // --- Catálogos ---
   const [catFilter, setCatFilter] = useState<CatalogItem['catalogKey']>('cargos');
   const [newCatLabel, setNewCatLabel] = useState('');
+  const [catModal, setCatModal] = useState<CatalogItem | null>(null);
 
   // --- Escalas ---
   const [scaleDrafts, setScaleDrafts] = useState<Record<string, string>>({});
@@ -260,6 +261,10 @@ export function AdminPage() {
   const [dangerAction, setDangerAction] = useState<'clear_month' | 'delete_month' | 'reset_db' | null>(null);
   const [dangerMonthId, setDangerMonthId] = useState<string>('');
   const [dangerText, setDangerText] = useState('');
+  const [restorePath, setRestorePath] = useState('');
+  const [restoreSha, setRestoreSha] = useState('');
+  const [restoreConfirm, setRestoreConfirm] = useState('');
+  const [restoring, setRestoring] = useState(false);
 
   const activeMeta = SECTIONS.find((s) => s.key === adminSection) ?? SECTIONS[0];
 
@@ -646,7 +651,7 @@ export function AdminPage() {
       {adminSection === 'catalogos' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', flex: 1, minHeight: '340px' }}>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-            {(['estamentos', 'categorias', 'vinculos', 'cargos'] as const).map((k) => (
+            {(['estamentos', 'categorias', 'grupos', 'vinculos', 'cargos'] as const).map((k) => (
               <Button
                 key={k}
                 size="small"
@@ -698,6 +703,7 @@ export function AdminPage() {
             columns={catCols}
             getSearchText={(c) => `${c.code} ${c.label}`}
             canEdit
+            onEditRow={(c) => setCatModal(c)}
             onDeleteRow={async (c) => {
               try {
                 await dataAdapter.deleteCatalogItem(c.id);
@@ -1278,14 +1284,188 @@ export function AdminPage() {
               </Text>
             ) : (
               backups.slice(0, 8).map((b) => (
-                <Text key={b.id || b.sha256 + b.createdAt} size={200} className="mono-num" style={{ display: 'block' }}>
-                  {b.integrityOk ? 'OK' : 'ERR'} · {b.path} · {b.verifiedTables} · sha256:{b.sha256.slice(0, 12)}… · {formatDateTimeLocale(b.createdAt)}
-                </Text>
+                <div
+                  key={b.id || b.sha256 + b.createdAt}
+                  style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}
+                >
+                  <Text size={200} className="mono-num" style={{ flex: 1 }}>
+                    {b.integrityOk ? 'OK' : 'ERR'} · {b.path} · {b.verifiedTables} · sha256:{b.sha256.slice(0, 12)}… · {formatDateTimeLocale(b.createdAt)}
+                  </Text>
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    onClick={() => {
+                      setRestorePath(b.path);
+                      setRestoreSha(b.sha256);
+                      setRestoreConfirm('');
+                    }}
+                  >
+                    Seleccionar
+                  </Button>
+                </div>
               ))
             )}
           </Card>
+
+          <Card style={{ padding: '14px', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <Text weight="semibold" size={400}>
+              Restaurar respaldo verificado
+            </Text>
+            <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+              Valida existencia, SHA-256 (si se especifica), integridad SQLite y tablas base. Antes de sustituir la base activa se crea un respaldo previo automático, y ante cualquier fallo se revierte sin afectar los datos actuales. Al finalizar se cierran todas las sesiones.
+            </Text>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '8px', alignItems: 'end' }}>
+              <Field label="Ruta del archivo de respaldo (.sqlite)">
+                <Input
+                  value={restorePath}
+                  onChange={(_, d) => setRestorePath(d.value)}
+                  placeholder="Seleccione un respaldo o indique la ruta completa…"
+                  className="mono-num"
+                />
+              </Field>
+              <Button
+                appearance="outline"
+                onClick={async () => {
+                  try {
+                    const picked = await dataAdapter.pickBackupFile();
+                    if (picked) {
+                      setRestorePath(picked);
+                      setRestoreSha('');
+                    }
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'No se pudo seleccionar archivo',
+                      body: err instanceof Error ? err.message : 'Error abriendo selector.',
+                    });
+                  }
+                }}
+              >
+                Examinar…
+              </Button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+              <Field label="SHA-256 esperado (opcional)">
+                <Input
+                  value={restoreSha}
+                  onChange={(_, d) => setRestoreSha(d.value)}
+                  placeholder="Se autocompleta al elegir de la lista"
+                  className="mono-num"
+                />
+              </Field>
+              <Field label="Escriba exactamente: RESTAURAR RESPALDO">
+                <Input
+                  value={restoreConfirm}
+                  onChange={(_, d) => setRestoreConfirm(d.value)}
+                  placeholder="RESTAURAR RESPALDO"
+                  className="mono-num"
+                />
+              </Field>
+            </div>
+            <div>
+              <Button
+                appearance="primary"
+                style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
+                disabled={
+                  restoring ||
+                  !restorePath.trim() ||
+                  restoreConfirm.trim() !== 'RESTAURAR RESPALDO'
+                }
+                onClick={async () => {
+                  setRestoring(true);
+                  try {
+                    const res = await dataAdapter.restoreBackup(
+                      restorePath.trim(),
+                      restoreSha.trim() || null,
+                      restoreConfirm.trim()
+                    );
+                    qc.clear();
+                    pushBanner({
+                      intent: 'success',
+                      title: 'Base de datos restaurada',
+                      body: `Restaurado desde ${res.restoredFrom}. Respaldo previo: ${res.safetyBackupPath}. Inicie sesión nuevamente.`,
+                    });
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'Restauración cancelada (base intacta)',
+                      body: err instanceof Error ? err.message : 'No se pudo restaurar el respaldo.',
+                    });
+                  } finally {
+                    setRestoring(false);
+                  }
+                }}
+              >
+                {restoring ? 'Verificando y restaurando…' : 'Restaurar respaldo ahora'}
+              </Button>
+            </div>
+          </Card>
         </div>
       )}
+
+      {/* Modal edición opción de catálogo */}
+      <Dialog open={Boolean(catModal)} onOpenChange={(_, d) => !d.open && setCatModal(null)}>
+        <DialogSurface style={{ maxWidth: '420px' }}>
+          {catModal && (
+            <DialogBody>
+              <DialogTitle>Editar opción de catálogo</DialogTitle>
+              <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <Field label="Código">
+                  <Input
+                    value={catModal.code}
+                    onChange={(_, d) => setCatModal({ ...catModal, code: d.value })}
+                  />
+                </Field>
+                <Field label="Etiqueta / Nombre *">
+                  <Input
+                    value={catModal.label}
+                    onChange={(_, d) => setCatModal({ ...catModal, label: d.value })}
+                  />
+                </Field>
+                <Field label="Orden">
+                  <Input
+                    type="number"
+                    value={String(catModal.sortOrder)}
+                    onChange={(_, d) => setCatModal({ ...catModal, sortOrder: Number(d.value) || 0 })}
+                  />
+                </Field>
+                <Switch
+                  checked={catModal.active}
+                  label="Activo (desactivar conserva registros históricos)"
+                  onChange={(_, d) => setCatModal({ ...catModal, active: d.checked })}
+                />
+              </DialogContent>
+              <DialogActions>
+                <Button appearance="secondary" onClick={() => setCatModal(null)}>
+                  Cancelar
+                </Button>
+                <Button
+                  appearance="primary"
+                  disabled={!catModal.label.trim()}
+                  onClick={async () => {
+                    try {
+                      await saveCatalog.mutateAsync({
+                        ...catModal,
+                        code: catModal.code.trim(),
+                        label: catModal.label.trim(),
+                      });
+                      setCatModal(null);
+                    } catch (err) {
+                      pushBanner({
+                        intent: 'error',
+                        title: 'Error actualizando catálogo',
+                        body: err instanceof Error ? err.message : 'No se pudo guardar.',
+                      });
+                    }
+                  }}
+                >
+                  Guardar cambios
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          )}
+        </DialogSurface>
+      </Dialog>
 
       {/* Modal edición columna de esquema */}
       <Dialog open={Boolean(schemaModal)} onOpenChange={(_, d) => !d.open && setSchemaModal(null)}>

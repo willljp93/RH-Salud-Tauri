@@ -19,6 +19,7 @@ import {
   Option,
   Switch,
   Text,
+  Textarea,
   tokens,
 } from '@fluentui/react-components';
 import { AddRegular, SaveRegular } from '@fluentui/react-icons';
@@ -87,6 +88,18 @@ interface WorkerModalProps {
   onSave: (worker: WorkerRecord) => Promise<void>;
 }
 
+const BASE_KEYS = new Set([
+  'nombre',
+  'categoria',
+  'grupo',
+  'ci',
+  'cargo',
+  'estamento',
+  'vinculo',
+  'plaza',
+  'total_calculado',
+]);
+
 export function WorkerModal({
   open,
   monthId,
@@ -103,6 +116,8 @@ export function WorkerModal({
   const styles = useStyles();
   const [moneyInputs, setMoneyInputs] = useState<Record<string, string>>({});
   const [moneyErrors, setMoneyErrors] = useState<Record<string, string>>({});
+  const [dynamicInputs, setDynamicInputs] = useState<Record<string, string | boolean>>({});
+  const [dynamicErrors, setDynamicErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -110,6 +125,14 @@ export function WorkerModal({
     () =>
       schema
         .filter((c) => c.fieldType === 'money')
+        .sort((a, b) => a.sortOrder - b.sortOrder),
+    [schema]
+  );
+
+  const extraColumns = useMemo(
+    () =>
+      schema
+        .filter((c) => !BASE_KEYS.has(c.key) && c.fieldType !== 'money')
         .sort((a, b) => a.sortOrder - b.sortOrder),
     [schema]
   );
@@ -141,6 +164,7 @@ export function WorkerModal({
     if (!open) return;
     setFormError(null);
     setMoneyErrors({});
+    setDynamicErrors({});
     if (initialWorker) {
       reset({
         nombre: initialWorker.nombre,
@@ -163,6 +187,16 @@ export function WorkerModal({
         initialMoney[col.key] = cents === 0 ? '' : formatCubanCents(cents);
       }
       setMoneyInputs(initialMoney);
+      const initialDyn: Record<string, string | boolean> = {};
+      for (const col of extraColumns) {
+        const v = initialWorker.fields[col.key];
+        if (col.fieldType === 'boolean') {
+          initialDyn[col.key] = Boolean(v);
+        } else {
+          initialDyn[col.key] = v === null || v === undefined ? '' : String(v);
+        }
+      }
+      setDynamicInputs(initialDyn);
     } else {
       reset({
         nombre: '',
@@ -177,8 +211,17 @@ export function WorkerModal({
         enMision: false,
       });
       setMoneyInputs({});
+      const defaults: Record<string, string | boolean> = {};
+      for (const col of extraColumns) {
+        if (col.fieldType === 'boolean') {
+          defaults[col.key] = col.defaultValue === 'true' || col.defaultValue === '1';
+        } else {
+          defaults[col.key] = col.defaultValue ?? '';
+        }
+      }
+      setDynamicInputs(defaults);
     }
-  }, [open, initialWorker, moneyColumns, reset]);
+  }, [open, initialWorker, moneyColumns, extraColumns, reset]);
 
   const liveTotalCents = useMemo(() => {
     let sum = 0;
@@ -246,10 +289,60 @@ export function WorkerModal({
       }
     }
 
-    if (Object.keys(nextMoneyErrors).length > 0) {
+    const nextDynErrors: Record<string, string> = {};
+    for (const col of extraColumns) {
+      if (col.fieldType === 'calculated') continue;
+      if (col.fieldType === 'boolean') {
+        nextFields[col.key] = Boolean(dynamicInputs[col.key]);
+        continue;
+      }
+      const raw = String(dynamicInputs[col.key] ?? '').trim();
+      if (!raw) {
+        if (col.required) {
+          nextDynErrors[col.key] = `El campo '${col.label}' es obligatorio.`;
+        } else {
+          // Al editar, solo borramos si el campo ya estaba vacío o el usuario lo vació explícitamente
+          if (initialWorker && col.key in initialWorker.fields && initialWorker.fields[col.key] !== null) {
+            nextFields[col.key] = null;
+          }
+        }
+        continue;
+      }
+      if (col.fieldType === 'integer') {
+        if (!/^-?\d+$/.test(raw)) {
+          nextDynErrors[col.key] = 'Ingrese un número entero.';
+        } else {
+          nextFields[col.key] = Number.parseInt(raw, 10);
+        }
+      } else if (col.fieldType === 'decimal_percent') {
+        const num = Number(raw.replace(',', '.'));
+        if (!Number.isFinite(num)) {
+          nextDynErrors[col.key] = 'Ingrese un número decimal válido.';
+        } else {
+          nextFields[col.key] = num;
+        }
+      } else if (col.fieldType === 'date') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+          nextDynErrors[col.key] = 'Use el formato AAAA-MM-DD.';
+        } else {
+          nextFields[col.key] = raw;
+        }
+      } else if (col.fieldType === 'ci11') {
+        if (!isValidCi11(raw)) {
+          nextDynErrors[col.key] = 'Debe contener exactamente 11 dígitos.';
+        } else {
+          nextFields[col.key] = normalizeCi11(raw);
+        }
+      } else {
+        nextFields[col.key] = raw;
+      }
+    }
+
+    if (Object.keys(nextMoneyErrors).length > 0 || Object.keys(nextDynErrors).length > 0) {
       setMoneyErrors(nextMoneyErrors);
+      setDynamicErrors(nextDynErrors);
       setFormError(
-        'Corrija los importes inválidos antes de guardar (formato cubano: ej. 4.500 o 4.500,50).'
+        'Corrija los campos inválidos antes de guardar (importes en formato cubano, fechas AAAA-MM-DD, enteros/decimales).'
       );
       return;
     }
@@ -524,6 +617,133 @@ export function WorkerModal({
                   </Field>
                 ))}
               </div>
+
+              {extraColumns.length > 0 && (
+                <>
+                  <Text size={300} weight="semibold" style={{ display: 'block', marginBottom: '8px' }}>
+                    Campos adicionales del esquema
+                  </Text>
+                  <div className={styles.gridMoney}>
+                    {extraColumns.map((col) => {
+                      if (col.fieldType === 'boolean') {
+                        return (
+                          <div key={col.key} style={{ display: 'flex', alignItems: 'center', minHeight: '36px' }}>
+                            <Switch
+                              checked={Boolean(dynamicInputs[col.key])}
+                              onChange={(_, d) =>
+                                setDynamicInputs((prev) => ({ ...prev, [col.key]: d.checked }))
+                              }
+                              label={`${col.label}${col.required ? ' *' : ''}`}
+                            />
+                          </div>
+                        );
+                      }
+                      if (col.fieldType === 'long_text') {
+                        return (
+                          <Field
+                            key={col.key}
+                            label={`${col.label}${col.required ? ' *' : ''}`}
+                            validationMessage={dynamicErrors[col.key]}
+                            style={{ gridColumn: '1 / -1' }}
+                          >
+                            <Textarea
+                              value={String(dynamicInputs[col.key] ?? '')}
+                              onChange={(_, d) => {
+                                setDynamicInputs((prev) => ({ ...prev, [col.key]: d.value }));
+                                setDynamicErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next[col.key];
+                                  return next;
+                                });
+                              }}
+                              rows={2}
+                            />
+                          </Field>
+                        );
+                      }
+                      if (col.fieldType === 'catalog') {
+                        const opts = catalogs.filter(
+                          (c) => c.catalogKey === col.catalogKey && c.active
+                        );
+                        return (
+                          <Field
+                            key={col.key}
+                            label={`${col.label}${col.required ? ' *' : ''}`}
+                            validationMessage={dynamicErrors[col.key]}
+                          >
+                            <Combobox
+                              freeform
+                              value={String(dynamicInputs[col.key] ?? '')}
+                              onOptionSelect={(_, d) =>
+                                d.optionValue &&
+                                setDynamicInputs((prev) => ({ ...prev, [col.key]: d.optionValue ?? '' }))
+                              }
+                              onInput={(e) =>
+                                setDynamicInputs((prev) => ({
+                                  ...prev,
+                                  [col.key]: (e.target as HTMLInputElement).value,
+                                }))
+                              }
+                            >
+                              {opts.map((o) => (
+                                <Option key={o.id} value={o.label}>
+                                  {o.label}
+                                </Option>
+                              ))}
+                            </Combobox>
+                          </Field>
+                        );
+                      }
+                      if (col.fieldType === 'calculated') {
+                        return (
+                          <Field key={col.key} label={`${col.label} (calculado)`}>
+                            <Input readOnly value={String(dynamicInputs[col.key] ?? '')} />
+                          </Field>
+                        );
+                      }
+                      const inputType =
+                        col.fieldType === 'date' ? 'date' : 'text';
+                      const placeholder =
+                        col.fieldType === 'integer'
+                          ? '0'
+                          : col.fieldType === 'decimal_percent'
+                            ? '0.00'
+                            : col.fieldType === 'ci11'
+                              ? '00120545678'
+                              : '';
+                      return (
+                        <Field
+                          key={col.key}
+                          label={`${col.label}${col.required ? ' *' : ''}${!col.visible ? ' (oculta)' : ''}`}
+                          validationMessage={dynamicErrors[col.key]}
+                        >
+                          <Input
+                            type={inputType}
+                            maxLength={col.fieldType === 'ci11' ? 11 : undefined}
+                            placeholder={placeholder}
+                            className={
+                              col.fieldType === 'integer' ||
+                              col.fieldType === 'decimal_percent' ||
+                              col.fieldType === 'ci11'
+                                ? 'mono-num'
+                                : undefined
+                            }
+                            value={String(dynamicInputs[col.key] ?? '')}
+                            onChange={(_, d) => {
+                              setDynamicInputs((prev) => ({ ...prev, [col.key]: d.value }));
+                              setDynamicErrors((prev) => {
+                                const next = { ...prev };
+                                delete next[col.key];
+                                return next;
+                              });
+                            }}
+                          />
+                        </Field>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
               <div className={styles.totalStrip}>
                 <Text size={300} weight="semibold">

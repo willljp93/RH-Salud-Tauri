@@ -279,8 +279,12 @@ function WorkspaceShell() {
   return (
     <FluentProvider theme={fluentTheme} style={{ height: '100%' }}>
       <div className={shellClass} style={{ height: '100vh', width: '100vw' }}>
-        {!sessionUser ? (
-          <AuthGate onAuthenticated={handleAuthenticated} />
+        {!sessionUser || sessionUser.mustChangePassword ? (
+          <AuthGate
+            onAuthenticated={handleAuthenticated}
+            forceChangeSession={sessionUser?.mustChangePassword ? { user: sessionUser, token: useAppStore.getState().sessionToken ?? '', expiresAt: '' } : null}
+            onLogout={handleLogout}
+          />
         ) : (
           <div className={styles.shell}>
             {/* Panel lateral Windows 11 */}

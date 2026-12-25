@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 — 2026-12-25
+
+### Paquete de correcciones previas a prueba (sin pantallas nuevas)
+- **Excel A–Z ida y vuelta (`crates/rh-core/src/excel.rs`)**:
+  - Exportación en orden estable de todas las columnas exportables del esquema más `Plaza cubierta` y `En misión`, con tipos nativos Excel (`money`, `integer`, `decimal_percent`, `boolean`, `ci11` como texto `@`, fechas) y exclusión explícita documentada de campos internos (`id`, `month_id`, `row_order`, `updated_at`, `excel_total_cents`).
+  - Importador dinámico por encabezados (`parse_sheet_rows_with_schema`) con fallback al mapa posicional `FEBRERO` para libros heredados y auditoría `unknown_catalog` para valores fuera de catálogo.
+- **Búsqueda y subtotales de todo el mes (`service.rs`, `PlantillaPage.tsx`)**:
+  - Restaurado el buscador en Plantilla (`getSearchText`), búsqueda extendida a todos los campos dinámicos `fields`, estado vacío honesto y botón de limpieza.
+  - `GroupSummary` calculado en Rust sobre todo el mes filtrado antes de paginar (`list_workers_paginated`), incluyendo agrupación por `plaza`.
+- **Seguridad `v3`: tokens con SHA-256, rate limit y `must_change_password` (`db.rs`, `auth.rs`, `src-tauri/src/lib.rs`, `App.tsx`, `AuthGate.tsx`)**:
+  - Migración `v3`: `sessions.token` migrado a `sessions.token_hash` (SHA-256 hex) y nueva tabla `auth_rate_limits` para bloqueo temporal progresivo (5 fallos → 30 s, máx. 900 s, nunca permanente) en login y recuperación.
+  - `require_password_changed` aplicado en todos los comandos protegidos de Rust (solo se permiten `cmd_validate_session`, `cmd_logout` y `cmd_change_password`) y bloqueo real en UI hasta cambiar la contraseña.
+- **Formulario completo, catálogos, auditoría honesta y filtros de Dashboard (`service.rs`, `audit.rs`, `WorkerModal.tsx`, `AuditoriaPage.tsx`, `DashboardPage.tsx`, `AdminPage.tsx`)**:
+  - `WorkerModal` y `validate_and_normalize_dynamic_fields` cubren y validan todos los tipos de campo del esquema preservando valores no editados.
+  - Catálogos ampliados con `grupos`, edición y desactivación (`active`) y bloqueo `Conflict` al intentar eliminar elementos en uso.
+  - `AuditBatchResult` reporta resultados exactos (`applied`, `ignored`, `reopened`, `not_applied`, `error`) sin marcar como aplicados ítems que no modificaron la BD.
+  - Dashboard reutiliza el mismo helper de filtros en Rust (`DashboardFilter`) y muestra indicador visible de filtros activos.
+- **Restauración verificada de respaldos (`db.rs`, `src-tauri/src/lib.rs`, `AdminPage.tsx`)**:
+  - Nueva acción `cmd_restore_backup` en Zona Peligrosa: verifica archivo, SHA-256 opcional, `PRAGMA integrity_check` y tablas base; crea respaldo previo; intercambio seguro con reversión ante fallos; revoca sesiones activas y audita la restauración.
+- **Limpieza de plantilla, fuentes y licencias (`index.html`, `src/index.css`, `package.json`, `package-lock.json`, `.env.example`, `THIRD_PARTY_LICENSES.md`)**:
+  - Eliminados enlaces externos de Google Fonts, tipografías web no locales y placeholders `GEMINI_API_KEY` / `APP_URL`.
+  - Renombrado `package.json` y `package-lock.json` a `rh-salud-tauri` (`0.3.0`) y añadidos `rand_core` y herramientas de compilación frontend a `THIRD_PARTY_LICENSES.md`.
+- **Pendiente documentado**: generación de `Cargo.lock` y ejecución real de `cargo fmt`/`clippy`/`test --workspace --locked`/`tauri build` en `windows-latest` o estación Windows con Rust instalado.
+
 ## 0.2.0 — 2026-12-25
 
 ### Conectado end-to-end contra Rust + SQLite (sin pantallas nuevas)

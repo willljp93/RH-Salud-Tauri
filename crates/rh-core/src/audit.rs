@@ -5,8 +5,11 @@ use uuid::Uuid;
 
 use crate::auth::require_admin;
 use crate::ci::{normalize_grupo, Ci11};
-use crate::error::{RhError, RhResult};
-use crate::models::{AuditItem, AuditSeverity, AuditStatus, UserAccount, WorkerRecord};
+use crate::error::RhResult;
+use crate::models::{
+    AuditBatchOutcome, AuditBatchResult, AuditItem, AuditSeverity, AuditStatus, UserAccount,
+    WorkerRecord,
+};
 use crate::money::MoneyCents;
 
 /// Ejecuta reglas reales de auditoría sobre un mes:
@@ -206,76 +209,212 @@ pub fn list_audit_items(conn: &Connection, month_id: Option<&str>) -> RhResult<V
     Ok(items)
 }
 
-type AuditMetaRow = Option<(String, Option<String>, Option<String>, Option<String>)>;
+type AuditMetaRow = Option<(
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+)>;
 
 pub fn update_audit_status(
     conn: &mut Connection,
     actor: &UserAccount,
     ids: &[String],
     status: AuditStatus,
-) -> RhResult<Vec<AuditItem>> {
+) -> RhResult<AuditBatchResult> {
     require_admin(actor)?;
     if ids.is_empty() {
-        return list_audit_items(conn, None);
+        return Ok(AuditBatchResult {
+            items: list_audit_items(conn, None)?,
+            applied_count: 0,
+            ignored_count: 0,
+            reopened_count: 0,
+            not_applied_count: 0,
+            error_count: 0,
+            outcomes: Vec::new(),
+        });
     }
-
-    let status_str = match status {
-        AuditStatus::Open => "open",
-        AuditStatus::Applied => "applied",
-        AuditStatus::Ignored => "ignored",
-    };
 
     let tx = conn.transaction()?;
     let now = Utc::now().to_rfc3339();
+    let mut applied_count = 0_usize;
+    let mut ignored_count = 0_usize;
+    let mut reopened_count = 0_usize;
+    let mut not_applied_count = 0_usize;
+    let mut error_count = 0_usize;
+    let mut outcomes = Vec::new();
+
     for id in ids {
         let row: AuditMetaRow = tx
             .query_row(
-                "SELECT month_id, worker_id, field_key, suggested_value
+                "SELECT month_id, worker_id, field_key, suggested_value, status
                  FROM audit_items WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .ok();
 
-        let Some((month_id, worker_id, field_key, suggested_value)) = row else {
-            let msg = format!("Hallazgo de auditoría '{id}' no encontrado.");
-            return Err(RhError::NotFound(msg));
+        let Some((month_id, worker_id, field_key, suggested_value, current_status)) = row else {
+            error_count += 1;
+            outcomes.push(AuditBatchOutcome {
+                id: id.clone(),
+                outcome: "error".to_string(),
+                reason: format!("Hallazgo '{id}' no encontrado."),
+            });
+            continue;
         };
 
-        if status == AuditStatus::Applied {
-            if let (Some(wid), Some(fkey)) = (worker_id.as_deref(), field_key.as_deref()) {
-                let closed: i64 = tx.query_row(
-                    "SELECT closed FROM months WHERE month_id = ?1",
-                    params![month_id],
-                    |r| r.get(0),
+        match status {
+            AuditStatus::Ignored => {
+                tx.execute(
+                    "UPDATE audit_items SET status = 'ignored' WHERE id = ?1",
+                    params![id],
                 )?;
-                if closed != 0 {
-                    return Err(RhError::MonthClosed(month_id));
+                ignored_count += 1;
+                outcomes.push(AuditBatchOutcome {
+                    id: id.clone(),
+                    outcome: "ignored".to_string(),
+                    reason: "Marcado como ignorado.".to_string(),
+                });
+            }
+            AuditStatus::Open => {
+                tx.execute(
+                    "UPDATE audit_items SET status = 'open' WHERE id = ?1",
+                    params![id],
+                )?;
+                reopened_count += 1;
+                outcomes.push(AuditBatchOutcome {
+                    id: id.clone(),
+                    outcome: "reopened".to_string(),
+                    reason: "Reabierto como pendiente.".to_string(),
+                });
+            }
+            AuditStatus::Applied => {
+                if current_status == "applied" {
+                    not_applied_count += 1;
+                    outcomes.push(AuditBatchOutcome {
+                        id: id.clone(),
+                        outcome: "not_applied".to_string(),
+                        reason: "El hallazgo ya estaba marcado como aplicado.".to_string(),
+                    });
+                    continue;
                 }
-                if fkey == "grupo" {
-                    if let Some(sugg) = suggested_value.as_deref() {
-                        tx.execute(
+                if current_status == "ignored" {
+                    not_applied_count += 1;
+                    outcomes.push(AuditBatchOutcome {
+                        id: id.clone(),
+                        outcome: "not_applied".to_string(),
+                        reason: "El hallazgo está ignorado; reábralo antes de intentar aplicarlo."
+                            .to_string(),
+                    });
+                    continue;
+                }
+
+                let (Some(wid), Some(fkey)) = (worker_id.as_deref(), field_key.as_deref()) else {
+                    not_applied_count += 1;
+                    outcomes.push(AuditBatchOutcome {
+                        id: id.clone(),
+                        outcome: "not_applied".to_string(),
+                        reason: "Sin corrección automática aplicable; corrija manualmente."
+                            .to_string(),
+                    });
+                    continue;
+                };
+
+                let closed: Option<i64> = tx
+                    .query_row(
+                        "SELECT closed FROM months WHERE month_id = ?1",
+                        params![month_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                match closed {
+                    None => {
+                        error_count += 1;
+                        outcomes.push(AuditBatchOutcome {
+                            id: id.clone(),
+                            outcome: "error".to_string(),
+                            reason: "El mes asociado al hallazgo ya no existe.".to_string(),
+                        });
+                        continue;
+                    }
+                    Some(c) if c != 0 => {
+                        error_count += 1;
+                        outcomes.push(AuditBatchOutcome {
+                            id: id.clone(),
+                            outcome: "error".to_string(),
+                            reason: "El mes está cerrado y no permite correcciones.".to_string(),
+                        });
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+
+                let affected_res = if fkey == "grupo" {
+                    if let Some(sugg) = suggested_value.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        Ok(tx.execute(
                             "UPDATE workers SET grupo = ?1, updated_at = ?2 WHERE id = ?3",
                             params![sugg, now, wid],
-                        )?;
+                        )?)
+                    } else {
+                        Err("No hay un valor sugerido para corregir el grupo.")
                     }
                 } else if fkey == "total_calculado" {
-                    tx.execute(
+                    Ok(tx.execute(
                         "UPDATE workers
                          SET excel_total_cents = calculated_total_cents, updated_at = ?1
                          WHERE id = ?2",
                         params![now, wid],
-                    )?;
+                    )?)
+                } else {
+                    Err("Este tipo de hallazgo requiere corrección manual en Plantilla.")
+                };
+
+                match affected_res {
+                    Ok(affected) if affected > 0 => {
+                        tx.execute(
+                            "UPDATE audit_items SET status = 'applied' WHERE id = ?1",
+                            params![id],
+                        )?;
+                        applied_count += 1;
+                        outcomes.push(AuditBatchOutcome {
+                            id: id.clone(),
+                            outcome: "applied".to_string(),
+                            reason: "Corrección aplicada en SQLite.".to_string(),
+                        });
+                    }
+                    Ok(_) => {
+                        not_applied_count += 1;
+                        outcomes.push(AuditBatchOutcome {
+                            id: id.clone(),
+                            outcome: "not_applied".to_string(),
+                            reason: "No se modificó ningún trabajador (registro inexistente)."
+                                .to_string(),
+                        });
+                    }
+                    Err(reason) => {
+                        not_applied_count += 1;
+                        outcomes.push(AuditBatchOutcome {
+                            id: id.clone(),
+                            outcome: "not_applied".to_string(),
+                            reason: reason.to_string(),
+                        });
+                    }
                 }
             }
         }
-
-        tx.execute(
-            "UPDATE audit_items SET status = ?1 WHERE id = ?2",
-            params![status_str, id],
-        )?;
     }
 
     tx.commit()?;
-    list_audit_items(conn, None)
+    Ok(AuditBatchResult {
+        items: list_audit_items(conn, None)?,
+        applied_count,
+        ignored_count,
+        reopened_count,
+        not_applied_count,
+        error_count,
+        outcomes,
+    })
 }

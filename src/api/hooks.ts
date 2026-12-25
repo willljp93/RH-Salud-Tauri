@@ -4,6 +4,7 @@ import type {
   AdminUserSaveInput,
   AuditStatus,
   CatalogItem,
+  DashboardFilter,
   DashboardWidget,
   SalaryScale,
   SchemaColumn,
@@ -20,7 +21,8 @@ export const qk = {
   scales: ['scales'] as const,
   audit: (monthId?: string) => ['audit', monthId ?? 'all'] as const,
   dashboard: ['dashboard-widgets'] as const,
-  dashboardSummary: (monthId: string) => ['dashboard-summary', monthId] as const,
+  dashboardSummary: (monthId: string, filter?: DashboardFilter) =>
+    ['dashboard-summary', monthId, filter ?? {}] as const,
   users: ['users'] as const,
   authAudit: ['auth-audit'] as const,
   compare: (baseId: string, targetId: string) => ['compare', baseId, targetId] as const,
@@ -70,10 +72,10 @@ export function useDashboardWidgetsQuery() {
   return useQuery({ queryKey: qk.dashboard, queryFn: () => dataAdapter.getDashboardWidgets() });
 }
 
-export function useDashboardSummaryQuery(monthId: string) {
+export function useDashboardSummaryQuery(monthId: string, filter?: DashboardFilter) {
   return useQuery({
-    queryKey: qk.dashboardSummary(monthId),
-    queryFn: () => dataAdapter.getDashboardSummary(monthId),
+    queryKey: qk.dashboardSummary(monthId, filter),
+    queryFn: () => dataAdapter.getDashboardSummary(monthId, filter),
     enabled: Boolean(monthId),
   });
 }

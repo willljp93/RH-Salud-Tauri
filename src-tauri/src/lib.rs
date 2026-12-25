@@ -5,17 +5,20 @@ use rh_core::audit::{list_audit_items, update_audit_status};
 use rh_core::auth::{
     admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin,
     change_password, list_auth_audit_logs, list_users, login_session, logout_session,
-    needs_first_run_setup, require_admin, reset_password_with_recovery_code, validate_session,
+    needs_first_run_setup, record_auth_audit, require_admin, require_password_changed,
+    reset_password_with_recovery_code, validate_session,
 };
-use rh_core::db::{create_verified_backup, default_db_path, list_backups, open_database};
+use rh_core::db::{
+    create_verified_backup, default_db_path, list_backups, open_database, restore_verified_backup,
+};
 use rh_core::error::{ErrorPayload, RhError};
 use rh_core::excel::{export_workbook_from_db, import_sheets_from_xlsx, preview_xlsx};
 use rh_core::models::{
-    AdminUserSaveInput, AdminUserSaveResult, AuditItem, AuditStatus, AuthAuditEntry, BackupInfo,
-    BootstrapResult, CatalogItem, ComparisonReport, DashboardSummaryResponse, DashboardWidget,
-    ExportScope, ImportSheetMapping, ImportSummary, MonthRecord, PasswordResetResult, SalaryScale,
-    SchemaColumn, SessionInfo, SheetPreview, UserAccount, WorkerPageResult, WorkerQuery,
-    WorkerRecord,
+    AdminUserSaveInput, AdminUserSaveResult, AuditBatchResult, AuditItem, AuditStatus,
+    AuthAuditEntry, BackupInfo, BootstrapResult, CatalogItem, ComparisonReport, DashboardFilter,
+    DashboardSummaryResponse, DashboardWidget, ExportScope, ImportSheetMapping, ImportSummary,
+    MonthRecord, PasswordResetResult, RestoreBackupResult, SalaryScale, SchemaColumn, SessionInfo,
+    SheetPreview, UserAccount, WorkerPageResult, WorkerQuery, WorkerRecord,
 };
 use rh_core::service::{
     apply_salary_scales_to_open_months, clear_month_with_backup, compare_months_from_db,
@@ -68,13 +71,23 @@ fn resolve_token(
         })
 }
 
-fn require_session(
+fn require_session_allow_pwd_change(
     state: &State<'_, AppState>,
     conn: &Connection,
     token: Option<String>,
 ) -> Result<UserAccount, ErrorPayload> {
     let tok = resolve_token(state, token)?;
     validate_session(conn, &tok).map_err(map_err)
+}
+
+fn require_session(
+    state: &State<'_, AppState>,
+    conn: &Connection,
+    token: Option<String>,
+) -> Result<UserAccount, ErrorPayload> {
+    let user = require_session_allow_pwd_change(state, conn, token)?;
+    require_password_changed(&user).map_err(map_err)?;
+    Ok(user)
 }
 
 #[tauri::command]
@@ -129,7 +142,7 @@ fn cmd_validate_session(
     token: Option<String>,
 ) -> Result<UserAccount, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    require_session(&state, &conn, token)
+    require_session_allow_pwd_change(&state, &conn, token)
 }
 
 #[tauri::command]
@@ -462,7 +475,7 @@ fn cmd_update_audit_status(
     ids: Vec<String>,
     status: AuditStatus,
     token: Option<String>,
-) -> Result<Vec<AuditItem>, ErrorPayload> {
+) -> Result<AuditBatchResult, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
     update_audit_status(&mut conn, &actor, &ids, status).map_err(map_err)
@@ -493,11 +506,12 @@ fn cmd_save_dashboard_widgets(
 fn cmd_get_dashboard_summary(
     state: State<'_, AppState>,
     month_id: String,
+    filter: Option<DashboardFilter>,
     token: Option<String>,
 ) -> Result<DashboardSummaryResponse, ErrorPayload> {
     let conn = lock_conn(&state)?;
     let _actor = require_session(&state, &conn, token)?;
-    compute_dashboard_summary(&conn, &month_id).map_err(map_err)
+    compute_dashboard_summary(&conn, &month_id, filter).map_err(map_err)
 }
 
 #[tauri::command]
@@ -580,6 +594,48 @@ fn cmd_export_excel(
 }
 
 #[tauri::command]
+fn cmd_restore_backup(
+    state: State<'_, AppState>,
+    backup_path: String,
+    expected_sha256: Option<String>,
+    typed_confirmation: String,
+    token: Option<String>,
+) -> Result<RestoreBackupResult, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    require_admin(&actor).map_err(map_err)?;
+    if typed_confirmation.trim() != "RESTAURAR RESPALDO" {
+        return Err(ErrorPayload {
+            code: "VALIDATION",
+            message: "Escriba exactamente 'RESTAURAR RESPALDO' para confirmar.".into(),
+        });
+    }
+    let res = restore_verified_backup(
+        &mut conn,
+        &state.db_path,
+        &PathBuf::from(backup_path),
+        expected_sha256.as_deref(),
+    )
+    .map_err(map_err)?;
+    let detail = format!(
+        "Restaurado respaldo '{}' (previo: '{}', {} sesiones revocadas).",
+        res.restored_from, res.safety_backup_path, res.sessions_revoked
+    );
+    let _ = record_auth_audit(
+        &conn,
+        "backup_restore",
+        &actor.username,
+        Some(&actor.id),
+        true,
+        &detail,
+    );
+    if let Ok(mut guard) = state.active_token.lock() {
+        *guard = None;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn cmd_danger_reset_database(
     state: State<'_, AppState>,
     typed_confirmation: String,
@@ -643,6 +699,7 @@ pub fn run() {
             cmd_compare_months,
             cmd_list_backups,
             cmd_create_backup,
+            cmd_restore_backup,
             cmd_preview_excel,
             cmd_import_excel,
             cmd_export_excel,

@@ -20,25 +20,25 @@ La regla arquitectónica principal es que **JavaScript nunca escribe SQL ni cont
 
 - **Arranque limpio**: si la tabla `users` está vacía, la pantalla de acceso ejecuta `check_first_run` → `bootstrap_admin` para crear el primer Administrador. No existen contraseñas ni usuarios por defecto en el código.
 - **Argon2id + códigos de un solo uso**: tanto contraseñas como códigos de recuperación (`XXXXX-XXXXX-XXXXX-XXXXX`) se almacenan únicamente como hash Argon2id. Tras usar un código de recuperación se cierran las sesiones activas y se genera inmediatamente un nuevo código que se muestra una sola vez.
-- **Sesiones y auditoría**: cada sesión genera un token aleatorio de 32 bytes con expiración de 12 horas en la tabla `sessions`. El cambio de contraseña invalida las demás sesiones activas. Todas las acciones sensibles quedan registradas en `auth_audit_logs` sin secretos en texto plano.
+- **Sesiones, hash y bloqueo temporal (migración `v3`)**: cada sesión genera un token aleatorio de 32 bytes con expiración de 12 horas; SQLite almacena únicamente su hash **SHA-256** (`sessions.token_hash`). Los intentos fallidos en login y recuperación se controlan en `auth_rate_limits` con bloqueo temporal progresivo (5 fallos → 30 s, hasta 900 s máx., nunca permanente). El cambio de contraseña invalida las demás sesiones activas y borra `must_change_password` (que mientras esté activo bloquea todos los comandos protegidos en Rust y la navegación en UI). Todas las acciones sensibles quedan registradas en `auth_audit_logs` sin secretos en texto plano.
 
-## 4. Respaldos verificados
+## 4. Respaldos verificados y restauración
 
-Antes de vaciar un mes, eliminar un mes, reimportar hojas o restablecer la base completa, `create_verified_backup`:
+Antes de vaciar un mes, eliminar un mes, reimportar hojas, restaurar un respaldo o restablecer la base completa, `create_verified_backup`:
 
 1. Ejecuta `VACUUM INTO` hacia `%LOCALAPPDATA%\RH Salud Tauri\backups\`.
 2. Abre la copia y ejecuta `PRAGMA integrity_check;`.
 3. Comprueba que existan todas las tablas centrales y que el `COUNT(*)` de cada una coincida exactamente con la base origen.
 4. Calcula el hash **SHA-256** del respaldo verificado y registra el evento en `backups_log`.
 
-> Nota sobre restauración: la restauración guiada desde la UI está pendiente en esta versión; ante una emergencia, debe realizarse manualmente cerrando la aplicación y copiando el archivo `.sqlite` verificado sobre `%LOCALAPPDATA%\RH Salud Tauri\rh_salud.sqlite`.
+La restauración guiada (`cmd_restore_backup` en Zona Peligrosa) valida existencia, hash SHA-256 opcional, integridad SQLite y tablas base; crea un respaldo previo de seguridad; ejecuta intercambio seguro con reversión ante fallos (`std::mem::replace` + WAL checkpoint + reemplazo de archivos laterales `-wal`/`-shm`); reabre/migra la BD y revoca todas las sesiones activas.
 
 ## 5. Diseño Windows 11 con Fluent UI v9
 
-- Construido íntegramente con **Fluent UI React v9** (`FluentProvider`, `makeStyles`/Griffel, tokens semánticos), sin Tailwind ni shadcn.
+- Construido íntegramente con **Fluent UI React v9** (`FluentProvider`, `makeStyles`/Griffel, tokens semánticos), sin Tailwind, sin shadcn y sin fuentes externas (solo tipografías locales del sistema).
 - Soporta modo claro, oscuro y seguimiento en vivo del sistema operativo (`prefers-color-scheme`), además de detección de acento nativo (`AccentColor`) y paletas seleccionables.
 - Incluye efecto **Mica/Acrylic** en barra lateral y cabecera con interruptor para **Reducir transparencias**.
-- La tabla `DataTable` reutilizable usa `@tanstack/react-table` y virtualización real con `@tanstack/react-virtual`, conectada en Tauri a paginación y búsqueda en SQLite.
+- La tabla `DataTable` reutilizable usa `@tanstack/react-table` y virtualización real con `@tanstack/react-virtual`, conectada en Tauri a paginación, búsqueda completa y subtotales del mes en SQLite.
 
 ## 6. Estrategia de despliegue futuro
 

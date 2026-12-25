@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::error::{RhError, RhResult};
-use crate::models::{BackupInfo, ESTAMENTOS};
+use crate::models::{BackupInfo, RestoreBackupResult, ESTAMENTOS};
 
 const CORE_TABLES: &[&str] = &[
     "users",
@@ -53,6 +53,12 @@ pub fn open_database(path: &Path) -> RhResult<Connection> {
     )?;
     run_migrations(&conn)?;
     Ok(conn)
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> RhResult<bool> {
@@ -353,6 +359,85 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
             params![2_i64, description, applied_at],
+        )?;
+        tx.commit()?;
+    }
+
+    if current < 3 {
+        let has_plain_token = has_column(conn, "sessions", "token")?;
+        let has_token_hash = has_column(conn, "sessions", "token_hash")?;
+        let tx = conn.unchecked_transaction()?;
+
+        if has_plain_token && !has_token_hash {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sessions_v3 (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                 );",
+            )?;
+            let mut stmt = tx.prepare(
+                "SELECT token, user_id, created_at, expires_at, revoked_at FROM sessions",
+            )?;
+            let existing = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            for (token, user_id, created_at, expires_at, revoked_at) in existing {
+                let token_hash = sha256_hex(token.as_bytes());
+                tx.execute(
+                    "INSERT OR IGNORE INTO sessions_v3 (
+                        token_hash, user_id, created_at, expires_at, revoked_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![token_hash, user_id, created_at, expires_at, revoked_at],
+                )?;
+            }
+
+            tx.execute_batch(
+                "DROP TABLE sessions;
+                 ALTER TABLE sessions_v3 RENAME TO sessions;
+                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+            )?;
+        } else if !has_token_hash {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+            )?;
+        }
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS auth_rate_limits (
+                rate_key TEXT PRIMARY KEY,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until TEXT,
+                last_failed_at TEXT NOT NULL
+             );",
+        )?;
+
+        let description = "Sesiones con hash SHA-256 y control de intentos fallidos v3";
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            params![3_i64, description, applied_at],
         )?;
         tx.commit()?;
     }
@@ -1180,4 +1265,218 @@ pub fn list_backups(conn: &Connection) -> RhResult<Vec<BackupInfo>> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn validate_standalone_backup(
+    backup_path: &Path,
+    expected_sha256: Option<&str>,
+) -> RhResult<(String, String)> {
+    if !backup_path.exists() {
+        let msg = "El archivo de respaldo seleccionado no existe.";
+        return Err(RhError::BackupFailed(msg.into()));
+    }
+    let bytes = fs::read(backup_path)?;
+    if bytes.is_empty() {
+        let msg = "El archivo de respaldo está vacío.";
+        return Err(RhError::BackupFailed(msg.into()));
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if let Some(exp) = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            let msg = format!(
+                "El hash SHA-256 no coincide (esperado: {exp}, obtenido: {actual_sha})."
+            );
+            return Err(RhError::BackupFailed(msg));
+        }
+    }
+
+    let check_conn = Connection::open(backup_path)
+        .map_err(|e| RhError::BackupFailed(format!("No se pudo abrir el respaldo: {e}")))?;
+    let integrity: String = check_conn
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .map_err(|e| RhError::BackupFailed(format!("PRAGMA integrity_check falló: {e}")))?;
+    if integrity.to_lowercase() != "ok" {
+        let msg = format!("PRAGMA integrity_check devolvió: {integrity}");
+        return Err(RhError::BackupFailed(msg));
+    }
+
+    let mut table_counts = Vec::new();
+    for table in CORE_TABLES {
+        let exists: i64 = check_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            let msg = format!("Falta la tabla obligatoria '{table}' en el respaldo.");
+            return Err(RhError::BackupFailed(msg));
+        }
+        let count: i64 =
+            check_conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        table_counts.push(format!("{table}:{count}"));
+    }
+
+    let summary = format!("{} tablas ({})", CORE_TABLES.len(), table_counts.join(", "));
+    Ok((actual_sha, summary))
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn rollback_db_files(
+    db_path: &Path,
+    prev_db: &Path,
+    prev_wal: &Path,
+    prev_shm: &Path,
+    wal_path: &Path,
+    shm_path: &Path,
+) {
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(wal_path);
+    let _ = fs::remove_file(shm_path);
+    if prev_db.exists() {
+        let _ = fs::rename(prev_db, db_path);
+    }
+    if prev_wal.exists() {
+        let _ = fs::rename(prev_wal, wal_path);
+    }
+    if prev_shm.exists() {
+        let _ = fs::rename(prev_shm, shm_path);
+    }
+}
+
+/// Restaura de forma segura un respaldo SQLite verificado:
+/// 1) Valida existencia, SHA-256 (si se proporciona o figura en backups_log), integridad y tablas.
+/// 2) Crea un respaldo previo verificado de la base activa antes de tocarla.
+/// 3) Sustituye el archivo mediante copias temporales y revierte intacto ante cualquier fallo.
+/// 4) Reabre, ejecuta migraciones pendientes y revoca todas las sesiones activas.
+pub fn restore_verified_backup(
+    conn: &mut Connection,
+    db_path: &Path,
+    backup_path: &Path,
+    expected_sha256: Option<&str>,
+) -> RhResult<RestoreBackupResult> {
+    let backup_str = backup_path.to_string_lossy().to_string();
+    let logged_sha: Option<String> = conn
+        .query_row(
+            "SELECT sha256 FROM backups_log WHERE path = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![backup_str],
+            |r| r.get(0),
+        )
+        .ok();
+    let effective_sha = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(logged_sha.as_deref());
+
+    let (restored_sha256, verified_tables) =
+        validate_standalone_backup(backup_path, effective_sha)?;
+
+    let safety_backup = create_verified_backup(conn, db_path)?;
+
+    let parent = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stamp = Uuid::new_v4().to_string();
+    let tmp_restore = parent.join(format!("rh_restore_{stamp}.tmp"));
+    let prev_db = parent.join(format!("rh_prev_{stamp}.sqlite"));
+    let prev_wal = parent.join(format!("rh_prev_{stamp}.wal"));
+    let prev_shm = parent.join(format!("rh_prev_{stamp}.shm"));
+    let wal_path = sidecar_path(db_path, "-wal");
+    let shm_path = sidecar_path(db_path, "-shm");
+
+    fs::copy(backup_path, &tmp_restore).map_err(|e| {
+        let _ = fs::remove_file(&tmp_restore);
+        RhError::BackupFailed(format!("No se pudo preparar copia temporal: {e}"))
+    })?;
+
+    if let Err(err) = validate_standalone_backup(&tmp_restore, Some(&restored_sha256)) {
+        let _ = fs::remove_file(&tmp_restore);
+        return Err(err);
+    }
+
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let old_conn = std::mem::replace(conn, Connection::open_in_memory()?);
+    drop(old_conn);
+
+    if db_path.exists() {
+        if let Err(e) = fs::rename(db_path, &prev_db) {
+            let _ = fs::remove_file(&tmp_restore);
+            if let Ok(reopened) = open_database(db_path) {
+                *conn = reopened;
+            }
+            let msg = format!("No se pudo apartar la base activa: {e}");
+            return Err(RhError::BackupFailed(msg));
+        }
+    }
+    if wal_path.exists() {
+        let _ = fs::rename(&wal_path, &prev_wal);
+    }
+    if shm_path.exists() {
+        let _ = fs::rename(&shm_path, &prev_shm);
+    }
+
+    if let Err(e) = fs::rename(&tmp_restore, db_path) {
+        let _ = fs::remove_file(&tmp_restore);
+        rollback_db_files(db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path);
+        if let Ok(reopened) = open_database(db_path) {
+            *conn = reopened;
+        }
+        let msg = format!("No se pudo activar el archivo restaurado: {e}");
+        return Err(RhError::BackupFailed(msg));
+    }
+
+    let reopened = match open_database(db_path) {
+        Ok(c) => c,
+        Err(err) => {
+            rollback_db_files(db_path, &prev_db, &prev_wal, &prev_shm, &wal_path, &shm_path);
+            if let Ok(orig) = open_database(db_path) {
+                *conn = orig;
+            }
+            return Err(RhError::BackupFailed(format!(
+                "La base restaurada no pudo abrirse ni migrarse; se revirtió intacta: {err}"
+            )));
+        }
+    };
+
+    *conn = reopened;
+    let _ = fs::remove_file(&prev_db);
+    let _ = fs::remove_file(&prev_wal);
+    let _ = fs::remove_file(&prev_shm);
+
+    let now = Utc::now().to_rfc3339();
+    let revoked_sessions = conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
+        params![now],
+    )?;
+
+    let log_id = Uuid::new_v4().to_string();
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO backups_log (
+            id, path, sha256, bytes, integrity_ok, verified_tables, created_at
+         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+        params![
+            log_id,
+            safety_backup.path,
+            safety_backup.sha256,
+            safety_backup.bytes as i64,
+            safety_backup.verified_tables,
+            now
+        ],
+    );
+
+    Ok(RestoreBackupResult {
+        restored_from_path: backup_str,
+        restored_sha256,
+        safety_backup,
+        verified_tables,
+        revoked_sessions,
+    })
 }

@@ -135,9 +135,26 @@ pub struct WorkerQuery {
     pub search: Option<String>,
     pub estamentos: Option<Vec<String>>,
     pub vinculos: Option<Vec<String>>,
+    pub grupos: Option<Vec<String>>,
+    pub cargos: Option<Vec<String>>,
+    pub plazas: Option<Vec<String>>,
     pub plaza_ocupada: Option<bool>,
+    pub group_by: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSummary {
+    pub group_key: String,
+    pub label: String,
+    pub count: usize,
+    pub occupied_count: usize,
+    pub vacant_count: usize,
+    pub mision_count: usize,
+    pub pluriempleo_count: usize,
+    pub total_cents: MoneyCents,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +164,7 @@ pub struct WorkerPageResult {
     pub total_count: usize,
     pub filtered_count: usize,
     pub grand_total_cents: MoneyCents,
+    pub group_summaries: Vec<GroupSummary>,
     pub page: usize,
     pub page_size: usize,
 }
@@ -235,7 +253,7 @@ pub struct AuditItem {
     pub worker_name: String,
     pub ci: String,
     /// Tipo de hallazgo: total_mismatch | invalid_ci | group_normalized |
-    /// invalid_money | duplicate_ci
+    /// invalid_money | duplicate_ci | unknown_catalog
     pub kind: String,
     pub severity: AuditSeverity,
     pub message: String,
@@ -244,6 +262,26 @@ pub struct AuditItem {
     pub suggested_value: Option<String>,
     pub status: AuditStatus,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditBatchOutcome {
+    pub id: String,
+    pub outcome: String, // "applied" | "ignored" | "reopened" | "not_applied" | "error"
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditBatchResult {
+    pub items: Vec<AuditItem>,
+    pub applied_count: usize,
+    pub ignored_count: usize,
+    pub reopened_count: usize,
+    pub not_applied_count: usize,
+    pub error_count: usize,
+    pub outcomes: Vec<AuditBatchOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,10 +322,22 @@ pub struct DashboardChartData {
     pub points: Vec<DashboardChartPoint>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardFilter {
+    pub search: Option<String>,
+    pub estamentos: Option<Vec<String>>,
+    pub vinculos: Option<Vec<String>>,
+    pub grupos: Option<Vec<String>>,
+    pub cargos: Option<Vec<String>>,
+    pub plazas: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSummaryResponse {
     pub month_id: String,
+    pub total_worker_count: usize,
     pub worker_count: usize,
     pub kpis: Vec<DashboardKpiValue>,
     pub charts: Vec<DashboardChartData>,
@@ -398,4 +448,14 @@ pub struct BackupInfo {
     pub integrity_ok: bool,
     pub verified_tables: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupResult {
+    pub restored_from_path: String,
+    pub restored_sha256: String,
+    pub safety_backup: BackupInfo,
+    pub verified_tables: String,
+    pub revoked_sessions: usize,
 }

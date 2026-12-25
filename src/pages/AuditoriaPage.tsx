@@ -48,6 +48,7 @@ const KIND_LABELS: Record<string, string> = {
   group_normalized: 'Grupo X1/x',
   invalid_money: 'Importe inválido',
   duplicate_ci: 'CI y plaza duplicados',
+  unknown_catalog: 'Valor fuera de catálogo',
 };
 
 export function AuditoriaPage() {
@@ -77,14 +78,22 @@ export function AuditoriaPage() {
   const runBatch = async (ids: string[], status: 'applied' | 'ignored' | 'open') => {
     if (!ids.length) return;
     try {
-      await auditAction.mutateAsync({ ids, status });
+      const res = await auditAction.mutateAsync({ ids, status });
       setSelectedIds([]);
+      const parts: string[] = [];
+      if (res.appliedCount > 0) parts.push(`${res.appliedCount} aplicado(s)`);
+      if (res.ignoredCount > 0) parts.push(`${res.ignoredCount} ignorado(s)`);
+      if (res.reopenedCount > 0) parts.push(`${res.reopenedCount} reabierto(s)`);
+      if (res.notAppliedCount > 0) parts.push(`${res.notAppliedCount} sin aplicar`);
+      if (res.errorCount > 0) parts.push(`${res.errorCount} error(es)`);
+      const firstReason = res.outcomes.find(
+        (o) => o.status === 'not_applied' || o.status === 'error'
+      )?.reason;
+      const hasIssues = res.notAppliedCount > 0 || res.errorCount > 0;
       pushBanner({
-        intent: 'success',
-        title: 'Auditoría actualizada',
-        body: `${ids.length} registro(s) marcados como "${
-          status === 'applied' ? 'Aplicado' : status === 'ignored' ? 'Ignorado' : 'Reabierto'
-        }".`,
+        intent: hasIssues ? 'warning' : 'success',
+        title: hasIssues ? 'Auditoría procesada con observaciones' : 'Auditoría actualizada',
+        body: `${parts.join(' · ') || 'Sin cambios.'}${firstReason ? ` Motivo: ${firstReason}` : ''}`,
       });
     } catch (err) {
       pushBanner({

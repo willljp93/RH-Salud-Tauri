@@ -39,6 +39,12 @@ pub enum RhError {
 
     #[error("Verificación de respaldo fallida: {0}")]
     BackupFailed(String),
+
+    #[error("Cambio de contraseña obligatorio: {0}")]
+    MustChangePassword(String),
+
+    #[error("Demasiados intentos: {0}")]
+    RateLimited(String),
 }
 
 /// DTO serializable para respuestas hacia Tauri u otros frontends (p.ej. Slint futuro).
@@ -63,6 +69,8 @@ impl From<RhError> for ErrorPayload {
             RhError::Conflict(_) => "CONFLICT",
             RhError::MonthClosed(_) => "MONTH_CLOSED",
             RhError::BackupFailed(_) => "BACKUP_FAILED",
+            RhError::MustChangePassword(_) => "MUST_CHANGE_PASSWORD",
+            RhError::RateLimited(_) => "RATE_LIMITED",
         };
         Self {
             code,

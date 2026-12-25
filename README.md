@@ -37,23 +37,29 @@ Aplicación de escritorio Windows profesional, no comercial y bajo licencia **MI
    - Lectura paginada y búsqueda desde SQLite (`cmd_list_workers`), altas/ediciones/bajas transaccionales (`cmd_save_worker`, `cmd_delete_workers`) con bloqueo estricto en meses cerrados.
    - Unicidad compuesta `(month_id, ci, plaza)` con migración v2 que preserva datos existentes: permite al mismo CI ocupar distintas plazas (por ejemplo `Plantilla` + `Pluriempleo`) y rechaza duplicados exactos en la misma plaza.
 3. **Catálogos, esquema dinámico y escalas con vigencia**:
-   - Columnas del esquema y catálogos editables desde SQLite.
+   - Columnas del esquema y catálogos (`estamentos`, `categorias`, `grupos`, `vinculos`, `cargos`) editables y desactivables desde SQLite con verificación de uso (bloqueo `Conflict` si se intenta eliminar un elemento en uso).
+   - Formulario completo de trabajadores validando todos los tipos (`text`, `long_text`, `integer`, `decimal_percent`, `date`, `boolean`, `catalog`, `money`, `ci11`, `calculated` solo lectura) y conservando campos no editados.
    - Escalas salariales con campo opcional `effectiveFrom` (`YYYY-MM`) y recálculo controlado solo sobre meses abiertos.
-4. **Dashboard, comparativo y auditoría desde Rust**:
-   - KPIs y series del Dashboard calculados en Rust (`cmd_get_dashboard_summary`).
+4. **Dashboard, comparativo, subtotales y auditoría desde Rust**:
+   - Subtotales por grupo/cargo/plaza/estamento/categoría/vínculo calculados en Rust sobre **todo el mes filtrado** (no solo la página visible).
+   - KPIs y series del Dashboard calculados en Rust con filtros sincronizados (`estamento`, `grupo`, `cargo`, `plaza`, `search`) usando el mismo helper que Plantilla e indicador visible de filtros activos.
    - Comparativo mensual por clave compuesta `(ci, plaza)` (`cmd_compare_months`).
-   - Auditoría persistida en SQLite (`cmd_get_audit_items`, `cmd_update_audit_status`) aplicando o ignorando hallazgos en meses abiertos.
-5. **Importación y exportación Excel real (`.xlsx`)**:
-   - Selector nativo `@tauri-apps/plugin-dialog`, vista previa de hojas reales (`cmd_preview_excel`) con conteo de trabajadores, separadores, errores de fila, año faltante editable y mapeo opcional de columnas.
-   - Exportación real en 4 alcances (`single_month`, `range`, `full_year`, `clean_template`) con diálogos nativos de guardado.
-6. **Respaldos verificados y Zona de Peligro**:
-   - Respaldo mediante `VACUUM INTO`, verificación `PRAGMA integrity_check`, comparación exacta de conteos por tabla respecto a la base activa, cálculo SHA-256 y bitácora en `backups_log`.
-   - Operaciones destructivas protegidas con respaldo previo obligatorio y confirmación tipada.
+   - Auditoría honesta (`AuditBatchResult`): solo marca `applied` cuando SQLite modifica filas reales; rechaza reaplicar ítems ya aplicados/ignorados y reporta motivos exactos (`not_applied`, `error`). Detecta además valores fuera de catálogo (`unknown_catalog`).
+5. **Seguridad local endurecida (migración `v3`)**:
+   - Tokens de sesión almacenados exclusivamente como hash SHA-256 (`sessions.token_hash`), nunca en texto plano.
+   - Bloqueo temporal progresivo (`auth_rate_limits`: 5 fallos → 30 s, hasta 900 s máx., nunca permanente) en login y recuperación, auditado sin secretos.
+   - Cambio obligatorio de contraseña (`must_change_password`) bloqueado tanto en UI como en todos los comandos protegidos de Rust hasta actualizar la clave (permitiendo solo cambio y cierre de sesión).
+6. **Importación y exportación Excel real (`.xlsx`) ida y vuelta**:
+   - Exportación de todas las columnas exportables del esquema en orden estable (`sort_order`) más `Plaza cubierta` y `En misión` (excluyendo explícitamente campos internos de BD: `id`, `month_id`, `row_order`, `updated_at` y el auxiliar `excel_total_cents`).
+   - Importador dinámico por encabezados que reconoce el archivo exportado con tipos fieles (conservando ceros iniciales de CI, fechas, enteros, decimales, booleanos y plazas de pluriempleo), manteniendo compatibilidad con hojas heredadas `FEBRERO`.
+7. **Respaldos verificados, restauración y Zona de Peligro**:
+   - Respaldo mediante `VACUUM INTO`, verificación `PRAGMA integrity_check`, conteos exactos por tabla, SHA-256 y bitácora en `backups_log`.
+   - Restauración verificada desde Zona de Peligro (`cmd_restore_backup`): valida existencia, SHA-256 opcional, integridad SQLite y tablas base; crea respaldo previo automático; realiza intercambio seguro con reversión ante fallos; revoca todas las sesiones y audita el evento.
 
 ## Pendiente documentado
 
-- **Restauración guiada desde respaldo en la interfaz**: los respaldos verificados se generan, validan y listan con su ruta y SHA-256, pero aún no existe acción de restauración desde la UI (la restauración manual se realiza sustituyendo el archivo SQLite en `%LOCALAPPDATA%\RH Salud Tauri\rh_salud.sqlite` con la aplicación cerrada).
-- **Verificación nativa en Windows 11**: en este entorno web no está instalado el toolchain de Rust (`cargo`, `rustc`, `rustfmt`, `clippy`) ni WebView2; las pruebas Rust y el bundle Tauri deben validarse en `windows-latest` o en una estación Windows con Rust instalado.
+- **`Cargo.lock` y verificación nativa en Windows 11**: en este entorno web no está instalado el toolchain de Rust (`cargo`, `rustc`, `rustfmt`, `clippy`) ni WebView2; `Cargo.lock`, `cargo fmt`, `cargo clippy`, `cargo test --workspace --locked` y `tauri build` deben generarse y validarse en `windows-latest` o en una estación Windows con Rust instalado.
+- **Fuentes del sistema**: eliminadas las referencias externas a Google Fonts; la interfaz utiliza exclusivamente fuentes locales de Windows/sistema (`Segoe UI Variable`, `Segoe UI`, `Cascadia Mono`, `Consolas`).
 
 ## Vista previa web vs. aplicación real
 

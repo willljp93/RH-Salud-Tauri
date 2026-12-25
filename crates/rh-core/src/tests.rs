@@ -4,15 +4,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use uuid::Uuid;
 
-use crate::audit::audit_month_workers;
+use crate::audit::{audit_month_workers, save_audit_items, update_audit_status};
 use crate::auth::{
-    admin_save_user, bootstrap_admin, change_password, list_auth_audit_logs, login_session,
-    logout_session, needs_first_run_setup, require_admin, require_can_export,
-    reset_password_with_recovery_code, validate_session,
+    admin_reset_user_password, admin_save_user, bootstrap_admin, change_password,
+    list_auth_audit_logs, login_session, logout_session, needs_first_run_setup, require_admin,
+    require_can_export, require_password_changed, reset_password_with_recovery_code,
+    validate_session,
 };
 use crate::ci::{normalize_grupo, validate_period, Ci11};
 use crate::db::{
-    create_verified_backup, list_backups, open_database, run_migrations, verify_backup_file,
+    create_verified_backup, list_backups, open_database, restore_verified_backup, run_migrations,
+    sha256_hex, verify_backup_file,
 };
 use crate::error::RhError;
 use crate::excel::{
@@ -20,14 +22,15 @@ use crate::excel::{
     preview_xlsx, SeparatorKind,
 };
 use crate::models::{
-    AdminUserSaveInput, ExportScope, ImportSheetMapping, Role, SalaryScale, WorkerQuery,
-    WorkerRecord,
+    AdminUserSaveInput, AuditItem, AuditSeverity, AuditStatus, DashboardFilter, ExportScope,
+    FieldType, ImportSheetMapping, Role, SalaryScale, SchemaColumn, WorkerQuery, WorkerRecord,
 };
 use crate::money::MoneyCents;
 use crate::service::{
     apply_salary_scales_to_open_months, compare_months, compute_dashboard_summary, copy_month,
-    create_empty_month, delete_month_with_backup, delete_workers, list_workers_paginated,
-    save_salary_scale, save_worker, set_month_closed,
+    create_empty_month, delete_catalog_item, delete_month_with_backup, delete_workers,
+    get_catalogs, list_workers_paginated, save_salary_scale, save_schema_column, save_worker,
+    set_month_closed,
 };
 
 fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str) -> WorkerRecord {
@@ -292,7 +295,7 @@ fn pluriempleo_same_ci_distinct_plazas_and_duplicate_rejection() {
     assert_eq!(page.grand_total_cents.0, 970_000);
 
     // Dashboard calculado en Rust refleja exactamente la BD
-    let summary = compute_dashboard_summary(&conn, &m.month_id).unwrap();
+    let summary = compute_dashboard_summary(&conn, &m.month_id, None).unwrap();
     assert_eq!(summary.worker_count, 2);
     let nomina = summary
         .kpis
@@ -481,4 +484,478 @@ fn audit_and_comparison_respect_pluriempleo_slots() {
     assert_eq!(report.movements.len(), 1);
     assert_eq!(report.movements[0].kind, "cambio");
     assert_eq!(report.movements[0].delta_cents.0, 15_000);
+}
+
+#[test]
+fn excel_full_roundtrip_all_types_and_pluriempleo() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_rt_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("rt.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let extra_cols = [
+        ("f_txt", "Obs Corta", FieldType::Text, 300),
+        ("f_long", "Nota Larga", FieldType::LongText, 310),
+        ("f_int", "Horas Extra", FieldType::Integer, 320),
+        ("f_dec", "Porciento Ajuste", FieldType::DecimalPercent, 330),
+        ("f_date", "Fecha Alta", FieldType::Date, 340),
+        ("f_bool", "Guardia Activa", FieldType::Boolean, 350),
+        ("f_ci2", "CI Tutor", FieldType::Ci11, 360),
+        ("f_mon", "Bono Especial", FieldType::Money, 370),
+    ];
+    for (k, lbl, ft, ord) in extra_cols {
+        let mut col = SchemaColumn {
+            key: k.into(),
+            label: lbl.into(),
+            field_type: ft,
+            note: String::new(),
+            sort_order: ord,
+            visible: true,
+            sums_to_total: ft == FieldType::Money,
+            excel_col: None,
+            required: false,
+            unique_in_month: false,
+            default_value: None,
+            catalog_key: None,
+            formula: None,
+            format: None,
+            width: 120,
+            editable_by_role: "admin".into(),
+            exportable: true,
+            locked_base: false,
+        };
+        if k == "f_date" {
+            col.note = "Fecha ingreso".into();
+        }
+        save_schema_column(&mut conn, &admin, col).unwrap();
+    }
+
+    let m = create_empty_month(&conn, &admin, "2025-04", "Abril 2025").unwrap();
+    let mut w1 = sample_worker("", &m.month_id, "00120545678", "Plantilla", "Plantilla");
+    w1.nombre = "María Ñúñez García".into();
+    w1.fields.insert("f_txt".into(), serde_json::json!("Área Clínico-Quirúrgica"));
+    w1.fields
+        .insert("f_long".into(), serde_json::json!("Con guardia de sábado y domingo"));
+    w1.fields.insert("f_int".into(), serde_json::json!(14));
+    w1.fields.insert("f_dec".into(), serde_json::json!(12.5));
+    w1.fields.insert("f_date".into(), serde_json::json!("2024-09-15"));
+    w1.fields.insert("f_bool".into(), serde_json::json!(true));
+    w1.fields.insert("f_ci2".into(), serde_json::json!("01020304056"));
+    w1.fields.insert("f_mon".into(), serde_json::json!(25_050));
+    save_worker(&mut conn, &admin, w1).unwrap();
+
+    let mut w2 = sample_worker("", &m.month_id, "00120545678", "Pluriempleo Noct.", "Pluriempleo");
+    w2.nombre = "María Ñúñez García".into();
+    w2.plaza_ocupada = false;
+    w2.en_mision = true;
+    w2.fields.insert("f_bool".into(), serde_json::json!(false));
+    save_worker(&mut conn, &admin, w2).unwrap();
+
+    let xlsx_path = tmp_dir.join("abril_full.xlsx");
+    export_workbook_from_db(
+        &conn,
+        &admin,
+        &xlsx_path,
+        ExportScope::SingleMonth {
+            month_id: m.month_id.clone(),
+        },
+    )
+    .unwrap();
+
+    let previews = preview_xlsx(&xlsx_path).unwrap();
+    let imported = import_sheets_from_xlsx(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        vec![ImportSheetMapping {
+            sheet_name: previews[0].sheet_name.clone(),
+            target_period: "2025-05".into(),
+            selected: true,
+            replace_existing: false,
+            column_overrides: BTreeMap::new(),
+        }],
+    )
+    .unwrap();
+
+    let may = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: imported[0].month_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(may.total_count, 2);
+
+    let p1 = may.items.iter().find(|w| w.plaza == "Plantilla").unwrap();
+    assert_eq!(p1.nombre, "María Ñúñez García");
+    assert_eq!(p1.ci, "00120545678");
+    assert!(p1.plaza_ocupada);
+    assert!(!p1.en_mision);
+    assert_eq!(p1.fields.get("f_txt").and_then(|v| v.as_str()), Some("Área Clínico-Quirúrgica"));
+    assert_eq!(p1.fields.get("f_int").and_then(|v| v.as_i64()), Some(14));
+    assert_eq!(p1.fields.get("f_dec").and_then(|v| v.as_f64()), Some(12.5));
+    assert_eq!(p1.fields.get("f_date").and_then(|v| v.as_str()), Some("2024-09-15"));
+    assert_eq!(p1.fields.get("f_bool").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(p1.fields.get("f_ci2").and_then(|v| v.as_str()), Some("01020304056"));
+    assert_eq!(p1.fields.get("f_mon").and_then(|v| v.as_i64()), Some(25_050));
+    assert_eq!(p1.calculated_total_cents.0, 510_050);
+
+    let p2 = may
+        .items
+        .iter()
+        .find(|w| w.plaza == "Pluriempleo Noct.")
+        .unwrap();
+    assert_eq!(p2.ci, "00120545678");
+    assert!(!p2.plaza_ocupada);
+    assert!(p2.en_mision);
+    assert_eq!(p2.fields.get("f_bool").and_then(|v| v.as_bool()), Some(false));
+    assert!(p2.fields.get("f_date").is_none());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn must_change_password_blocks_protected_commands_and_revokes_others() {
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let created = admin_save_user(
+        &conn,
+        &admin,
+        AdminUserSaveInput {
+            id: None,
+            username: "nuevo_adm".into(),
+            display_name: "Admin Nuevo".into(),
+            role: Role::Admin,
+            can_export: true,
+            active: true,
+            initial_password: None,
+        },
+    )
+    .unwrap();
+    let temp_pwd = created.temporary_password.unwrap();
+    let s1 = login_session(&conn, "nuevo_adm", &temp_pwd).unwrap();
+    let s2 = login_session(&conn, "nuevo_adm", &temp_pwd).unwrap();
+    assert!(s1.user.must_change_password);
+    assert!(matches!(
+        require_password_changed(&s1.user),
+        Err(RhError::MustChangePassword(_))
+    ));
+    assert!(matches!(
+        require_admin(&s1.user),
+        Err(RhError::MustChangePassword(_))
+    ));
+
+    change_password(&conn, &s1.token, &temp_pwd, "NuevaClave2029!").unwrap();
+    let refreshed = validate_session(&conn, &s1.token).unwrap();
+    assert!(!refreshed.must_change_password);
+    assert!(require_admin(&refreshed).is_ok());
+    assert!(validate_session(&conn, &s2.token).is_err());
+
+    // Reset admin vuelve a activar must_change_password
+    let reset = admin_reset_user_password(&conn, &admin, &refreshed.id, None).unwrap();
+    let temp2 = reset.temporary_password.unwrap();
+    let s3 = login_session(&conn, "nuevo_adm", &temp2).unwrap();
+    assert!(s3.user.must_change_password);
+}
+
+#[test]
+fn full_month_subtotals_and_dashboard_filter_consistency() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    let m = create_empty_month(&conn, &admin, "2025-06", "Junio 2025").unwrap();
+
+    for i in 0..12_usize {
+        let ci = format!("900101{:05}", i);
+        let mut w = sample_worker("", &m.month_id, &ci, "Plantilla", "Plantilla");
+        w.nombre = format!("Persona Ficticia {i}");
+        w.grupo = if i < 7 { "XV".into() } else { "XII".into() };
+        w.estamento = if i < 7 { "Médicos".into() } else { "Técnicos".into() };
+        save_worker(&mut conn, &admin, w).unwrap();
+    }
+
+    let page = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m.month_id.clone(),
+            group_by: Some("grupo".into()),
+            page: Some(1),
+            page_size: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.items.len(), 4);
+    assert_eq!(page.total_count, 12);
+    let xv = page.group_summaries.iter().find(|g| g.group_key == "XV").unwrap();
+    assert_eq!(xv.count, 7);
+    assert_eq!(xv.total_cents.0, 7 * 485_000);
+
+    let filter = DashboardFilter {
+        grupos: Some(vec!["XV".into()]),
+        ..Default::default()
+    };
+    let dash = compute_dashboard_summary(&conn, &m.month_id, Some(filter)).unwrap();
+    assert_eq!(dash.total_worker_count, 12);
+    assert_eq!(dash.worker_count, 7);
+    let nomina = dash.kpis.iter().find(|k| k.widget_id == "kpi-nomina").unwrap();
+    assert_eq!(nomina.value, 7 * 485_000);
+}
+
+#[test]
+fn worker_edit_preserves_untouched_fields_and_validates_types() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    save_schema_column(
+        &mut conn,
+        &admin,
+        SchemaColumn {
+            key: "f_fecha_eval".into(),
+            label: "Fecha Eval".into(),
+            field_type: FieldType::Date,
+            note: String::new(),
+            sort_order: 350,
+            visible: true,
+            sums_to_total: false,
+            excel_col: None,
+            required: false,
+            unique_in_month: false,
+            default_value: None,
+            catalog_key: None,
+            formula: None,
+            format: None,
+            width: 120,
+            editable_by_role: "admin".into(),
+            exportable: true,
+            locked_base: false,
+        },
+    )
+    .unwrap();
+
+    let m = create_empty_month(&conn, &admin, "2025-07", "Julio 2025").unwrap();
+    let mut w = sample_worker("", &m.month_id, "88020212345", "Plantilla", "Plantilla");
+    w.fields.insert("f_fecha_eval".into(), serde_json::json!("2025-01-20"));
+    w.fields.insert("antig_anios".into(), serde_json::json!("11"));
+    let saved = save_worker(&mut conn, &admin, w).unwrap();
+
+    // Editar omitiendo f_fecha_eval y antig_anios debe preservarlos
+    let mut edited = saved.clone();
+    edited.nombre = "Nombre Actualizado".into();
+    edited.fields.remove("f_fecha_eval");
+    edited.fields.remove("antig_anios");
+    let res = save_worker(&mut conn, &admin, edited).unwrap();
+    assert_eq!(res.fields.get("f_fecha_eval").and_then(|v| v.as_str()), Some("2025-01-20"));
+    assert_eq!(res.fields.get("antig_anios").and_then(|v| v.as_str()), Some("11"));
+
+    // Fecha inválida debe rechazarse
+    let mut bad = res.clone();
+    bad.fields.insert("f_fecha_eval".into(), serde_json::json!("32-13-2025"));
+    assert!(matches!(save_worker(&mut conn, &admin, bad), Err(RhError::Validation(_))));
+}
+
+#[test]
+fn catalog_delete_in_use_conflicts_and_honest_audit_batch() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    let m = create_empty_month(&conn, &admin, "2025-08", "Agosto 2025").unwrap();
+    let w = sample_worker("", &m.month_id, "91010112345", "Plantilla", "Plantilla");
+    let saved = save_worker(&mut conn, &admin, w).unwrap();
+
+    let cats = get_catalogs(&conn).unwrap();
+    let med_cat = cats
+        .iter()
+        .find(|c| c.catalog_key == "estamentos" && c.label == "Médicos")
+        .unwrap();
+    assert!(matches!(
+        delete_catalog_item(&conn, &admin, &med_cat.id),
+        Err(RhError::Conflict(_))
+    ));
+
+    // Auditoría honesta: duplicate_ci no se aplica automáticamente; group_normalized sí
+    let a_dup = AuditItem {
+        id: "aud-dup".into(),
+        month_id: m.month_id.clone(),
+        worker_id: Some(saved.id.clone()),
+        worker_name: saved.nombre.clone(),
+        ci: saved.ci.clone(),
+        kind: "duplicate_ci".into(),
+        severity: AuditSeverity::Error,
+        message: "Duplicado".into(),
+        field_key: Some("ci".into()),
+        current_value: saved.ci.clone(),
+        suggested_value: None,
+        status: AuditStatus::Open,
+        created_at: String::new(),
+    };
+    let a_grp = AuditItem {
+        id: "aud-grp".into(),
+        month_id: m.month_id.clone(),
+        worker_id: Some(saved.id.clone()),
+        worker_name: saved.nombre.clone(),
+        ci: saved.ci.clone(),
+        kind: "group_normalized".into(),
+        severity: AuditSeverity::Warning,
+        message: "X1 -> XI".into(),
+        field_key: Some("grupo".into()),
+        current_value: "X1".into(),
+        suggested_value: Some("XI".into()),
+        status: AuditStatus::Open,
+        created_at: String::new(),
+    };
+    let tx = conn.transaction().unwrap();
+    save_audit_items(&tx, &[a_dup, a_grp]).unwrap();
+    tx.commit().unwrap();
+
+    let batch = update_audit_status(
+        &mut conn,
+        &admin,
+        &["aud-dup".into(), "aud-grp".into()],
+        AuditStatus::Applied,
+    )
+    .unwrap();
+    assert_eq!(batch.applied_count, 1);
+    assert_eq!(batch.not_applied_count, 1);
+
+    // Reaplicar aud-grp ya aplicado debe negarse
+    let batch2 = update_audit_status(&mut conn, &admin, &["aud-grp".into()], AuditStatus::Applied)
+        .unwrap();
+    assert_eq!(batch2.applied_count, 0);
+    assert_eq!(batch2.not_applied_count, 1);
+}
+
+#[test]
+fn backup_restore_roundtrip_and_corrupt_rejection() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_rst_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("live.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let boot = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025").unwrap();
+    let admin = boot.session.user;
+
+    let m1 = create_empty_month(&conn, &admin, "2025-01", "Enero 2025").unwrap();
+    let w1 = sample_worker("", &m1.month_id, "90010112345", "Plantilla", "Plantilla");
+    save_worker(&mut conn, &admin, w1).unwrap();
+    let bkp = create_verified_backup(&conn, &db_path).unwrap();
+
+    // Añadir un segundo mes después del respaldo
+    create_empty_month(&conn, &admin, "2025-02", "Febrero 2025").unwrap();
+
+    // Respaldo corrupto o hash incorrecto debe fallar sin alterar la base viva
+    let corrupt = tmp_dir.join("bad.sqlite");
+    fs::write(&corrupt, b"corrupto").unwrap();
+    assert!(restore_verified_backup(&mut conn, &db_path, &corrupt, None).is_err());
+    assert!(
+        restore_verified_backup(&mut conn, &db_path, std::path::Path::new(&bkp.path), Some("0000"))
+            .is_err()
+    );
+    let count_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM months", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_before, 2);
+
+    // Restauración válida revierte al estado del respaldo y revoca sesiones
+    let res = restore_verified_backup(
+        &mut conn,
+        &db_path,
+        std::path::Path::new(&bkp.path),
+        Some(&bkp.sha256),
+    )
+    .unwrap();
+    assert!(res.sessions_revoked >= 1);
+    let count_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM months", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_after, 1);
+    assert!(validate_session(&conn, &boot.session.token).is_err());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hashed_session_tokens_and_progressive_rate_limit() {
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let boot = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025").unwrap();
+    let stored_hash: String = conn
+        .query_row("SELECT token_hash FROM sessions LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(stored_hash, boot.session.token);
+    assert_eq!(stored_hash, sha256_hex(boot.session.token.as_bytes()));
+
+    // 5 fallos seguidos activan bloqueo temporal (RATE_LIMITED), nunca permanente
+    for _ in 0..5 {
+        let _ = login_session(&conn, "root", "ClaveMala!");
+    }
+    let blocked = login_session(&conn, "root", "ClaveSegura2025").unwrap_err();
+    assert!(matches!(blocked, RhError::RateLimited(_)));
+
+    // Expirar bloqueo temporal manualmente y comprobar que la clave correcta vuelve a entrar
+    conn.execute(
+        "UPDATE auth_rate_limits SET locked_until = '2020-01-01T00:00:00+00:00'",
+        [],
+    )
+    .unwrap();
+    assert!(login_session(&conn, "root", "ClaveSegura2025").is_ok());
+}
+
+#[test]
+fn migration_v2_to_v3_hashes_existing_plaintext_tokens() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+         CREATE TABLE users (
+             id TEXT PRIMARY KEY,
+             username TEXT NOT NULL UNIQUE,
+             display_name TEXT NOT NULL,
+             password_hash TEXT NOT NULL,
+             recovery_code_hash TEXT NOT NULL,
+             role TEXT NOT NULL,
+             can_export INTEGER NOT NULL DEFAULT 0,
+             must_change_password INTEGER NOT NULL DEFAULT 0,
+             active INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE sessions (
+             token TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             expires_at TEXT NOT NULL
+         );
+         INSERT INTO schema_migrations VALUES (1, '2025-01-01T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (2, '2025-01-02T00:00:00Z');
+         INSERT INTO users VALUES (
+             'u1', 'legacy', 'Legacy', 'h', 'r', 'admin', 1, 0, 1, '2025-01-01T00:00:00Z'
+         );
+         INSERT INTO sessions VALUES (
+             'plain_tok_123', 'u1', '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z'
+         );",
+    )
+    .unwrap();
+    run_migrations(&conn).unwrap();
+    let migrated_hash: String = conn
+        .query_row("SELECT token_hash FROM sessions LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(migrated_hash, sha256_hex(b"plain_tok_123"));
 }
