@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9 — 2026-12-25
+
+### Corregido (CI run #9 — `npm ERESOLVE` en `vite@8.4.6` y limpieza Tailwind)
+- `package.json`: actualizado `esbuild` de `"^0.25.0"` a `"^0.28.0"` para cumplir el peer opcional de `vite@8.4.6` (`^0.27.0 || ^0.28.0`) y alinear con `tsx@4.23.16` (`~0.28.0`), permitiendo `npm install` sin `--legacy-peer-deps`.
+- `package.json` y `vite.config.ts`: eliminados `@tailwindcss/vite` y `tailwindcss` (no se usaban en `src/` ni en `src/index.css`, la UI usa exclusivamente Fluent UI React v9).
+- Revisados los demás `peerDependencies` del frontend (`@vitejs/plugin-react@6.4.0`, `react@19.3.1`, `@types/node@22.20.8`, `@fluentui/*`, `@tanstack/*`, `react-hook-form`, `@hookform/resolvers`, `zod`, `zustand`, `echarts`): todos compatibles.
+
 ## 0.1.8 — 2026-12-25
 
 ### Corregido (CI run #8 — `tests::separator_rows_never_become_workers`)
