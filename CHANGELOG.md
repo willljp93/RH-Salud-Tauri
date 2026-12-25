@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.7 — 2026-12-25
+
+### Corregido (CI run #7 — `clippy::collapsible_str_replace`)
+- `crates/rh-core/src/money.rs`: colapsadas las tres llamadas consecutivas `.replace('$', "").replace('\u{00a0}', "").replace(' ', "")` en `.replace(['$', '\u{00a0}', ' '], "")`.
+
 ## 0.1.6 — 2026-12-25
 
 ### Corregido (CI run #6 — incompatibilidad `calamine 0.26.1` + `zip 2.6.1`)

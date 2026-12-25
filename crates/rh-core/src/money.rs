@@ -30,9 +30,7 @@ impl MoneyCents {
         let trimmed = raw
             .trim()
             .replace("CUP", "")
-            .replace('$', "")
-            .replace('\u{00a0}', "")
-            .replace(' ', "");
+            .replace(['$', '\u{00a0}', ' '], "");
 
         if trimmed.is_empty() || trimmed == "-" {
             let msg = format!("Importe monetario vacío o inválido: '{raw}'");
