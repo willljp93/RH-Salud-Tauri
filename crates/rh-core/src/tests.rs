@@ -810,8 +810,8 @@ fn worker_edit_preserves_untouched_fields_and_validates_types() {
         Some("2025-01-20")
     );
     assert_eq!(
-        res.fields.get("antig_anios").and_then(|v| v.as_str()),
-        Some("11")
+        res.fields.get("antig_anios").and_then(|v| v.as_i64()),
+        Some(11)
     );
 
     // Fecha inválida debe rechazarse
@@ -980,13 +980,17 @@ fn hashed_session_tokens_and_progressive_rate_limit() {
 fn migration_v2_to_v3_hashes_existing_plaintext_tokens() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        "CREATE TABLE schema_migrations (
+             version INTEGER PRIMARY KEY,
+             description TEXT NOT NULL DEFAULT '',
+             applied_at TEXT NOT NULL
+         );
          CREATE TABLE users (
              id TEXT PRIMARY KEY,
              username TEXT NOT NULL UNIQUE,
              display_name TEXT NOT NULL,
              password_hash TEXT NOT NULL,
-             recovery_code_hash TEXT NOT NULL,
+             recovery_code_hash TEXT,
              role TEXT NOT NULL,
              can_export INTEGER NOT NULL DEFAULT 0,
              must_change_password INTEGER NOT NULL DEFAULT 0,
@@ -997,15 +1001,16 @@ fn migration_v2_to_v3_hashes_existing_plaintext_tokens() {
              token TEXT PRIMARY KEY,
              user_id TEXT NOT NULL,
              created_at TEXT NOT NULL,
-             expires_at TEXT NOT NULL
+             expires_at TEXT NOT NULL,
+             revoked_at TEXT
          );
-         INSERT INTO schema_migrations VALUES (1, '2025-01-01T00:00:00Z');
-         INSERT INTO schema_migrations VALUES (2, '2025-01-02T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (1, 'v1', '2025-01-01T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (2, 'v2', '2025-01-02T00:00:00Z');
          INSERT INTO users VALUES (
              'u1', 'legacy', 'Legacy', 'h', 'r', 'admin', 1, 0, 1, '2025-01-01T00:00:00Z'
          );
          INSERT INTO sessions VALUES (
-             'plain_tok_123', 'u1', '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z'
+             'plain_tok_123', 'u1', '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL
          );",
     )
     .unwrap();

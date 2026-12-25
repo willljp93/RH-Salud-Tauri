@@ -366,6 +366,7 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
     if current < 3 {
         let has_plain_token = has_column(conn, "sessions", "token")?;
         let has_token_hash = has_column(conn, "sessions", "token_hash")?;
+        let has_revoked_at = has_column(conn, "sessions", "revoked_at")?;
         let tx = conn.unchecked_transaction()?;
 
         if has_plain_token && !has_token_hash {
@@ -379,9 +380,12 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
                  );",
             )?;
-            let mut stmt = tx.prepare(
-                "SELECT token, user_id, created_at, expires_at, revoked_at FROM sessions",
-            )?;
+            let select_sql = if has_revoked_at {
+                "SELECT token, user_id, created_at, expires_at, revoked_at FROM sessions"
+            } else {
+                "SELECT token, user_id, created_at, expires_at, NULL FROM sessions"
+            };
+            let mut stmt = tx.prepare(select_sql)?;
             let existing = stmt
                 .query_map([], |r| {
                     Ok((
