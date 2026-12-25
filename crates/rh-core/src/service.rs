@@ -166,8 +166,7 @@ pub fn apply_salary_scales_to_open_months(
     drop(w_stmt);
 
     let mut sum_keys = Vec::new();
-    let mut k_stmt =
-        tx.prepare("SELECT key FROM schema_columns WHERE sums_to_total = 1")?;
+    let mut k_stmt = tx.prepare("SELECT key FROM schema_columns WHERE sums_to_total = 1")?;
     for row in k_stmt.query_map([], |r| r.get::<_, String>(0))? {
         sum_keys.push(row?);
     }
@@ -213,7 +212,7 @@ pub fn compare_months(
     for w in base_workers {
         base_total = base_total + w.calculated_total_cents;
         base_by_ci.insert(&w.ci, w);
-        let entry = est_map.entry(w.estamento.clone()).or_insert(ComparisonEstamentoRow {
+        let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
             base_count: 0,
             target_count: 0,
@@ -221,7 +220,8 @@ pub fn compare_months(
             base_total_cents: MoneyCents::ZERO,
             target_total_cents: MoneyCents::ZERO,
             delta_total_cents: MoneyCents::ZERO,
-        });
+        };
+        let entry = est_map.entry(w.estamento.clone()).or_insert(default_row);
         entry.base_count += 1;
         entry.base_total_cents = entry.base_total_cents + w.calculated_total_cents;
     }
@@ -229,7 +229,7 @@ pub fn compare_months(
     for w in target_workers {
         target_total = target_total + w.calculated_total_cents;
         target_by_ci.insert(&w.ci, w);
-        let entry = est_map.entry(w.estamento.clone()).or_insert(ComparisonEstamentoRow {
+        let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
             base_count: 0,
             target_count: 0,
@@ -237,7 +237,8 @@ pub fn compare_months(
             base_total_cents: MoneyCents::ZERO,
             target_total_cents: MoneyCents::ZERO,
             delta_total_cents: MoneyCents::ZERO,
-        });
+        };
+        let entry = est_map.entry(w.estamento.clone()).or_insert(default_row);
         entry.target_count += 1;
         entry.target_total_cents = entry.target_total_cents + w.calculated_total_cents;
     }

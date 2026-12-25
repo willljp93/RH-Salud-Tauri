@@ -14,8 +14,7 @@ use rh_core::models::{
     WorkerRecord,
 };
 use rh_core::service::{
-    apply_salary_scales_to_open_months, copy_month, create_empty_month,
-    ensure_danger_confirmation,
+    apply_salary_scales_to_open_months, copy_month, create_empty_month, ensure_danger_confirmation,
 };
 use rusqlite::{params, Connection};
 use tauri::State;
@@ -217,8 +216,8 @@ fn cmd_import_excel(
     let mut summaries = Vec::new();
     for map in mappings.into_iter().filter(|m| m.selected) {
         let month_id = format!("m-{}", uuid::Uuid::new_v4());
-        let parsed = read_sheet_for_import(&excel_path, &map.sheet_name, &month_id)
-            .map_err(map_err)?;
+        let parsed =
+            read_sheet_for_import(&excel_path, &map.sheet_name, &month_id).map_err(map_err)?;
         let now = chrono::Utc::now().to_rfc3339();
 
         let tx = conn.transaction().map_err(|e| map_err(e.into()))?;

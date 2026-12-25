@@ -561,11 +561,7 @@ pub fn export_months_to_xlsx(
                 .ok();
 
             for &(col_idx, key) in MONEY_COLUMN_MAP {
-                let cents = w
-                    .fields
-                    .get(key)
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let cents = w.fields.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
                 sheet
                     .write_number_with_format(
                         row_cursor,

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3 — 2026-12-25
+
+### Corregido (CI run #3 — `cargo fmt --check`)
+- Formateado completo de los archivos Rust del workspace (`src-tauri/src/lib.rs`, `crates/rh-core/src/excel.rs`, `service.rs`, `tests.rs`, `auth.rs`, `ci.rs`, `db.rs` y `money.rs`) según reglas por defecto de `rustfmt` edición 2021 (`max_width = 100`, `fn_call_width = 60`, `chain_width = 60`).
+- `src-tauri/src/lib.rs`: empaquetados imports de `rh_core::service` en una línea interior (`<= 100`) y partida la asignación `let parsed =` tras el signo `=`.
+- `crates/rh-core/src/excel.rs` y `service.rs`: unidas cadenas/sentencias que caben en el límite (`let cents`, `let mut k_stmt`) y extraídas variables locales para `ComparisonEstamentoRow` antes de `entry().or_insert(...)`.
+- `crates/rh-core/src/tests.rs`: envueltos argumentos de `conn.execute("UPDATE months ...", ...)` por exceder `fn_call_width = 60`.
+- `crates/rh-core/src/auth.rs`, `ci.rs`, `db.rs` y `money.rs`: extraídas variables locales (`msg`, `uname`, `dname`, `description`, `applied_at`, `est_id`, `est_code`, `sort_order`) en líneas límite de `params!`/`Err(format!())` sin cambiar comportamiento.
+- Se mantiene `cargo fmt --all -- --check` estricto en `.github/workflows/windows-ci.yml`.
+
 ## 0.1.2 — 2026-12-25
 
 ### Corregido (CI run #2)

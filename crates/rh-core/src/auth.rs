@@ -66,24 +66,25 @@ pub fn bootstrap_admin(
         ));
     }
     if password.len() < 8 {
-        return Err(RhError::Validation(
-            "La contraseña debe tener al menos 8 caracteres.".into(),
-        ));
+        let msg = "La contraseña debe tener al menos 8 caracteres.".to_string();
+        return Err(RhError::Validation(msg));
     }
 
     let id = Uuid::new_v4().to_string();
     let hash = hash_secret(password)?;
     let now = Utc::now().to_rfc3339();
+    let uname = username.trim().to_lowercase();
+    let dname = display_name.trim();
     conn.execute(
         "INSERT INTO users (id, username, display_name, role, password_hash, can_export, must_change_password, active, created_at)
          VALUES (?1, ?2, ?3, 'admin', ?4, 1, 1, 1, ?5)",
-        params![id, username.trim().to_lowercase(), display_name.trim(), hash, now],
+        params![id, uname, dname, hash, now],
     )?;
 
     Ok(UserAccount {
         id,
-        username: username.trim().to_lowercase(),
-        display_name: display_name.trim().to_string(),
+        username: uname,
+        display_name: dname.to_string(),
         role: Role::Admin,
         can_export: true,
         must_change_password: true,

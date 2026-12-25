@@ -27,15 +27,13 @@ impl Ci11 {
     /// Normaliza una celda numérica de Excel (p.ej. `85010112345.0` o `1205456789.0` con cero inicial perdido).
     pub fn from_excel_numeric(num: f64) -> RhResult<Self> {
         if !num.is_finite() || num < 0.0 || num.fract() != 0.0 {
-            return Err(RhError::Validation(format!(
-                "CI numérico inválido en Excel: {num}"
-            )));
+            let msg = format!("CI numérico inválido en Excel: {num}");
+            return Err(RhError::Validation(msg));
         }
         let formatted = format!("{num:.0}");
         if formatted.len() > 11 {
-            return Err(RhError::Validation(format!(
-                "CI numérico excede 11 dígitos: {formatted}"
-            )));
+            let msg = format!("CI numérico excede 11 dígitos: {formatted}");
+            return Err(RhError::Validation(msg));
         }
         let padded = format!("{formatted:0>11}");
         Ok(Self(padded))
@@ -79,9 +77,8 @@ pub fn validate_period(period: &str) -> RhResult<(i32, u32)> {
         .parse()
         .map_err(|_| RhError::Validation(format!("Mes inválido en periodo '{period}'.")))?;
     if !(2000..=2100).contains(&year) || !(1..=12).contains(&month) {
-        return Err(RhError::Validation(format!(
-            "Rango de periodo inválido '{period}'."
-        )));
+        let msg = format!("Rango de periodo inválido '{period}'.");
+        return Err(RhError::Validation(msg));
     }
     Ok((year, month))
 }

@@ -184,9 +184,11 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
 
         seed_default_schema_and_catalogs(&tx)?;
 
+        let description = "Esquema inicial RH Salud Tauri v1";
+        let applied_at = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
-            params![1_i64, "Esquema inicial RH Salud Tauri v1", Utc::now().to_rfc3339()],
+            params![1_i64, description, applied_at],
         )?;
         tx.commit()?;
     }
@@ -691,10 +693,13 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     }
 
     for (idx, est) in ESTAMENTOS.iter().enumerate() {
+        let est_id = format!("est-{idx}");
+        let est_code = format!("E{}", idx + 1);
+        let sort_order = (idx as i64 + 1) * 10;
         conn.execute(
             "INSERT OR IGNORE INTO catalogs (id, catalog_key, code, label, sort_order, active)
              VALUES (?1, 'estamentos', ?2, ?3, ?4, 1)",
-            params![format!("est-{idx}"), format!("E{}", idx + 1), est, (idx as i64 + 1) * 10],
+            params![est_id, est_code, est, sort_order],
         )?;
     }
 
@@ -748,9 +753,8 @@ pub fn create_verified_backup(conn: &Connection, db_path: &Path) -> RhResult<Bac
     let verify_conn = Connection::open(&backup_path)?;
     let integrity: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
     if integrity.to_lowercase() != "ok" {
-        return Err(RhError::BackupFailed(format!(
-            "PRAGMA integrity_check devolvió: {integrity}"
-        )));
+        let msg = format!("PRAGMA integrity_check devolvió: {integrity}");
+        return Err(RhError::BackupFailed(msg));
     }
 
     let bytes = fs::read(&backup_path)?;

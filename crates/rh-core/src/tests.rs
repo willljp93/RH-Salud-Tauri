@@ -158,8 +158,11 @@ fn months_copy_and_closed_month_protection() {
     assert_ne!(m1.month_id, m2.month_id);
 
     // Cerrar enero y actualizar escala no debe tocar enero
-    conn.execute("UPDATE months SET closed = 1 WHERE month_id = ?1", [&m1.month_id])
-        .unwrap();
+    conn.execute(
+        "UPDATE months SET closed = 1 WHERE month_id = ?1",
+        [&m1.month_id],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO salary_scales (grupo, salario_escala_cents, description, sort_order) VALUES ('XV', 580000, '', 1)",
         [],

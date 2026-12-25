@@ -35,9 +35,8 @@ impl MoneyCents {
             .replace(' ', "");
 
         if trimmed.is_empty() || trimmed == "-" {
-            return Err(RhError::Validation(format!(
-                "Importe monetario vacío o inválido: '{raw}'"
-            )));
+            let msg = format!("Importe monetario vacío o inválido: '{raw}'");
+            return Err(RhError::Validation(msg));
         }
 
         let (negative, body) = if let Some(rest) = trimmed.strip_prefix('-') {
@@ -53,9 +52,8 @@ impl MoneyCents {
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
         {
-            return Err(RhError::Validation(format!(
-                "Caracteres inválidos en importe: '{raw}'"
-            )));
+            let msg = format!("Caracteres inválidos en importe: '{raw}'");
+            return Err(RhError::Validation(msg));
         }
 
         // Regla estricta cubana/española:
@@ -113,9 +111,8 @@ impl MoneyCents {
         };
 
         if int_part.is_empty() || !int_part.chars().all(|c| c.is_ascii_digit()) {
-            return Err(RhError::Validation(format!(
-                "Parte entera inválida en importe: '{raw}'"
-            )));
+            let msg = format!("Parte entera inválida en importe: '{raw}'");
+            return Err(RhError::Validation(msg));
         }
         if dec_part.len() > 2 || !dec_part.chars().all(|c| c.is_ascii_digit()) {
             return Err(RhError::Validation(format!(
