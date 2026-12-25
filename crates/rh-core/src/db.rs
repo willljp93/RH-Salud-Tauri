@@ -278,10 +278,16 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
         }
 
         if needs_scale_eff {
-            tx.execute("ALTER TABLE salary_scales ADD COLUMN effective_from TEXT", [])?;
+            tx.execute(
+                "ALTER TABLE salary_scales ADD COLUMN effective_from TEXT",
+                [],
+            )?;
         }
         if needs_widget_fk {
-            tx.execute("ALTER TABLE dashboard_widgets ADD COLUMN filter_key TEXT", [])?;
+            tx.execute(
+                "ALTER TABLE dashboard_widgets ADD COLUMN filter_key TEXT",
+                [],
+            )?;
         }
         if needs_widget_fv {
             tx.execute(
@@ -410,7 +416,8 @@ fn seed_v2_metadata(conn: &Connection) -> RhResult<()> {
     }
 
     // Widgets iniciales de dashboard únicamente si la tabla está vacía.
-    let w_count: i64 = conn.query_row("SELECT COUNT(*) FROM dashboard_widgets", [], |r| r.get(0))?;
+    let w_sql = "SELECT COUNT(*) FROM dashboard_widgets";
+    let w_count: i64 = conn.query_row(w_sql, [], |r| r.get(0))?;
     if w_count == 0 {
         let widgets = [
             (
@@ -518,13 +525,13 @@ fn seed_v2_metadata(conn: &Connection) -> RhResult<()> {
                 None,
             ),
         ];
-        for (id, kind, title, sub, metric, col_key, grp, ctype, ord, fk, fv) in widgets {
+        for (id, k, t, sub, m, col, grp, ct, ord, fk, fv) in widgets {
             conn.execute(
                 "INSERT INTO dashboard_widgets (
                     id, kind, title, subtitle, metric, column_key,
                     group_by, chart_type, sort_order, filter_key, filter_value
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![id, kind, title, sub, metric, col_key, grp, ctype, ord, fk, fv],
+                params![id, k, t, sub, m, col, grp, ct, ord, fk, fv],
             )?;
         }
     }
@@ -1032,10 +1039,12 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     .iter()
     .enumerate()
     {
+        let id = format!("cat-{code}");
+        let ord = (idx as i64 + 1) * 10;
         conn.execute(
             "INSERT OR IGNORE INTO catalogs (id, catalog_key, code, label, sort_order, active)
              VALUES (?1, 'categorias', ?2, ?3, ?4, 1)",
-            params![format!("cat-{code}"), code, label, (idx as i64 + 1) * 10],
+            params![id, code, label, ord],
         )?;
     }
 
@@ -1048,10 +1057,12 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     .iter()
     .enumerate()
     {
+        let id = format!("vin-{code}");
+        let ord = (idx as i64 + 1) * 10;
         conn.execute(
             "INSERT OR IGNORE INTO catalogs (id, catalog_key, code, label, sort_order, active)
              VALUES (?1, 'vinculos', ?2, ?3, ?4, 1)",
-            params![format!("vin-{code}"), code, label, (idx as i64 + 1) * 10],
+            params![id, code, label, ord],
         )?;
     }
 
@@ -1065,9 +1076,8 @@ pub fn verify_backup_file(
     backup_path: &Path,
 ) -> RhResult<(String, u64, String)> {
     if !backup_path.exists() {
-        return Err(RhError::BackupFailed(
-            "El archivo de respaldo no fue creado en disco.".into(),
-        ));
+        let msg = "El archivo de respaldo no fue creado en disco.";
+        return Err(RhError::BackupFailed(msg.into()));
     }
     let verify_conn = Connection::open(backup_path)
         .map_err(|e| RhError::BackupFailed(format!("No se pudo abrir el respaldo: {e}")))?;
@@ -1106,9 +1116,8 @@ pub fn verify_backup_file(
 
     let bytes = fs::read(backup_path)?;
     if bytes.is_empty() {
-        return Err(RhError::BackupFailed(
-            "El archivo de respaldo está vacío.".into(),
-        ));
+        let msg = "El archivo de respaldo está vacío.";
+        return Err(RhError::BackupFailed(msg.into()));
     }
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
@@ -1133,18 +1142,12 @@ pub fn create_verified_backup(conn: &Connection, db_path: &Path) -> RhResult<Bac
     let created_at = Utc::now().to_rfc3339();
     let path_str = backup_path.to_string_lossy().to_string();
 
+    let sz = byte_len as i64;
     conn.execute(
         "INSERT INTO backups_log (
             id, path, sha256, bytes, integrity_ok, verified_tables, created_at
          ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
-        params![
-            id,
-            path_str,
-            sha256,
-            byte_len as i64,
-            verified_tables,
-            created_at
-        ],
+        params![id, path_str, sha256, sz, verified_tables, created_at],
     )?;
 
     Ok(BackupInfo {

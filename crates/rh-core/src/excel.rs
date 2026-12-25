@@ -200,9 +200,8 @@ pub fn preview_xlsx(path: &Path) -> RhResult<Vec<SheetPreview>> {
     let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
     let sheet_names = wb.sheet_names().to_vec();
     if sheet_names.is_empty() {
-        return Err(RhError::ExcelRead(
-            "El libro Excel no contiene hojas legibles.".into(),
-        ));
+        let msg = "El libro Excel no contiene hojas legibles.";
+        return Err(RhError::ExcelRead(msg.into()));
     }
     let mut previews = Vec::new();
     let empty_overrides = BTreeMap::new();
@@ -551,9 +550,8 @@ pub fn import_sheets_from_xlsx(
     require_admin(actor)?;
     let selected: Vec<ImportSheetMapping> = mappings.into_iter().filter(|m| m.selected).collect();
     if selected.is_empty() {
-        return Err(RhError::Validation(
-            "Seleccione al menos una hoja para importar.".into(),
-        ));
+        let msg = "Seleccione al menos una hoja para importar.";
+        return Err(RhError::Validation(msg.into()));
     }
 
     for map in &selected {
@@ -710,9 +708,8 @@ pub fn export_workbook_from_db(
             validate_period(from_period)?;
             validate_period(to_period)?;
             if from_period > to_period {
-                return Err(RhError::Validation(
-                    "El periodo inicial del rango no puede ser posterior al final.".into(),
-                ));
+                let msg = "El periodo inicial del rango no puede ser posterior al final.";
+                return Err(RhError::Validation(msg.into()));
             }
             all_months
                 .into_iter()
@@ -734,10 +731,8 @@ pub fn export_workbook_from_db(
     };
 
     if !matches!(scope, ExportScope::CleanTemplate) && selected_months.is_empty() {
-        return Err(RhError::NotFound(
-            "No existen meses registrados en SQLite para el alcance de exportación seleccionado."
-                .into(),
-        ));
+        let msg = "No existen meses en SQLite para el alcance de exportación.";
+        return Err(RhError::NotFound(msg.into()));
     }
 
     let mut sheets: Vec<(MonthRecord, Vec<WorkerRecord>)> = Vec::new();
@@ -874,7 +869,8 @@ pub fn export_months_with_schema_to_xlsx(
             clean_raw.trim().to_string()
         };
         if !used_names.insert(tab_name.clone()) {
-            tab_name = format!("{} ({})", tab_name.chars().take(24).collect::<String>(), idx + 1);
+            let prefix: String = tab_name.chars().take(24).collect();
+            tab_name = format!("{prefix} ({})", idx + 1);
             used_names.insert(tab_name.clone());
         }
         sheet

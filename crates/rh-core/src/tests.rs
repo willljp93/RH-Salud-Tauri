@@ -184,14 +184,16 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
     assert!(require_admin(&admin).is_ok());
 
     // Segunda llamada a bootstrap queda bloqueada
-    assert!(bootstrap_admin(&conn, "otro", "Otro", "ClaveSegura2025").is_err());
+    let dup_boot = bootstrap_admin(&conn, "otro", "Otro", "ClaveSegura2025");
+    assert!(dup_boot.is_err());
 
     // Dos sesiones activas: cambiar clave debe invalidar la otra sesión y devolver nuevo código
     let s2 = login_session(&conn, "admin_test", "ClaveSegura2025").unwrap();
     assert!(validate_session(&conn, &boot.session.token).is_ok());
     assert!(validate_session(&conn, &s2.token).is_ok());
 
-    assert!(change_password(&conn, &s2.token, "ClaveIncorrecta", "NuevaClave2026!").is_err());
+    let bad_pw = change_password(&conn, &s2.token, "ClaveIncorrecta", "NuevaClave2026!");
+    assert!(bad_pw.is_err());
     let changed = change_password(&conn, &s2.token, "ClaveSegura2025", "NuevaClave2026!").unwrap();
     assert!(validate_session(&conn, &s2.token).is_ok());
     assert!(validate_session(&conn, &boot.session.token).is_err());
@@ -203,7 +205,8 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
     assert_ne!(reset1.new_recovery_code, changed.new_recovery_code);
 
     // Reutilizar el código anterior falla (un solo uso)
-    assert!(reset_password_with_recovery_code(&conn, "admin_test", rec1, "OtraClave9999").is_err());
+    let reused = reset_password_with_recovery_code(&conn, "admin_test", rec1, "OtraClave9999");
+    assert!(reused.is_err());
 
     // El nuevo código regenerado sí funciona en el siguiente uso
     let rec2 = &reset1.new_recovery_code;
@@ -230,7 +233,8 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
     )
     .unwrap();
     assert!(created_reader.recovery_code.is_some());
-    assert!(login_session(&conn, "lector_off", "LectorClave2025").is_err());
+    let disabled_login = login_session(&conn, "lector_off", "LectorClave2025");
+    assert!(disabled_login.is_err());
 
     // Auditoría de auth sin secretos en texto plano
     let logs = list_auth_audit_logs(&conn, &admin, 30).unwrap();
@@ -328,7 +332,8 @@ fn months_copy_close_scales_and_delete_cascade() {
 
     // Cerrar enero protege ediciones, deletes y recálculo de escalas
     set_month_closed(&conn, &admin, &m1.month_id, true).unwrap();
-    assert!(delete_workers(&mut conn, &admin, &m1.month_id, &[saved_w.id]).is_err());
+    let del_closed = delete_workers(&mut conn, &admin, &m1.month_id, &[saved_w.id]);
+    assert!(del_closed.is_err());
 
     save_salary_scale(
         &conn,

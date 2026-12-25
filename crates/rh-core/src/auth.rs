@@ -1,7 +1,5 @@
-use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
-};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use chrono::{Duration, Utc};
 use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection};
@@ -69,19 +67,12 @@ pub fn record_auth_audit(
 ) -> RhResult<()> {
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
+    let ok = success as i64;
     conn.execute(
         "INSERT INTO auth_audit_logs (
             id, event_type, username, user_id, success, detail, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            id,
-            event_type,
-            username,
-            user_id,
-            success as i64,
-            detail,
-            now
-        ],
+        params![id, event_type, username, user_id, ok, detail, now],
     )?;
     Ok(())
 }
@@ -145,10 +136,8 @@ pub fn bootstrap_admin(
     password: &str,
 ) -> RhResult<BootstrapResult> {
     if !needs_first_run_setup(conn)? {
-        let msg = concat!(
-            "La base de datos ya contiene usuarios. ",
-            "No es posible repetir el arranque inicial."
-        );
+        let msg =
+            "La base de datos ya contiene usuarios. No es posible repetir el arranque inicial.";
         return Err(RhError::Conflict(msg.into()));
     }
     let uname = username.trim().to_lowercase();
@@ -258,9 +247,8 @@ pub fn login_session(conn: &Connection, username: &str, password: &str) -> RhRes
             false,
             "Intento de acceso a cuenta deshabilitada.",
         );
-        return Err(RhError::Auth(
-            "Esta cuenta se encuentra deshabilitada.".into(),
-        ));
+        let msg = "Esta cuenta se encuentra deshabilitada.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     if !verify_secret(password, &hash) {
@@ -328,9 +316,8 @@ pub fn validate_session(conn: &Connection, token: &str) -> RhResult<UserAccount>
         row.map_err(|_| RhError::Auth("Sesión inválida o cerrada. Inicie sesión.".into()))?;
 
     if revoked_at.is_some() {
-        return Err(RhError::Auth(
-            "La sesión fue cerrada. Inicie sesión nuevamente.".into(),
-        ));
+        let msg = "La sesión fue cerrada. Inicie sesión nuevamente.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     let now = Utc::now().to_rfc3339();
@@ -339,15 +326,13 @@ pub fn validate_session(conn: &Connection, token: &str) -> RhResult<UserAccount>
             "UPDATE sessions SET revoked_at = ?1 WHERE token = ?2 AND revoked_at IS NULL",
             params![now, clean_token],
         );
-        return Err(RhError::Auth(
-            "La sesión ha expirado. Inicie sesión nuevamente.".into(),
-        ));
+        let msg = "La sesión ha expirado. Inicie sesión nuevamente.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     if !user.active {
-        return Err(RhError::Auth(
-            "Esta cuenta se encuentra deshabilitada.".into(),
-        ));
+        let msg = "Esta cuenta se encuentra deshabilitada.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     Ok(user)
@@ -506,9 +491,8 @@ pub fn reset_password_with_recovery_code(
             false,
             "Cuenta deshabilitada intentó recuperación.",
         );
-        return Err(RhError::Auth(
-            "Esta cuenta se encuentra deshabilitada.".into(),
-        ));
+        let msg = "Esta cuenta se encuentra deshabilitada.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     let stored = rec_hash.ok_or_else(|| {
@@ -633,12 +617,14 @@ pub fn admin_save_user(
             return Err(RhError::Conflict(msg.into()));
         }
 
+        let can_exp = can_export as i64;
+        let act = input.active as i64;
         let updated = conn
             .execute(
                 "UPDATE users
                  SET username = ?1, display_name = ?2, role = ?3, can_export = ?4, active = ?5
                  WHERE id = ?6",
-                params![uname, dname, role_str, can_export as i64, input.active as i64, uid],
+                params![uname, dname, role_str, can_exp, act, uid],
             )
             .map_err(|e| RhError::Conflict(format!("No se pudo actualizar usuario: {e}")))?;
 
@@ -821,9 +807,8 @@ pub fn admin_delete_user(
 
 pub fn require_admin(user: &UserAccount) -> RhResult<()> {
     if user.role != Role::Admin {
-        return Err(RhError::PermissionDenied(
-            "Esta operación requiere rol de Administrador.".into(),
-        ));
+        let msg = "Esta operación requiere rol de Administrador.";
+        return Err(RhError::PermissionDenied(msg.into()));
     }
     Ok(())
 }

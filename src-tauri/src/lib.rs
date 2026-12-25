@@ -101,7 +101,8 @@ fn cmd_bootstrap_admin(
     password: String,
 ) -> Result<BootstrapResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let res = bootstrap_admin(&conn, &username, &display_name, &password).map_err(map_err)?;
+    let res = bootstrap_admin(&conn, &username, &display_name, &password);
+    let res = res.map_err(map_err)?;
     if let Ok(mut guard) = state.active_token.lock() {
         *guard = Some(res.session.token.clone());
     }
@@ -163,8 +164,8 @@ fn cmd_recover_password(
     new_password: String,
 ) -> Result<PasswordResetResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    reset_password_with_recovery_code(&conn, &username, &recovery_code, &new_password)
-        .map_err(map_err)
+    let res = reset_password_with_recovery_code(&conn, &username, &recovery_code, &new_password);
+    res.map_err(map_err)
 }
 
 #[tauri::command]
@@ -197,7 +198,8 @@ fn cmd_admin_reset_user_password(
 ) -> Result<AdminUserSaveResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
-    admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password).map_err(map_err)
+    let res = admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password);
+    res.map_err(map_err)
 }
 
 #[tauri::command]
@@ -572,7 +574,9 @@ fn cmd_export_excel(
 ) -> Result<usize, ErrorPayload> {
     let conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
-    export_workbook_from_db(&conn, &actor, &PathBuf::from(output_path), scope).map_err(map_err)
+    let path = PathBuf::from(output_path);
+    let res = export_workbook_from_db(&conn, &actor, &path, scope);
+    res.map_err(map_err)
 }
 
 #[tauri::command]
@@ -583,8 +587,8 @@ fn cmd_danger_reset_database(
 ) -> Result<BackupInfo, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
-    reset_database_with_backup(&mut conn, &state.db_path, &actor, &typed_confirmation)
-        .map_err(map_err)
+    let res = reset_database_with_backup(&mut conn, &state.db_path, &actor, &typed_confirmation);
+    res.map_err(map_err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

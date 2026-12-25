@@ -265,7 +265,10 @@ pub fn delete_month_with_backup(
     let backup = create_verified_backup(conn, db_path)?;
 
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM audit_items WHERE month_id = ?1", params![month_id])?;
+    tx.execute(
+        "DELETE FROM audit_items WHERE month_id = ?1",
+        params![month_id],
+    )?;
     tx.execute("DELETE FROM workers WHERE month_id = ?1", params![month_id])?;
     tx.execute("DELETE FROM months WHERE month_id = ?1", params![month_id])?;
     tx.commit()?;
@@ -298,7 +301,10 @@ pub fn clear_month_with_backup(
     let backup = create_verified_backup(conn, db_path)?;
 
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM audit_items WHERE month_id = ?1", params![month_id])?;
+    tx.execute(
+        "DELETE FROM audit_items WHERE month_id = ?1",
+        params![month_id],
+    )?;
     tx.execute("DELETE FROM workers WHERE month_id = ?1", params![month_id])?;
     tx.execute(
         "UPDATE months SET updated_at = ?1 WHERE month_id = ?2",
@@ -433,14 +439,12 @@ pub fn save_schema_column(
     require_admin(actor)?;
     let clean_key = col.key.trim();
     if clean_key.is_empty() {
-        return Err(RhError::Validation(
-            "La clave interna de la columna no puede estar vacía.".into(),
-        ));
+        let msg = "La clave interna de la columna no puede estar vacía.";
+        return Err(RhError::Validation(msg.into()));
     }
     if col.label.trim().is_empty() {
-        return Err(RhError::Validation(
-            "La etiqueta de la columna es obligatoria.".into(),
-        ));
+        let msg = "La etiqueta de la columna es obligatoria.";
+        return Err(RhError::Validation(msg.into()));
     }
 
     let existing: Option<(String, i64)> = conn
@@ -561,9 +565,8 @@ pub fn save_catalog_item(
 ) -> RhResult<Vec<CatalogItem>> {
     require_admin(actor)?;
     if item.label.trim().is_empty() {
-        return Err(RhError::Validation(
-            "El nombre del elemento de catálogo es obligatorio.".into(),
-        ));
+        let msg = "El nombre del elemento de catálogo es obligatorio.";
+        return Err(RhError::Validation(msg.into()));
     }
     let id = if item.id.trim().is_empty() {
         format!("cat-{}", Uuid::new_v4())
@@ -640,9 +643,8 @@ pub fn save_salary_scale(
         return Err(RhError::Validation(msg.into()));
     }
     if scale.salario_escala_cents.0 < 0 {
-        return Err(RhError::Validation(
-            "El salario escala no puede ser negativo.".into(),
-        ));
+        let msg = "El salario escala no puede ser negativo.";
+        return Err(RhError::Validation(msg.into()));
     }
     if let Some(eff) = scale.effective_from.as_deref().filter(|s| !s.trim().is_empty()) {
         validate_period(eff)?;
@@ -679,8 +681,8 @@ pub fn apply_salary_scales_to_open_months(
     let tx = conn.transaction()?;
 
     let mut scales: HashMap<String, (i64, Option<String>)> = HashMap::new();
-    let mut s_stmt =
-        tx.prepare("SELECT grupo, salario_escala_cents, effective_from FROM salary_scales")?;
+    let sql = "SELECT grupo, salario_escala_cents, effective_from FROM salary_scales";
+    let mut s_stmt = tx.prepare(sql)?;
     for row in s_stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -736,11 +738,12 @@ pub fn apply_salary_scales_to_open_months(
                 .iter()
                 .filter_map(|k| fields.get(k).and_then(|v| v.as_i64()))
                 .sum();
+            let fjson = serde_json::to_string(&fields)?;
             tx.execute(
                 "UPDATE workers
                  SET fields_json = ?1, calculated_total_cents = ?2, updated_at = ?3
                  WHERE id = ?4",
-                params![serde_json::to_string(&fields)?, total_cents, now, id],
+                params![fjson, total_cents, now, id],
             )?;
             updated += 1;
         }
@@ -894,9 +897,8 @@ pub fn save_worker(
     };
 
     if worker.nombre.len() < 2 {
-        return Err(RhError::Validation(
-            "El nombre del trabajador es obligatorio.".into(),
-        ));
+        let msg = "El nombre del trabajador es obligatorio.";
+        return Err(RhError::Validation(msg.into()));
     }
     if worker.categoria.is_empty()
         || worker.grupo.is_empty()
@@ -1364,14 +1366,12 @@ pub fn ensure_danger_confirmation(
     typed_phrase: &str,
 ) -> RhResult<()> {
     if actor.role != Role::Admin {
-        return Err(RhError::PermissionDenied(
-            "Solo el Administrador puede ejecutar operaciones de Zona Peligrosa.".into(),
-        ));
+        let msg = "Solo el Administrador puede ejecutar operaciones de Zona Peligrosa.";
+        return Err(RhError::PermissionDenied(msg.into()));
     }
     if typed_phrase.trim() != expected_phrase {
-        return Err(RhError::Validation(format!(
-            "Confirmación inválida. Debe escribir exactamente: {expected_phrase}"
-        )));
+        let msg = format!("Confirmación inválida. Debe escribir exactamente: {expected_phrase}");
+        return Err(RhError::Validation(msg));
     }
     Ok(())
 }

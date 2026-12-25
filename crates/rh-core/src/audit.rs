@@ -192,16 +192,16 @@ pub fn list_audit_items(conn: &Connection, month_id: Option<&str>) -> RhResult<V
                     field_key, current_value, suggested_value, status, created_at
              FROM audit_items WHERE month_id = ?1 ORDER BY created_at DESC",
         )?;
-        let collected = stmt.query_map(params![mid], mapper)?.collect::<Result<Vec<_>, _>>()?;
-        collected
+        let iter = stmt.query_map(params![mid], mapper)?;
+        iter.collect::<Result<Vec<_>, _>>()?
     } else {
         let mut stmt = conn.prepare(
             "SELECT id, month_id, worker_id, worker_name, ci, kind, severity, message,
                     field_key, current_value, suggested_value, status, created_at
              FROM audit_items ORDER BY created_at DESC",
         )?;
-        let collected = stmt.query_map([], mapper)?.collect::<Result<Vec<_>, _>>()?;
-        collected
+        let iter = stmt.query_map([], mapper)?;
+        iter.collect::<Result<Vec<_>, _>>()?
     };
     Ok(items)
 }
@@ -236,9 +236,8 @@ pub fn update_audit_status(
             .ok();
 
         let Some((month_id, worker_id, field_key, suggested_value)) = row else {
-            return Err(RhError::NotFound(format!(
-                "Hallazgo de auditoría '{id}' no encontrado."
-            )));
+            let msg = format!("Hallazgo de auditoría '{id}' no encontrado.");
+            return Err(RhError::NotFound(msg));
         };
 
         if status == AuditStatus::Applied {
