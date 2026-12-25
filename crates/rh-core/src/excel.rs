@@ -573,7 +573,9 @@ fn cell_at<'a>(
     row: &'a [Data],
     key: &str,
 ) -> Option<&'a Data> {
-    header_map.get(key).map(|&c| row.get(c).unwrap_or(&Data::Empty))
+    header_map
+        .get(key)
+        .map(|&c| row.get(c).unwrap_or(&Data::Empty))
 }
 
 fn parse_sheet_rows_by_headers(
@@ -595,13 +597,23 @@ fn parse_sheet_rows_by_headers(
     let now = Utc::now().to_rfc3339();
 
     for (idx, row) in rows.iter().enumerate().skip(2) {
-        let col_a = cell_at(header_map, row, "nombre").map(cell_to_text).unwrap_or_default();
-        let col_b = cell_at(header_map, row, "categoria").map(cell_to_text).unwrap_or_default();
-        let col_c = cell_at(header_map, row, "grupo").map(cell_to_text).unwrap_or_default();
+        let col_a = cell_at(header_map, row, "nombre")
+            .map(cell_to_text)
+            .unwrap_or_default();
+        let col_b = cell_at(header_map, row, "categoria")
+            .map(cell_to_text)
+            .unwrap_or_default();
+        let col_c = cell_at(header_map, row, "grupo")
+            .map(cell_to_text)
+            .unwrap_or_default();
         let col_d_cell = cell_at(header_map, row, "ci").unwrap_or(&Data::Empty);
         let col_d_text = cell_to_text(col_d_cell);
-        let col_e = cell_at(header_map, row, "cargo").map(cell_to_text).unwrap_or_default();
-        let col_f = cell_at(header_map, row, "sal_escala").map(cell_to_text).unwrap_or_default();
+        let col_e = cell_at(header_map, row, "cargo")
+            .map(cell_to_text)
+            .unwrap_or_default();
+        let col_f = cell_at(header_map, row, "sal_escala")
+            .map(cell_to_text)
+            .unwrap_or_default();
 
         if col_a.is_empty() && col_b.is_empty() && col_d_text.is_empty() && col_e.is_empty() {
             continue;
