@@ -1,0 +1,23 @@
+[package]
+name = "rh-salud-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shell de escritorio Windows 11 Tauri 2 para RH Salud Tauri"
+
+[lib]
+name = "rh_salud_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+rh-core = { path = "../crates/rh-core" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+uuid.workspace = true

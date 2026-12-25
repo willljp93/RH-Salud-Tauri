@@ -1,0 +1,491 @@
+import { useMemo, useState } from 'react';
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Dropdown,
+  makeStyles,
+  Option,
+  Text,
+  tokens,
+} from '@fluentui/react-components';
+import {
+  AddRegular,
+  ArrowDownloadRegular,
+  DeleteRegular,
+  DismissRegular,
+} from '@fluentui/react-icons';
+import { DataTable, type DataColumnDef, type DataTableColumnMeta } from '../components/DataTable/DataTable';
+import { WorkerModal } from '../components/WorkerModal';
+import { dataAdapter } from '../api/adapter';
+import {
+  useCatalogsQuery,
+  useDeleteWorkersMutation,
+  useMonthsQuery,
+  useSalaryScalesQuery,
+  useSaveCatalogMutation,
+  useSaveWorkerMutation,
+  useSchemaQuery,
+  useWorkersQuery,
+} from '../api/hooks';
+import type { CatalogItem, WorkerRecord } from '../api/types';
+import { useAppStore } from '../store/useAppStore';
+import { formatCubanCents } from '../utils/format';
+
+const useStyles = makeStyles({
+  page: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+    height: '100%',
+    minHeight: 0,
+  },
+  header: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '12px',
+    flexWrap: 'wrap',
+  },
+});
+
+const GROUP_BY_OPTIONS = [
+  { value: 'estamento', label: 'Agrupar: Estamento' },
+  { value: 'categoria', label: 'Agrupar: Categoría' },
+  { value: 'grupo', label: 'Agrupar: Grupo' },
+  { value: 'cargo', label: 'Agrupar: Cargo' },
+  { value: 'vinculo', label: 'Agrupar: Vínculo' },
+  { value: 'none', label: 'Sin agrupar' },
+];
+
+export function PlantillaPage() {
+  const styles = useStyles();
+  const {
+    sessionUser,
+    activeMonthId,
+    setActiveMonthId,
+    tablePrefs,
+    updateTablePrefs,
+    plantillaQuickFilter,
+    setPlantillaQuickFilter,
+    pushBanner,
+  } = useAppStore();
+
+  const isAdmin = sessionUser?.role === 'admin';
+  const canExport = isAdmin || Boolean(sessionUser?.canExport);
+  const prefs = tablePrefs.plantilla ?? {
+    hiddenColumns: [],
+    columnWidths: {},
+    columnAligns: {},
+    groupBy: 'estamento',
+    cargoMode: 'column' as const,
+  };
+
+  const { data: months = [] } = useMonthsQuery();
+  const currentMonthId = activeMonthId || months[0]?.monthId || '';
+  const activeMonth = months.find((m) => m.monthId === currentMonthId);
+  const { data: workers = [] } = useWorkersQuery(currentMonthId);
+  const { data: schema = [] } = useSchemaQuery();
+  const { data: catalogs = [] } = useCatalogsQuery();
+  const { data: scales = [] } = useSalaryScalesQuery();
+
+  const saveWorker = useSaveWorkerMutation(currentMonthId);
+  const deleteWorkers = useDeleteWorkersMutation(currentMonthId);
+  const saveCatalog = useSaveCatalogMutation();
+
+  const [filterEstamentos, setFilterEstamentos] = useState<string[]>([]);
+  const [filterVinculos, setFilterVinculos] = useState<string[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingWorker, setEditingWorker] = useState<WorkerRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WorkerRecord[] | null>(null);
+
+  const visibleWorkers = useMemo(() => {
+    return workers.filter((w) => {
+      if (plantillaQuickFilter) {
+        if (plantillaQuickFilter.key === 'plazaOcupada' && w.plazaOcupada) return false;
+        if (plantillaQuickFilter.key === 'vinculo' && w.vinculo !== plantillaQuickFilter.value) return false;
+      }
+      if (filterEstamentos.length > 0 && !filterEstamentos.includes(w.estamento)) return false;
+      if (filterVinculos.length > 0 && !filterVinculos.includes(w.vinculo)) return false;
+      return true;
+    });
+  }, [workers, plantillaQuickFilter, filterEstamentos, filterVinculos]);
+
+  const grandTotalCents = useMemo(
+    () => visibleWorkers.reduce((acc, w) => acc + w.calculatedTotalCents, 0),
+    [visibleWorkers]
+  );
+
+  const columns = useMemo<DataColumnDef<WorkerRecord>[]>(() => {
+    const baseCols: DataColumnDef<WorkerRecord>[] = [];
+    const sortedSchema = [...schema].sort((a, b) => a.sortOrder - b.sortOrder);
+
+    for (const col of sortedSchema) {
+      if (col.key === 'nombre') {
+        baseCols.push({
+          id: 'nombre',
+          accessorKey: 'nombre',
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, isName: true } satisfies DataTableColumnMeta,
+          cell: ({ row }) => {
+            const w = row.original;
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', lineHeight: 1.2 }}>
+                <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {w.nombre}
+                </span>
+                {prefs.cargoMode === 'under-name' && (
+                  <span style={{ fontSize: '11px', color: tokens.colorNeutralForeground3, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {w.cargo}
+                  </span>
+                )}
+              </div>
+            );
+          },
+        });
+      } else if (col.key === 'cargo') {
+        baseCols.push({
+          id: 'cargo',
+          accessorKey: 'cargo',
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, isCargo: true } satisfies DataTableColumnMeta,
+        });
+      } else if (col.key === 'ci') {
+        baseCols.push({
+          id: 'ci',
+          accessorKey: 'ci',
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, align: 'center' } satisfies DataTableColumnMeta,
+          cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span>,
+        });
+      } else if (col.key === 'categoria' || col.key === 'grupo' || col.key === 'estamento' || col.key === 'vinculo') {
+        baseCols.push({
+          id: col.key,
+          accessorKey: col.key,
+          header: col.label,
+          meta: {
+            label: col.label,
+            defaultWidth: col.width,
+            align: col.key === 'categoria' || col.key === 'grupo' ? 'center' : 'left',
+          } satisfies DataTableColumnMeta,
+        });
+      } else if (col.key === 'total_calculado') {
+        baseCols.push({
+          id: 'total_calculado',
+          accessorKey: 'calculatedTotalCents',
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, align: 'right' } satisfies DataTableColumnMeta,
+          cell: ({ row }) => (
+            <strong className="mono-num">{formatCubanCents(row.original.calculatedTotalCents)}</strong>
+          ),
+        });
+      } else if (col.fieldType === 'money') {
+        baseCols.push({
+          id: col.key,
+          accessorFn: (w) => (typeof w.fields[col.key] === 'number' ? (w.fields[col.key] as number) : 0),
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, align: 'right' } satisfies DataTableColumnMeta,
+          cell: ({ getValue }) => {
+            const cents = Number(getValue() ?? 0);
+            return (
+              <span className="mono-num" style={{ color: cents === 0 ? tokens.colorNeutralForeground4 : undefined }}>
+                {cents === 0 ? '—' : formatCubanCents(cents)}
+              </span>
+            );
+          },
+        });
+      } else {
+        baseCols.push({
+          id: col.key,
+          accessorFn: (w) => w.fields[col.key] ?? '',
+          header: col.label,
+          meta: { label: col.label, defaultWidth: col.width, align: 'center' } satisfies DataTableColumnMeta,
+        });
+      }
+    }
+    return baseCols;
+  }, [schema, prefs.cargoMode]);
+
+  // Columnas ocultas por defecto desde esquema si el usuario no las ha mostrado manualmente
+  const effectiveHiddenColumns = useMemo(() => {
+    const schemaDefaultHidden = schema.filter((c) => !c.visible).map((c) => c.key);
+    if (prefs.hiddenColumns.length === 0) return schemaDefaultHidden;
+    return prefs.hiddenColumns;
+  }, [schema, prefs.hiddenColumns]);
+
+  const toggleColumn = (colId: string) => {
+    const current = new Set(effectiveHiddenColumns);
+    if (current.has(colId)) current.delete(colId);
+    else current.add(colId);
+    updateTablePrefs('plantilla', { hiddenColumns: Array.from(current) });
+  };
+
+  const handleExport = async () => {
+    if (!canExport || !currentMonthId) return;
+    const count = await dataAdapter.exportWorkbook(
+      [currentMonthId],
+      `RH_Salud_${activeMonth?.period ?? 'mes'}.xlsx`
+    );
+    pushBanner({
+      intent: 'success',
+      title: 'Exportación Excel (.xlsx) completada',
+      body: `Se descargó el libro .xlsx real con ${count} registros y encabezados de estamento.`,
+    });
+  };
+
+  const handleCreateCatalogOption = async (catalogKey: CatalogItem['catalogKey'], label: string) => {
+    await saveCatalog.mutateAsync({
+      id: '',
+      catalogKey,
+      code: label.slice(0, 4).toUpperCase(),
+      label,
+      sortOrder: catalogs.length * 10 + 10,
+      active: true,
+    });
+  };
+
+  const canMutate = isAdmin && !activeMonth?.closed;
+  const activeFilterCount = filterEstamentos.length + filterVinculos.length + (plantillaQuickFilter ? 1 : 0);
+
+  return (
+    <div className={styles.page}>
+      <div className={styles.header}>
+        <div>
+          <Text size={600} weight="semibold" style={{ display: 'block' }}>
+            Plantilla y Nómina
+          </Text>
+          <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+            {activeMonth?.label ?? 'Sin mes'} · {activeMonth?.closed ? 'Mes cerrado (solo lectura)' : 'Mes abierto'} · Dinero exacto en centavos CUP
+          </Text>
+        </div>
+
+        <Dropdown
+          size="small"
+          aria-label="Mes activo"
+          value={activeMonth?.label ?? 'Seleccionar mes'}
+          selectedOptions={[currentMonthId]}
+          onOptionSelect={(_, d) => d.optionValue && setActiveMonthId(d.optionValue)}
+          style={{ minWidth: '175px' }}
+        >
+          {months.map((m) => (
+            <Option key={m.monthId} value={m.monthId} text={m.label}>
+              {m.label} ({m.period}){m.closed ? ' · Cerrado' : ''}
+            </Option>
+          ))}
+        </Dropdown>
+      </div>
+
+      <DataTable
+        tableId="plantilla"
+        rows={visibleWorkers}
+        columns={columns}
+        rowHeight={prefs.cargoMode === 'under-name' ? 44 : 35}
+        searchPlaceholder="Buscar por nombre, CI (11 dígitos), cargo o estamento…"
+        getSearchText={(w) => `${w.nombre} ${w.ci} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo}`}
+        groupByOptions={GROUP_BY_OPTIONS}
+        groupBy={prefs.groupBy}
+        onGroupByChange={(g) => updateTablePrefs('plantilla', { groupBy: g })}
+        getGroupValue={(w) => {
+          if (prefs.groupBy === 'categoria') return w.categoria;
+          if (prefs.groupBy === 'grupo') return w.grupo;
+          if (prefs.groupBy === 'cargo') return w.cargo;
+          if (prefs.groupBy === 'vinculo') return w.vinculo;
+          return w.estamento;
+        }}
+        summarizeGroup={(groupKey, items) => {
+          const cubiertas = items.filter((i) => i.plazaOcupada).length;
+          const vacantes = items.length - cubiertas;
+          const mision = items.filter((i) => i.enMision || i.vinculo === 'Misión').length;
+          const pluri = items.filter((i) => i.vinculo === 'Pluriempleo').length;
+          const sum = items.reduce((a, i) => a + i.calculatedTotalCents, 0);
+          return {
+            groupKey,
+            label: groupKey,
+            count: items.length,
+            detailText: `${items.length} plazas · ${cubiertas} cubiertas · ${vacantes} vacantes · ${mision} misión · ${pluri} pluriempleo`,
+            totalText: formatCubanCents(sum, true),
+          };
+        }}
+        hiddenColumns={effectiveHiddenColumns}
+        onToggleColumn={toggleColumn}
+        columnAligns={prefs.columnAligns}
+        onChangeColumnAlign={(colId, align) =>
+          updateTablePrefs('plantilla', { columnAligns: { ...prefs.columnAligns, [colId]: align } })
+        }
+        columnWidths={prefs.columnWidths}
+        onResizeColumn={(colId, width) =>
+          updateTablePrefs('plantilla', { columnWidths: { ...prefs.columnWidths, [colId]: width } })
+        }
+        cargoMode={prefs.cargoMode}
+        onCargoModeChange={(mode) => updateTablePrefs('plantilla', { cargoMode: mode })}
+        enableSelection={canMutate}
+        selectedIds={selectedIds}
+        onSelectionChange={setSelectedIds}
+        canEdit={canMutate}
+        onEditRow={(w) => {
+          setEditingWorker(w);
+          setModalOpen(true);
+        }}
+        onCopyRow={(w) => {
+          setEditingWorker({ ...w, id: '', ci: '', nombre: `${w.nombre} (Copia)` });
+          setModalOpen(true);
+        }}
+        onDeleteRow={(w) => setDeleteTarget([w])}
+        activeFilterCount={activeFilterCount}
+        filterPopoverContent={
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <Text weight="semibold" size={200}>
+              Estamentos
+            </Text>
+            {Array.from(new Set(workers.map((w) => w.estamento))).map((est) => (
+              <Checkbox
+                key={est}
+                checked={filterEstamentos.includes(est)}
+                label={est}
+                onChange={() =>
+                  setFilterEstamentos((prev) =>
+                    prev.includes(est) ? prev.filter((x) => x !== est) : [...prev, est]
+                  )
+                }
+              />
+            ))}
+            <Text weight="semibold" size={200} style={{ marginTop: '6px' }}>
+              Vínculo laboral
+            </Text>
+            {['Plantilla', 'Pluriempleo', 'Contrato Determinado', 'Misión'].map((vin) => (
+              <Checkbox
+                key={vin}
+                checked={filterVinculos.includes(vin)}
+                label={vin}
+                onChange={() =>
+                  setFilterVinculos((prev) =>
+                    prev.includes(vin) ? prev.filter((x) => x !== vin) : [...prev, vin]
+                  )
+                }
+              />
+            ))}
+            <Button
+              size="small"
+              appearance="subtle"
+              onClick={() => {
+                setFilterEstamentos([]);
+                setFilterVinculos([]);
+                setPlantillaQuickFilter(null);
+              }}
+            >
+              Limpiar filtros
+            </Button>
+          </div>
+        }
+        quickFilterTags={
+          plantillaQuickFilter ? (
+            <Button
+              size="small"
+              appearance="subtle"
+              icon={<DismissRegular />}
+              iconPosition="after"
+              onClick={() => setPlantillaQuickFilter(null)}
+            >
+              Filtro activo: {plantillaQuickFilter.label}
+            </Button>
+          ) : null
+        }
+        topActions={
+          <>
+            {selectedIds.length > 0 && canMutate && (
+              <Button
+                size="small"
+                appearance="outline"
+                icon={<DeleteRegular />}
+                onClick={() =>
+                  setDeleteTarget(workers.filter((w) => selectedIds.includes(w.id)))
+                }
+              >
+                Eliminar ({selectedIds.length})
+              </Button>
+            )}
+            {canExport && (
+              <Button size="small" appearance="outline" icon={<ArrowDownloadRegular />} onClick={handleExport}>
+                Exportar Excel
+              </Button>
+            )}
+            {canMutate && (
+              <Button
+                size="small"
+                appearance="primary"
+                icon={<AddRegular />}
+                onClick={() => {
+                  setEditingWorker(null);
+                  setModalOpen(true);
+                }}
+              >
+                Nuevo trabajador
+              </Button>
+            )}
+          </>
+        }
+        footerTotalLabel="Nómina total (misma fuente que Dashboard)"
+        footerTotalValue={formatCubanCents(grandTotalCents, true)}
+        emptyTitle="Sin trabajadores registrados en este mes"
+        emptyDescription={canMutate ? 'Agregue un trabajador manualmente o importe una hoja Excel desde Administración.' : 'Seleccione otro mes o ajuste los filtros.'}
+      />
+
+      <WorkerModal
+        open={modalOpen}
+        monthId={currentMonthId}
+        initialWorker={editingWorker}
+        existingWorkers={workers}
+        schema={schema}
+        catalogs={catalogs}
+        scales={scales}
+        isAdmin={isAdmin}
+        onCreateCatalogOption={handleCreateCatalogOption}
+        onClose={() => setModalOpen(false)}
+        onSave={async (w) => {
+          await saveWorker.mutateAsync(w);
+          pushBanner({
+            intent: 'success',
+            title: editingWorker?.id ? 'Trabajador actualizado' : 'Trabajador registrado',
+            body: `${w.nombre} (${w.ci}) · Total calculado: ${formatCubanCents(w.calculatedTotalCents, true)}.`,
+          });
+        }}
+      />
+
+      <Dialog open={Boolean(deleteTarget)} onOpenChange={(_, d) => !d.open && setDeleteTarget(null)}>
+        <DialogSurface style={{ maxWidth: '420px' }}>
+          <DialogBody>
+            <DialogTitle>Confirmar eliminación</DialogTitle>
+            <DialogContent>
+              {deleteTarget?.length === 1
+                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci}) del mes ${activeMonth?.label ?? ''}?`
+                : `¿Eliminar los ${deleteTarget?.length ?? 0} registros seleccionados del mes ${activeMonth?.label ?? ''}?`}
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="secondary" onClick={() => setDeleteTarget(null)}>
+                Cancelar
+              </Button>
+              <Button
+                appearance="primary"
+                style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
+                onClick={async () => {
+                  if (!deleteTarget) return;
+                  await deleteWorkers.mutateAsync(deleteTarget.map((w) => w.id));
+                  setSelectedIds([]);
+                  setDeleteTarget(null);
+                }}
+              >
+                Eliminar definitivamente
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+    </div>
+  );
+}

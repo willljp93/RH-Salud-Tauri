@@ -1,0 +1,6 @@
+{
+  "name": "RH Salud Tauri",
+  "description": "Aplicación de escritorio Windows para Recursos Humanos de salud: plantilla, nómina, dashboard configurable, comparativo mensual, auditoría e importación/exportación Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

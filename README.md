@@ -1,11 +1,63 @@
-<div align="center">
+# RH Salud Tauri
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Aplicación de escritorio Windows profesional, no comercial y bajo licencia **MIT**, orientada a departamentos de Recursos Humanos del sector salud: plantilla y nómina, dashboard configurable, comparativo mensual, auditoría, gestión de meses, importación/exportación Excel real (`.xlsx`) y administración con control de roles.
 
-  <h1>Built with AI Studio</h2>
+## Stack cerrado (100% MIT / Apache-2.0)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Shell de escritorio**: Tauri 2 (`src-tauri/`)
+- **Núcleo de dominio sin UI**: Rust (`crates/rh-core/`) — reutilizable por un futuro cliente Slint
+  - SQLite embebido (`rusqlite` bundled)
+  - Excel lectura real (`calamine`) y escritura real (`rust_xlsxwriter`)
+  - Autenticación segura (`argon2` Argon2id + códigos de recuperación de un solo uso)
+- **Interfaz**: React 19 + TypeScript + Vite
+  - Fluent UI React v9 + Fluent Icons (sin Tailwind ni shadcn)
+  - TanStack Table + TanStack Virtual + TanStack Query
+  - ECharts modular (`echarts/core`)
+  - Zustand + React Hook Form + Zod
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Estructura del repositorio
 
-</div>
+```text
+/src                 Frontend React 19 + Fluent UI v9
+/src-tauri           Comandos IPC Tauri 2 y configuración de bundle Windows
+/crates/rh-core      Crate Rust puro sin UI (dominio, SQLite, Excel, auth, auditoría)
+/public              Insignia oficial circular (SVG, PNG y vista previa)
+/docs                Documentación en español («cómo está hecha»)
+/.github/workflows   CI/CD en windows-latest con artefactos NSIS/MSI y portable
+```
+
+## Reglas de datos clave
+
+- Base SQLite almacenada en `%LOCALAPPDATA%\RH Salud Tauri\rh_salud.sqlite` (no migra desde `%APPDATA%`).
+- Primer arranque crea el usuario Administrador sobre base **vacía** (sin datos demo ni claves prellenadas).
+- Dinero almacenado estrictamente en centavos enteros `i64` (formato cubano: `4.500` = cuatro mil quinientos CUP).
+- Carnet de Identidad (`CI`) almacenado como texto de 11 dígitos preservando ceros a la izquierda.
+- Importación Excel detecta separadores de estamento y subsecciones (`Pluriempleo`, `Contrato Determinado`, `Misión`) sin crear trabajadores ficticios.
+- Columnas ocultas o sin encabezado que marcan `sums_to_total` suman al total calculado y se auditan contra la columna `Z`.
+- Respaldo verificado (`VACUUM INTO` + `PRAGMA integrity_check` + SHA-256) obligatorio antes de operaciones destructivas.
+
+## Vista previa web vs. aplicación real
+
+- **Vista previa web (AI Studio)**: utiliza `src/api/adapter.ts` con un almacén ficticio en `localStorage` claramente etiquetado. Nunca contiene nombres ni CI reales.
+- **Aplicación Windows (Tauri 2)**: cada operación delega mediante `invoke` en `src-tauri`, que valida sesión y permisos en Rust (`rh-core`).
+
+## Modos futuros documentados (no implementados en v0.1.0)
+
+1. **Local** (actual): un equipo con SQLite local en `%LOCALAPPDATA%`.
+2. **Principal / Cliente (solo SQLite)**: estación principal sirviendo operaciones serializadas sobre LAN con respaldo centralizado.
+3. **SQL externo (PostgreSQL primero)**: adaptador de repositorio alternativo en `rh-core` manteniendo intacta la capa de dominio.
+
+## Desarrollo y pruebas
+
+```bash
+# Frontend / vista previa web
+npm install
+npm run dev
+
+# Núcleo Rust (en entorno con toolchain Rust instalado)
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+> Nota de lockfile Rust: antes de activar `--locked` en CI, ejecute `cargo generate-lockfile` localmente y haga commit de `Cargo.lock`.

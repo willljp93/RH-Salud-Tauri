@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Insignia oficial RH Salud Tauri">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#176b87" />
+      <stop offset="100%" stop-color="#0b3b52" />
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#d8ecf4" />
+      <stop offset="48%" stop-color="#6fa0b5" />
+      <stop offset="100%" stop-color="#1b4d63" />
+    </linearGradient>
+    <linearGradient id="dbGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0ea5c6" stop-opacity="0.88" />
+      <stop offset="45%" stop-color="#7fe3f5" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="#0b6f8a" stop-opacity="0.9" />
+    </linearGradient>
+    <clipPath id="badgeClip">
+      <circle cx="128" cy="128" r="108" />
+    </clipPath>
+  </defs>
+  <!-- Outer metallic rim -->
+  <circle cx="128" cy="128" r="122" fill="url(#rimGrad)" />
+  <circle cx="128" cy="128" r="113" fill="#092d3e" />
+  <g clip-path="url(#badgeClip)">
+    <circle cx="128" cy="128" r="108" fill="url(#bgGrad)" />
+    <!-- Hospital silhouette -->
+    <rect x="48" y="88" width="44" height="62" rx="3" fill="#e6f4f7" opacity="0.95" />
+    <rect x="164" y="88" width="44" height="62" rx="3" fill="#e6f4f7" opacity="0.95" />
+    <rect x="86" y="54" width="84" height="96" rx="4" fill="#f4fbfd" />
+    <!-- Cross -->
+    <rect x="122" y="65" width="12" height="30" rx="2" fill="#17859e" />
+    <rect x="113" y="74" width="30" height="12" rx="2" fill="#17859e" />
+    <!-- Windows -->
+    <g fill="#b7dce6">
+      <rect x="57" y="98" width="9" height="10" rx="1" />
+      <rect x="72" y="98" width="9" height="10" rx="1" />
+      <rect x="57" y="114" width="9" height="10" rx="1" />
+      <rect x="72" y="114" width="9" height="10" rx="1" />
+      <rect x="175" y="98" width="9" height="10" rx="1" />
+      <rect x="190" y="98" width="9" height="10" rx="1" />
+      <rect x="175" y="114" width="9" height="10" rx="1" />
+      <rect x="190" y="114" width="9" height="10" rx="1" />
+      <rect x="97" y="102" width="10" height="11" rx="1" />
+      <rect x="114" y="102" width="10" height="11" rx="1" />
+      <rect x="132" y="102" width="10" height="11" rx="1" />
+      <rect x="149" y="102" width="10" height="11" rx="1" />
+    </g>
+    <!-- Base platform -->
+    <rect x="42" y="148" width="172" height="7" rx="3.5" fill="#cbe7ee" />
+    <!-- Hospital workers (only staff: doctor, nurse, technician) -->
+    <!-- Left: Doctor in white coat -->
+    <circle cx="88" cy="116" r="10.5" fill="#e6b08a" />
+    <path d="M77 115c0-8 5-13 11-13s11 5 11 13c-3-4-7-5-11-5s-8 1-11 5z" fill="#4f3326" />
+    <path d="M71 154c0-15 6-26 17-26s17 11 17 26v20H71z" fill="#ffffff" />
+    <path d="M82 128h12l-6 22z" fill="#176b87" />
+    <path d="M81 129c-2 7 0 13 7 13s9-6 7-13" fill="none" stroke="#163547" stroke-width="2.2" />
+    <!-- Center: Nurse in scrubs -->
+    <circle cx="128" cy="106" r="11" fill="#a86d4c" />
+    <path d="M117 104c0-7 5-12 11-12s11 5 11 12c-3-3-7-4-11-4s-8 1-11 4z" fill="#231a15" />
+    <path d="M108 150c0-18 8-30 20-30s20 12 20 30v24h-40z" fill="#2c7ec9" />
+    <path d="M122 120l6 9 6-9" fill="#f4fbfd" />
+    <!-- Right: Technician with tablet -->
+    <circle cx="168" cy="117" r="10.5" fill="#c98e68" />
+    <path d="M157 115c0-8 5-13 11-13s11 5 11 13c-3-3-7-5-11-5s-8 2-11 5z" fill="#2f211a" />
+    <path d="M151 154c0-15 6-25 17-25s17 10 17 25v20h-34z" fill="#125f75" />
+    <rect x="160" y="138" width="16" height="12" rx="2" fill="#e6f4f7" transform="rotate(-8 168 144)" />
+    <!-- Translucent cyan SQLite database cylinder -->
+    <g transform="translate(96, 152)">
+      <path d="M0 13 v52 a32 11 0 0 0 64 0 v-52 z" fill="url(#dbGrad)" stroke="#b6f1fc" stroke-width="1.5" />
+      <path d="M0 30 a32 11 0 0 0 64 0" fill="none" stroke="#c8f6ff" stroke-width="1.4" opacity="0.85" />
+      <path d="M0 47 a32 11 0 0 0 64 0" fill="none" stroke="#c8f6ff" stroke-width="1.4" opacity="0.85" />
+      <ellipse cx="32" cy="13" rx="32" ry="11" fill="#89e8f8" fill-opacity="0.88" stroke="#e4fbff" stroke-width="1.5" />
+      <ellipse cx="26" cy="11" rx="16" ry="4" fill="#ffffff" opacity="0.35" />
+    </g>
+  </g>
+</svg>

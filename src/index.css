@@ -1,0 +1,81 @@
+/* Fluent UI React v9 Windows 11 base styling — sin Tailwind ni shadcn */
+
+:root {
+  --font-ui: "Segoe UI Variable", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --radius-control: 6px;
+  --radius-surface: 8px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-mica-light {
+  background: radial-gradient(1200px 620px at 8% -10%, rgba(14, 116, 144, 0.12), transparent 58%),
+              radial-gradient(960px 580px at 95% 0%, rgba(15, 76, 102, 0.08), transparent 55%),
+              #f3f6f8;
+}
+
+.app-mica-dark {
+  background: radial-gradient(1200px 620px at 8% -10%, rgba(34, 168, 200, 0.14), transparent 58%),
+              radial-gradient(960px 580px at 95% 0%, rgba(14, 116, 144, 0.12), transparent 55%),
+              #161b20;
+}
+
+.app-solid-light {
+  background: #f3f6f8;
+}
+
+.app-solid-dark {
+  background: #181c20;
+}
+
+/* Custom sleek Windows 11 scrollbar */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 134, 148, 0.35);
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 134, 148, 0.6);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
