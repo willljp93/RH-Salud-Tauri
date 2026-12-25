@@ -17,6 +17,7 @@ import {
   makeStyles,
   MessageBar,
   MessageBarBody,
+  MessageBarTitle,
   Option,
   Switch,
   Text,
@@ -31,15 +32,18 @@ import {
   DatabaseRegular,
   DeleteRegular,
   DocumentTableRegular,
+  KeyResetRegular,
   LockClosedRegular,
   MoneyRegular,
   PeopleRegular,
+  ShieldCheckmarkRegular,
   ShieldRegular,
   WarningRegular,
 } from '@fluentui/react-icons';
-import { dataAdapter } from '../api/adapter';
+import { dataAdapter, IS_TAURI_RUNTIME } from '../api/adapter';
 import {
   qk,
+  useAuthAuditQuery,
   useBackupsQuery,
   useCatalogsQuery,
   useMonthsQuery,
@@ -52,7 +56,9 @@ import {
   useUsersQuery,
 } from '../api/hooks';
 import type {
+  AdminUserSaveInput,
   CatalogItem,
+  ExportScope,
   FieldType,
   ImportSheetPreview,
   SalaryScale,
@@ -60,7 +66,7 @@ import type {
   UserAccount,
 } from '../api/types';
 import { useAppStore } from '../store/useAppStore';
-import { formatCubanCents, parseCubanMoneyToCents } from '../utils/format';
+import { formatCubanCents, formatDateTimeLocale, parseCubanMoneyToCents } from '../utils/format';
 
 const useStyles = makeStyles({
   page: {
@@ -144,10 +150,10 @@ const useStyles = makeStyles({
 
 const SECTIONS = [
   { key: 'catalogos', group: 'Datos', label: 'Catálogos', desc: 'Estamentos, categorías, vínculos y cargos compartidos entre todos los meses.', icon: <BookOpenRegular fontSize={18} /> },
-  { key: 'escalas', group: 'Datos', label: 'Escalas salariales', desc: 'Grupos romanos editables que recalculan meses abiertos sin reescribir meses cerrados.', icon: <MoneyRegular fontSize={18} /> },
+  { key: 'escalas', group: 'Datos', label: 'Escalas salariales', desc: 'Grupos romanos editables con vigencia opcional que recalculan meses abiertos sin tocar cerrados.', icon: <MoneyRegular fontSize={18} /> },
   { key: 'esquema', group: 'Datos', label: 'Esquema fijo', desc: 'Columnas, tipos, orden, visibilidad, origen Excel y suma al total. Columnas base protegidas.', icon: <DocumentTableRegular fontSize={18} /> },
-  { key: 'usuarios', group: 'Aplicación', label: 'Usuarios y permisos', desc: 'Gestión de cuentas Administrador y Solo lectura con permiso individual de exportación.', icon: <PeopleRegular fontSize={18} /> },
-  { key: 'excel', group: 'Aplicación', label: 'Importar / Exportar', desc: 'Importación real .xlsx con detección de separadores FEBRERO y exportación formateada.', icon: <DatabaseRegular fontSize={18} /> },
+  { key: 'usuarios', group: 'Aplicación', label: 'Usuarios y permisos', desc: 'Gestión de cuentas Administrador y Solo lectura, reseteo de clave y bitácora de accesos.', icon: <PeopleRegular fontSize={18} /> },
+  { key: 'excel', group: 'Aplicación', label: 'Importar / Exportar', desc: 'Importación real .xlsx con calamine y exportación .xlsx con rust_xlsxwriter desde SQLite.', icon: <DatabaseRegular fontSize={18} /> },
   { key: 'dashboard-cfg', group: 'Aplicación', label: 'Editar dashboard', desc: 'Acceso rápido a la configuración de tarjetas KPI y gráficos ECharts.', icon: <BoardRegular fontSize={18} /> },
   { key: 'peligro', group: 'Aplicación', label: 'Zona peligrosa', desc: 'Operaciones destructivas con respaldo verificado previo obligatorio y confirmación textual.', icon: <WarningRegular fontSize={18} /> },
 ] as const;
@@ -165,6 +171,38 @@ const FIELD_TYPES: Array<{ value: FieldType; label: string }> = [
   { value: 'calculated', label: 'Calculado' },
 ];
 
+const PREVIEW_INITIAL_SHEETS: ImportSheetPreview[] = [
+  {
+    sheetName: 'FEBRERO',
+    detectedPeriod: null,
+    estimatedWorkers: 134,
+    detectedSeparators: [
+      'Cuadros',
+      'Médicos',
+      'Estomatólogos',
+      'Enfermería Superior',
+      'Enfermeras Técnicas',
+      'Tecnólogos',
+      'Técnicos',
+      'Operarios',
+      'Servicios',
+      'Administrativos',
+      'Pluriempleo',
+      'Contrato Determinado',
+    ],
+    totalCalculatedCents: 63245000,
+    totalExcelCents: 63192000,
+    auditWarnings: 6,
+    sampleRows: [],
+    rowErrors: [],
+    selected: true,
+    yearOverride: '2025',
+    monthOverride: '02',
+    replaceExisting: true,
+    columnOverrides: {},
+  },
+];
+
 export function AdminPage() {
   const styles = useStyles();
   const qc = useQueryClient();
@@ -176,50 +214,66 @@ export function AdminPage() {
   const { data: users = [] } = useUsersQuery();
   const { data: months = [] } = useMonthsQuery();
   const { data: backups = [] } = useBackupsQuery();
+  const { data: authAudit = [] } = useAuthAuditQuery(
+    IS_TAURI_RUNTIME && adminSection === 'usuarios'
+  );
 
   const saveCatalog = useSaveCatalogMutation();
   const saveScale = useSaveScaleMutation();
   const saveSchema = useSaveSchemaMutation();
   const saveUser = useSaveUserMutation();
 
-  // --- Catálogos state ---
+  // --- Catálogos ---
   const [catFilter, setCatFilter] = useState<CatalogItem['catalogKey']>('cargos');
   const [newCatLabel, setNewCatLabel] = useState('');
 
-  // --- Escalas state ---
+  // --- Escalas ---
   const [scaleDrafts, setScaleDrafts] = useState<Record<string, string>>({});
+  const [scaleEffectiveDrafts, setScaleEffectiveDrafts] = useState<Record<string, string>>({});
 
-  // --- Esquema modal ---
+  // --- Esquema ---
   const [schemaModal, setSchemaModal] = useState<SchemaColumn | null>(null);
   const [deleteColTarget, setDeleteColTarget] = useState<SchemaColumn | null>(null);
 
-  // --- Usuarios modal ---
-  const [userModal, setUserModal] = useState<UserAccount | null>(null);
+  // --- Usuarios ---
+  const [userModal, setUserModal] = useState<AdminUserSaveInput | null>(null);
+  const [issuedCredentials, setIssuedCredentials] = useState<{
+    username: string;
+    temporaryPassword?: string | null;
+    recoveryCode?: string | null;
+  } | null>(null);
 
   // --- Excel Import/Export ---
-  const [exportScope, setExportScope] = useState<'single' | 'all' | 'template'>('single');
+  const [selectedExcelPath, setSelectedExcelPath] = useState<string | null>(null);
+  const [previewSheets, setPreviewSheets] = useState<ImportSheetPreview[]>(
+    IS_TAURI_RUNTIME ? [] : PREVIEW_INITIAL_SHEETS
+  );
+  const [excelBusy, setExcelBusy] = useState(false);
+
+  const [exportScopeKind, setExportScopeKind] = useState<'single' | 'range' | 'year' | 'template'>('single');
   const [exportMonthId, setExportMonthId] = useState<string>(activeMonthId || '');
-  const [previewSheets, setPreviewSheets] = useState<ImportSheetPreview[]>([
-    {
-      sheetName: 'FEBRERO',
-      detectedPeriod: null,
-      estimatedWorkers: 134,
-      detectedSeparators: ['Cuadros', 'Médicos', 'Estomatólogos', 'Enfermería Superior', 'Enfermeras Técnicas', 'Tecnólogos', 'Técnicos', 'Operarios', 'Servicios', 'Administrativos', 'Pluriempleo', 'Contrato Determinado'],
-      totalCalculatedCents: 63245000,
-      totalExcelCents: 63192000,
-      auditWarnings: 6,
-      selected: true,
-      yearOverride: '2025',
-      monthOverride: '02',
-      replaceExisting: true,
-    },
-  ]);
+  const [exportFromPeriod, setExportFromPeriod] = useState<string>('');
+  const [exportToPeriod, setExportToPeriod] = useState<string>('');
+  const [exportYear, setExportYear] = useState<string>(() => String(new Date().getFullYear()));
 
   // --- Zona peligrosa ---
   const [dangerAction, setDangerAction] = useState<'clear_month' | 'delete_month' | 'reset_db' | null>(null);
+  const [dangerMonthId, setDangerMonthId] = useState<string>('');
   const [dangerText, setDangerText] = useState('');
 
   const activeMeta = SECTIONS.find((s) => s.key === adminSection) ?? SECTIONS[0];
+
+  const resolvedExportMonthId = months.some((m) => m.monthId === exportMonthId)
+    ? exportMonthId
+    : months.some((m) => m.monthId === activeMonthId)
+      ? activeMonthId
+      : months[0]?.monthId ?? '';
+
+  const resolvedDangerMonthId = months.some((m) => m.monthId === dangerMonthId)
+    ? dangerMonthId
+    : months.some((m) => m.monthId === activeMonthId)
+      ? activeMonthId
+      : months[0]?.monthId ?? '';
 
   const catRows = useMemo(
     () => catalogs.filter((c) => c.catalogKey === catFilter),
@@ -235,23 +289,41 @@ export function AdminPage() {
     []
   );
 
-  const scaleRows = useMemo(
-    () => scales.map((s) => ({ ...s, id: s.grupo })),
-    [scales]
-  );
+  const scaleRows = useMemo(() => scales.map((s) => ({ ...s, id: s.grupo })), [scales]);
 
   const scaleCols = useMemo<DataColumnDef<SalaryScale & { id: string }>[]>(
     () => [
-      { id: 'grupo', accessorKey: 'grupo', header: 'Grupo', meta: { label: 'Grupo', defaultWidth: 90, align: 'center' } satisfies DataTableColumnMeta },
-      { id: 'description', accessorKey: 'description', header: 'Descripción', meta: { label: 'Descripción', defaultWidth: 240, isName: true } satisfies DataTableColumnMeta },
+      { id: 'grupo', accessorKey: 'grupo', header: 'Grupo', meta: { label: 'Grupo', defaultWidth: 85, align: 'center' } satisfies DataTableColumnMeta },
+      { id: 'description', accessorKey: 'description', header: 'Descripción', meta: { label: 'Descripción', defaultWidth: 215, isName: true } satisfies DataTableColumnMeta },
+      {
+        id: 'effectiveFrom',
+        accessorKey: 'effectiveFrom',
+        header: 'Vigencia (YYYY-MM)',
+        meta: { label: 'Vigencia', defaultWidth: 145, align: 'center' } satisfies DataTableColumnMeta,
+        cell: ({ row }) => {
+          const g = row.original.grupo;
+          const val = scaleEffectiveDrafts[g] ?? row.original.effectiveFrom ?? '';
+          return (
+            <Input
+              size="small"
+              className="mono-num"
+              placeholder="Siempre"
+              value={val}
+              onChange={(_, d) => setScaleEffectiveDrafts((prev) => ({ ...prev, [g]: d.value }))}
+              style={{ width: '115px' }}
+            />
+          );
+        },
+      },
       {
         id: 'salarioEscalaCents',
         accessorKey: 'salarioEscalaCents',
         header: 'Salario escala (CUP)',
-        meta: { label: 'Salario escala', defaultWidth: 195, align: 'right' } satisfies DataTableColumnMeta,
+        meta: { label: 'Salario escala', defaultWidth: 200, align: 'right' } satisfies DataTableColumnMeta,
         cell: ({ row }) => {
           const g = row.original.grupo;
           const draft = scaleDrafts[g] ?? formatCubanCents(row.original.salarioEscalaCents);
+          const eff = (scaleEffectiveDrafts[g] ?? row.original.effectiveFrom ?? '').trim();
           return (
             <div style={{ display: 'flex', gap: '4px', alignItems: 'center', width: '100%' }}>
               <Input
@@ -270,8 +342,24 @@ export function AdminPage() {
                     pushBanner({ intent: 'error', title: 'Importe inválido', body: parsed.error });
                     return;
                   }
-                  await saveScale.mutateAsync({ ...row.original, salarioEscalaCents: parsed.cents });
-                  pushBanner({ intent: 'success', title: `Escala ${g} guardada`, body: formatCubanCents(parsed.cents, true) });
+                  try {
+                    await saveScale.mutateAsync({
+                      ...row.original,
+                      salarioEscalaCents: parsed.cents,
+                      effectiveFrom: eff || null,
+                    });
+                    pushBanner({
+                      intent: 'success',
+                      title: `Escala ${g} guardada`,
+                      body: `${formatCubanCents(parsed.cents, true)}${eff ? ` (vigencia ${eff})` : ''}`,
+                    });
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'Error guardando escala',
+                      body: err instanceof Error ? err.message : 'No se pudo guardar.',
+                    });
+                  }
                 }}
               >
                 OK
@@ -281,13 +369,10 @@ export function AdminPage() {
         },
       },
     ],
-    [scaleDrafts, saveScale, pushBanner]
+    [scaleDrafts, scaleEffectiveDrafts, saveScale, pushBanner]
   );
 
-  const schemaRows = useMemo(
-    () => schema.map((c) => ({ ...c, id: c.key })),
-    [schema]
-  );
+  const schemaRows = useMemo(() => schema.map((c) => ({ ...c, id: c.key })), [schema]);
 
   const schemaCols = useMemo<DataColumnDef<SchemaColumn & { id: string }>[]>(
     () => [
@@ -316,10 +401,11 @@ export function AdminPage() {
   const userCols = useMemo<DataColumnDef<UserAccount>[]>(
     () => [
       { id: 'username', accessorKey: 'username', header: 'Usuario', meta: { label: 'Usuario', defaultWidth: 150 } satisfies DataTableColumnMeta },
-      { id: 'displayName', accessorKey: 'displayName', header: 'Nombre visible', meta: { label: 'Nombre visible', defaultWidth: 220, isName: true } satisfies DataTableColumnMeta },
-      { id: 'role', accessorKey: 'role', header: 'Rol', meta: { label: 'Rol', defaultWidth: 120, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() === 'admin' ? 'Administrador' : 'Solo lectura') },
-      { id: 'canExport', accessorKey: 'canExport', header: 'Puede exportar', meta: { label: 'Exportar', defaultWidth: 120, align: 'center' } satisfies DataTableColumnMeta, cell: ({ row }) => (row.original.role === 'admin' || row.original.canExport ? 'Permitido' : 'Restringido') },
-      { id: 'active', accessorKey: 'active', header: 'Estado', meta: { label: 'Estado', defaultWidth: 90, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() ? 'Activo' : 'Inactivo') },
+      { id: 'displayName', accessorKey: 'displayName', header: 'Nombre visible', meta: { label: 'Nombre visible', defaultWidth: 215, isName: true } satisfies DataTableColumnMeta },
+      { id: 'role', accessorKey: 'role', header: 'Rol', meta: { label: 'Rol', defaultWidth: 115, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() === 'admin' ? 'Administrador' : 'Solo lectura') },
+      { id: 'canExport', accessorKey: 'canExport', header: 'Puede exportar', meta: { label: 'Exportar', defaultWidth: 115, align: 'center' } satisfies DataTableColumnMeta, cell: ({ row }) => (row.original.role === 'admin' || row.original.canExport ? 'Permitido' : 'Restringido') },
+      { id: 'mustChangePassword', accessorKey: 'mustChangePassword', header: 'Clave temp.', meta: { label: 'Clave temp.', defaultWidth: 100, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() ? 'Sí' : 'No') },
+      { id: 'active', accessorKey: 'active', header: 'Estado', meta: { label: 'Estado', defaultWidth: 85, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() ? 'Activo' : 'Inactivo') },
     ],
     []
   );
@@ -332,28 +418,182 @@ export function AdminPage() {
         : 'ELIMINAR MES';
 
   const handleConfirmDanger = async () => {
-    if (dangerText.trim() !== expectedPhrase) {
+    const phrase = dangerText.trim();
+    if (phrase !== expectedPhrase) {
       pushBanner({ intent: 'error', title: 'Confirmación inválida', body: `Debe escribir exactamente: ${expectedPhrase}` });
       return;
     }
-    const targetMonth = exportMonthId || activeMonthId || months[0]?.monthId;
-    let backup;
-    if (dangerAction === 'reset_db') {
-      backup = await dataAdapter.resetEntireDatabase();
-    } else if (dangerAction === 'clear_month' && targetMonth) {
-      backup = await dataAdapter.clearMonth(targetMonth);
-    } else if (dangerAction === 'delete_month' && targetMonth) {
-      await dataAdapter.deleteMonth(targetMonth);
-      backup = await dataAdapter.createVerifiedBackupNow();
+    try {
+      let backup;
+      if (dangerAction === 'reset_db') {
+        backup = await dataAdapter.resetEntireDatabase(phrase);
+      } else if (dangerAction === 'clear_month') {
+        if (!resolvedDangerMonthId) throw new Error('Seleccione un mes para vaciar.');
+        backup = await dataAdapter.clearMonth(resolvedDangerMonthId, phrase);
+      } else if (dangerAction === 'delete_month') {
+        if (!resolvedDangerMonthId) throw new Error('Seleccione un mes para eliminar.');
+        backup = await dataAdapter.deleteMonth(resolvedDangerMonthId, phrase);
+      }
+      qc.invalidateQueries();
+      setDangerAction(null);
+      setDangerText('');
+      pushBanner({
+        intent: 'warning',
+        title: 'Operación ejecutada tras respaldo verificado',
+        body: `Respaldo: ${backup?.path ?? 'verificado'} · SHA-256: ${backup?.sha256.slice(0, 14)}…`,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'Operación cancelada o bloqueada',
+        body: err instanceof Error ? err.message : 'No se pudo completar la operación destructiva.',
+      });
     }
-    qc.invalidateQueries();
-    setDangerAction(null);
-    setDangerText('');
-    pushBanner({
-      intent: 'warning',
-      title: 'Operación ejecutada con respaldo verificado',
-      body: `Respaldo guardado: ${backup?.path ?? 'verificado'} (SHA-256 validado).`,
-    });
+  };
+
+  const handleSelectExcelFile = async () => {
+    try {
+      setExcelBusy(true);
+      const picked = await dataAdapter.pickAndPreviewExcel();
+      if (!picked) return;
+      setSelectedExcelPath(picked.filePath);
+      setPreviewSheets(picked.sheets);
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'No se pudo leer el libro Excel',
+        body: err instanceof Error ? err.message : 'Error analizando hojas con calamine.',
+      });
+    } finally {
+      setExcelBusy(false);
+    }
+  };
+
+  const handleApplyExcelImport = async () => {
+    const chosen = previewSheets.filter((s) => s.selected);
+    if (chosen.length === 0) {
+      pushBanner({ intent: 'warning', title: 'Sin hojas seleccionadas', body: 'Marque al menos una hoja.' });
+      return;
+    }
+
+    if (!IS_TAURI_RUNTIME) {
+      try {
+        for (const s of chosen) {
+          await dataAdapter.applySimulatedExcelImport(
+            `${s.yearOverride}-${s.monthOverride}`,
+            `${s.sheetName} ${s.yearOverride}`,
+            s.estimatedWorkers
+          );
+        }
+        qc.invalidateQueries();
+        pushBanner({
+          intent: 'success',
+          title: 'Importación simulada aplicada (vista previa)',
+          body: `Se procesaron ${chosen.length} hoja(s) ficticias.`,
+        });
+      } catch (err) {
+        pushBanner({
+          intent: 'error',
+          title: 'Error en vista previa',
+          body: err instanceof Error ? err.message : 'Error aplicando vista previa.',
+        });
+      }
+      return;
+    }
+
+    if (!selectedExcelPath) {
+      pushBanner({ intent: 'warning', title: 'Archivo requerido', body: 'Seleccione primero un archivo .xlsx real.' });
+      return;
+    }
+
+    for (const s of chosen) {
+      const y = s.yearOverride.trim();
+      const m = s.monthOverride.trim().padStart(2, '0');
+      if (!/^\d{4}$/.test(y) || !/^(0[1-9]|1[0-2])$/.test(m)) {
+        pushBanner({
+          intent: 'error',
+          title: `Periodo incompleto en "${s.sheetName}"`,
+          body: 'Confirme Año (4 dígitos) y Mes (01–12) antes de importar.',
+        });
+        return;
+      }
+    }
+
+    try {
+      setExcelBusy(true);
+      const mappings = chosen.map((s) => ({
+        sheetName: s.sheetName,
+        targetPeriod: `${s.yearOverride.trim()}-${s.monthOverride.trim().padStart(2, '0')}`,
+        selected: true,
+        replaceExisting: s.replaceExisting,
+        columnOverrides: s.columnOverrides ?? {},
+      }));
+      const summaries = await dataAdapter.importExcel(selectedExcelPath, mappings);
+      qc.invalidateQueries();
+      const totalImported = summaries.reduce((acc, x) => acc + x.importedWorkers, 0);
+      const totalAudit = summaries.reduce((acc, x) => acc + x.auditItemsCreated, 0);
+      const allRowErrors = summaries.flatMap((x) => x.rowErrors);
+      pushBanner({
+        intent: allRowErrors.length > 0 ? 'warning' : 'success',
+        title: `Importación Excel completada (${summaries.length} hoja(s))`,
+        body: `${totalImported} trabajador(es) guardados en SQLite, ${totalAudit} hallazgos en auditoría${
+          allRowErrors.length > 0 ? `, ${allRowErrors.length} filas observadas` : ''
+        }.`,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'Importación abortada',
+        body: err instanceof Error ? err.message : 'Error importando el libro Excel.',
+      });
+    } finally {
+      setExcelBusy(false);
+    }
+  };
+
+  const handleExportWorkbook = async () => {
+    try {
+      let scope: ExportScope;
+      let defaultName: string;
+      if (exportScopeKind === 'template') {
+        scope = { kind: 'clean_template' };
+        defaultName = 'RH_Salud_Plantilla_Limpia.xlsx';
+      } else if (exportScopeKind === 'year') {
+        const y = Number.parseInt(exportYear, 10);
+        if (!Number.isFinite(y) || y < 2000 || y > 2100) {
+          throw new Error('Indique un año válido entre 2000 y 2100.');
+        }
+        scope = { kind: 'full_year', year: y };
+        defaultName = `RH_Salud_${y}.xlsx`;
+      } else if (exportScopeKind === 'range') {
+        if (!/^\d{4}-\d{2}$/.test(exportFromPeriod) || !/^\d{4}-\d{2}$/.test(exportToPeriod)) {
+          throw new Error('Indique periodos válidos en formato YYYY-MM.');
+        }
+        scope = { kind: 'range', fromPeriod: exportFromPeriod, toPeriod: exportToPeriod };
+        defaultName = `RH_Salud_${exportFromPeriod}_a_${exportToPeriod}.xlsx`;
+      } else {
+        if (!resolvedExportMonthId) {
+          throw new Error('No hay mes seleccionado para exportar.');
+        }
+        const mObj = months.find((m) => m.monthId === resolvedExportMonthId);
+        scope = { kind: 'single_month', monthId: resolvedExportMonthId };
+        defaultName = `RH_Salud_${mObj?.period ?? 'mes'}.xlsx`;
+      }
+
+      const res = await dataAdapter.exportWorkbook(scope, defaultName);
+      if (res.cancelled) return;
+      pushBanner({
+        intent: 'success',
+        title: 'Libro .xlsx generado correctamente',
+        body: `${res.exportedCount} registros exportados${res.outputPath ? ` en ${res.outputPath}` : ''}.`,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'No se pudo exportar .xlsx',
+        body: err instanceof Error ? err.message : 'Error generando el archivo Excel.',
+      });
+    }
   };
 
   return (
@@ -363,11 +603,11 @@ export function AdminPage() {
           Administración
         </Text>
         <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-          Configuración exclusiva de Administrador · Permisos verificados también en Rust (rh-core)
+          Configuración exclusiva de Administrador · Permisos verificados en Rust (rh-core)
         </Text>
       </div>
 
-      {/* Dos grupos etiquetados con pestañas segmentadas grandes e icono */}
+      {/* Dos grupos etiquetados con pestañas segmentadas */}
       <div className={styles.groupsBar}>
         {(['Datos', 'Aplicación'] as const).map((grp) => (
           <div key={grp} className={styles.groupRow}>
@@ -429,15 +669,23 @@ export function AdminPage() {
                 icon={<AddRegular />}
                 disabled={!newCatLabel.trim()}
                 onClick={async () => {
-                  await saveCatalog.mutateAsync({
-                    id: '',
-                    catalogKey: catFilter,
-                    code: newCatLabel.trim().slice(0, 4).toUpperCase(),
-                    label: newCatLabel.trim(),
-                    sortOrder: catRows.length * 10 + 10,
-                    active: true,
-                  });
-                  setNewCatLabel('');
+                  try {
+                    await saveCatalog.mutateAsync({
+                      id: '',
+                      catalogKey: catFilter,
+                      code: newCatLabel.trim().slice(0, 4).toUpperCase(),
+                      label: newCatLabel.trim(),
+                      sortOrder: catRows.length * 10 + 10,
+                      active: true,
+                    });
+                    setNewCatLabel('');
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'Error en catálogo',
+                      body: err instanceof Error ? err.message : 'No se pudo guardar.',
+                    });
+                  }
                 }}
               >
                 Añadir
@@ -451,8 +699,16 @@ export function AdminPage() {
             getSearchText={(c) => `${c.code} ${c.label}`}
             canEdit
             onDeleteRow={async (c) => {
-              await dataAdapter.deleteCatalogItem(c.id);
-              qc.invalidateQueries({ queryKey: qk.catalogs });
+              try {
+                await dataAdapter.deleteCatalogItem(c.id);
+                qc.invalidateQueries({ queryKey: qk.catalogs });
+              } catch (err) {
+                pushBanner({
+                  intent: 'error',
+                  title: 'No se pudo eliminar opción',
+                  body: err instanceof Error ? err.message : 'Error al eliminar del catálogo.',
+                });
+              }
             }}
           />
         </div>
@@ -471,13 +727,23 @@ export function AdminPage() {
                 size="small"
                 appearance="primary"
                 onClick={async () => {
-                  const updated = await dataAdapter.recalculateOpenMonthsFromScales();
-                  qc.invalidateQueries({ queryKey: ['workers'] });
-                  pushBanner({
-                    intent: 'success',
-                    title: 'Meses abiertos recalculados',
-                    body: `Se actualizaron ${updated} trabajadores. Los meses cerrados permanecieron intactos.`,
-                  });
+                  try {
+                    const updated = await dataAdapter.recalculateOpenMonthsFromScales();
+                    qc.invalidateQueries({ queryKey: ['workers'] });
+                    qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+                    qc.invalidateQueries({ queryKey: ['compare'] });
+                    pushBanner({
+                      intent: 'success',
+                      title: 'Meses abiertos recalculados',
+                      body: `Se actualizaron ${updated} trabajadores respetando vigencia y meses cerrados.`,
+                    });
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'Error recalculando escalas',
+                      body: err instanceof Error ? err.message : 'No se pudieron recalcular los meses.',
+                    });
+                  }
                 }}
               >
                 Recalcular meses abiertos
@@ -499,7 +765,11 @@ export function AdminPage() {
             onEditRow={(c) => setSchemaModal(c)}
             onDeleteRow={(c) => {
               if (c.lockedBase) {
-                pushBanner({ intent: 'warning', title: 'Columna base protegida', body: 'Las columnas base con candado no pueden eliminarse.' });
+                pushBanner({
+                  intent: 'warning',
+                  title: 'Columna base protegida',
+                  body: 'Las columnas base con candado no pueden eliminarse.',
+                });
                 return;
               }
               setDeleteColTarget(c);
@@ -539,23 +809,56 @@ export function AdminPage() {
         </div>
       )}
 
-      {/* --- USUARIOS --- */}
+      {/* --- USUARIOS Y BITÁCORA --- */}
       {adminSection === 'usuarios' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', flex: 1, minHeight: '340px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, minHeight: '340px' }}>
+          {issuedCredentials && (
+            <MessageBar intent="success" layout="multiline">
+              <MessageBarBody>
+                <MessageBarTitle>Credenciales emitidas (única vista) — {issuedCredentials.username}</MessageBarTitle>
+                {issuedCredentials.temporaryPassword && (
+                  <div>
+                    Clave temporal: <strong className="mono-num">{issuedCredentials.temporaryPassword}</strong>
+                  </div>
+                )}
+                {issuedCredentials.recoveryCode && (
+                  <div>
+                    Código de recuperación único: <strong className="mono-num">{issuedCredentials.recoveryCode}</strong>
+                  </div>
+                )}
+              </MessageBarBody>
+            </MessageBar>
+          )}
+
           <DataTable
             tableId="admin-usuarios"
             rows={users}
             columns={userCols}
             getSearchText={(u) => `${u.username} ${u.displayName} ${u.role}`}
             canEdit
-            onEditRow={(u) => setUserModal(u)}
+            onEditRow={(u) =>
+              setUserModal({
+                id: u.id,
+                username: u.username,
+                displayName: u.displayName,
+                role: u.role,
+                canExport: u.canExport,
+                active: u.active,
+                initialPassword: '',
+              })
+            }
             onDeleteRow={async (u) => {
-              if (u.role === 'admin' && users.filter((x) => x.role === 'admin').length <= 1) {
-                pushBanner({ intent: 'error', title: 'Operación bloqueada', body: 'Debe existir al menos una cuenta Administrador.' });
-                return;
+              try {
+                await dataAdapter.deleteUser(u.id);
+                qc.invalidateQueries({ queryKey: qk.users });
+                qc.invalidateQueries({ queryKey: qk.authAudit });
+              } catch (err) {
+                pushBanner({
+                  intent: 'error',
+                  title: 'Operación bloqueada',
+                  body: err instanceof Error ? err.message : 'No se pudo eliminar el usuario.',
+                });
               }
-              await dataAdapter.deleteUser(u.id);
-              qc.invalidateQueries({ queryKey: qk.users });
             }}
             topActions={
               <Button
@@ -564,14 +867,13 @@ export function AdminPage() {
                 icon={<AddRegular />}
                 onClick={() =>
                   setUserModal({
-                    id: '',
+                    id: null,
                     username: '',
                     displayName: '',
                     role: 'reader',
                     canExport: false,
-                    mustChangePassword: true,
                     active: true,
-                    createdAt: new Date().toISOString(),
+                    initialPassword: '',
                   })
                 }
               >
@@ -579,10 +881,31 @@ export function AdminPage() {
               </Button>
             }
           />
+
+          {IS_TAURI_RUNTIME && (
+            <Card style={{ padding: '12px 14px', borderRadius: '8px' }}>
+              <Text weight="semibold" size={300} style={{ marginBottom: '6px', display: 'block' }}>
+                Auditoría reciente de autenticación y cierres ({authAudit.length})
+              </Text>
+              {authAudit.length === 0 ? (
+                <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                  Sin eventos registrados aún.
+                </Text>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '140px', overflowY: 'auto' }}>
+                  {authAudit.slice(0, 12).map((ev) => (
+                    <Text key={ev.id} size={200} className="mono-num">
+                      {ev.success ? 'OK' : 'DENEGADO'} · {ev.eventType} · {ev.username} · {ev.detail} ({formatDateTimeLocale(ev.createdAt)})
+                    </Text>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
         </div>
       )}
 
-      {/* --- IMPORTAR / EXPORTAR (dos tarjetas diferenciadas, NO tabla) --- */}
+      {/* --- IMPORTAR / EXPORTAR --- */}
       {adminSection === 'excel' && (
         <div className={styles.twoCards}>
           <Card className={styles.bigCard}>
@@ -598,103 +921,162 @@ export function AdminPage() {
               </div>
             </div>
 
-            <MessageBar intent="warning" layout="multiline">
-              <MessageBarBody>
-                La hoja <strong>FEBRERO</strong> no incluye año: confírmelo antes de aplicar. Reimportar reemplaza el mes tras respaldo verificado atómico (todo o nada).
-              </MessageBarBody>
-            </MessageBar>
-
-            {previewSheets.map((sh, i) => (
-              <div
-                key={sh.sheetName}
-                style={{
-                  border: `1px solid ${tokens.colorNeutralStroke2}`,
-                  borderRadius: '6px',
-                  padding: '10px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Checkbox
-                    checked={sh.selected}
-                    label={`Hoja "${sh.sheetName}" · ${sh.estimatedWorkers} registros detectados`}
-                    onChange={(_, d) =>
-                      setPreviewSheets((prev) =>
-                        prev.map((x, idx) => (idx === i ? { ...x, selected: Boolean(d.checked) } : x))
-                      )
-                    }
-                  />
-                  <Text size={100} style={{ color: tokens.colorPaletteMarigoldForeground1 }}>
-                    {sh.auditWarnings} avisos auditoría
+            {IS_TAURI_RUNTIME && (
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <Button
+                  appearance="outline"
+                  icon={<DocumentTableRegular />}
+                  disabled={excelBusy}
+                  onClick={handleSelectExcelFile}
+                >
+                  Seleccionar archivo Excel (.xlsx)
+                </Button>
+                {selectedExcelPath && (
+                  <Text size={200} className="mono-num" style={{ color: tokens.colorNeutralForeground2 }}>
+                    {selectedExcelPath}
                   </Text>
-                </div>
-                <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                  Separadores detectados (no creados como trabajadores): {sh.detectedSeparators.join(', ')}
-                </Text>
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                  <Field label="Año" style={{ width: '90px' }}>
-                    <Input
-                      size="small"
-                      className="mono-num"
-                      value={sh.yearOverride}
-                      onChange={(_, d) =>
-                        setPreviewSheets((prev) =>
-                          prev.map((x, idx) => (idx === i ? { ...x, yearOverride: d.value } : x))
-                        )
-                      }
-                    />
-                  </Field>
-                  <Field label="Mes" style={{ width: '80px' }}>
-                    <Input
-                      size="small"
-                      className="mono-num"
-                      value={sh.monthOverride}
-                      onChange={(_, d) =>
-                        setPreviewSheets((prev) =>
-                          prev.map((x, idx) => (idx === i ? { ...x, monthOverride: d.value } : x))
-                        )
-                      }
-                    />
-                  </Field>
-                  <Checkbox
-                    checked={sh.replaceExisting}
-                    label="Reemplazar mes tras respaldo"
-                    onChange={(_, d) =>
-                      setPreviewSheets((prev) =>
-                        prev.map((x, idx) => (idx === i ? { ...x, replaceExisting: Boolean(d.checked) } : x))
-                      )
-                    }
-                  />
-                </div>
-                <Text size={200} className="mono-num">
-                  Total calculado: {formatCubanCents(sh.totalCalculatedCents, true)} · Columna Z: {formatCubanCents(sh.totalExcelCents, true)}
-                </Text>
+                )}
               </div>
-            ))}
+            )}
+
+            {previewSheets.length === 0 ? (
+              <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                Seleccione un archivo .xlsx para inspeccionar sus hojas reales, separadores y errores antes de importar.
+              </Text>
+            ) : (
+              previewSheets.map((sh, i) => (
+                <div
+                  key={sh.sheetName}
+                  style={{
+                    border: `1px solid ${tokens.colorNeutralStroke2}`,
+                    borderRadius: '6px',
+                    padding: '10px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Checkbox
+                      checked={sh.selected}
+                      label={`Hoja "${sh.sheetName}" · ${sh.estimatedWorkers} registros detectados`}
+                      onChange={(_, d) =>
+                        setPreviewSheets((prev) =>
+                          prev.map((x, idx) => (idx === i ? { ...x, selected: Boolean(d.checked) } : x))
+                        )
+                      }
+                    />
+                    <Text size={100} style={{ color: tokens.colorPaletteMarigoldForeground1 }}>
+                      {sh.auditWarnings} avisos auditoría
+                    </Text>
+                  </div>
+
+                  {!sh.detectedPeriod && (
+                    <MessageBar intent="warning">
+                      <MessageBarBody>
+                        Esta hoja no indica año/mes completo en su nombre: confirme Año y Mes antes de importar.
+                      </MessageBarBody>
+                    </MessageBar>
+                  )}
+
+                  <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
+                    Separadores detectados (no creados como trabajadores):{' '}
+                    {sh.detectedSeparators.length > 0 ? sh.detectedSeparators.join(', ') : 'Ninguno'}
+                  </Text>
+
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Field label="Año" style={{ width: '88px' }}>
+                      <Input
+                        size="small"
+                        className="mono-num"
+                        value={sh.yearOverride}
+                        onChange={(_, d) =>
+                          setPreviewSheets((prev) =>
+                            prev.map((x, idx) => (idx === i ? { ...x, yearOverride: d.value } : x))
+                          )
+                        }
+                      />
+                    </Field>
+                    <Field label="Mes (01–12)" style={{ width: '88px' }}>
+                      <Input
+                        size="small"
+                        className="mono-num"
+                        value={sh.monthOverride}
+                        onChange={(_, d) =>
+                          setPreviewSheets((prev) =>
+                            prev.map((x, idx) => (idx === i ? { ...x, monthOverride: d.value } : x))
+                          )
+                        }
+                      />
+                    </Field>
+                    <Checkbox
+                      checked={sh.replaceExisting}
+                      label="Reemplazar mes tras respaldo"
+                      onChange={(_, d) =>
+                        setPreviewSheets((prev) =>
+                          prev.map((x, idx) =>
+                            idx === i ? { ...x, replaceExisting: Boolean(d.checked) } : x
+                          )
+                        )
+                      }
+                    />
+                  </div>
+
+                  {IS_TAURI_RUNTIME && (
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                      {(['nombre', 'ci', 'cargo', 'sal_escala', 'total_calculado'] as const).map((key) => (
+                        <Field key={key} label={`Col. ${key}`} style={{ width: '92px' }}>
+                          <Input
+                            size="small"
+                            className="mono-num"
+                            placeholder="Auto"
+                            value={sh.columnOverrides?.[key] ?? ''}
+                            onChange={(_, d) =>
+                              setPreviewSheets((prev) =>
+                                prev.map((x, idx) =>
+                                  idx === i
+                                    ? {
+                                        ...x,
+                                        columnOverrides: {
+                                          ...(x.columnOverrides ?? {}),
+                                          [key]: d.value.trim().toUpperCase(),
+                                        },
+                                      }
+                                    : x
+                                )
+                              )
+                            }
+                          />
+                        </Field>
+                      ))}
+                    </div>
+                  )}
+
+                  <Text size={200} className="mono-num">
+                    Total calculado: {formatCubanCents(sh.totalCalculatedCents, true)} · Columna Z:{' '}
+                    {formatCubanCents(sh.totalExcelCents, true)}
+                  </Text>
+
+                  {sh.rowErrors.length > 0 && (
+                    <MessageBar intent="error" layout="multiline">
+                      <MessageBarBody>
+                        {sh.rowErrors.slice(0, 5).map((e, idx) => (
+                          <div key={idx}>{e}</div>
+                        ))}
+                      </MessageBarBody>
+                    </MessageBar>
+                  )}
+                </div>
+              ))
+            )}
 
             <Button
               appearance="primary"
               icon={<ArrowUploadRegular />}
-              onClick={async () => {
-                const chosen = previewSheets.filter((s) => s.selected);
-                for (const s of chosen) {
-                  await dataAdapter.applySimulatedExcelImport(
-                    `${s.yearOverride}-${s.monthOverride}`,
-                    `${s.sheetName} ${s.yearOverride}`,
-                    s.estimatedWorkers
-                  );
-                }
-                qc.invalidateQueries();
-                pushBanner({
-                  intent: 'success',
-                  title: 'Importación aplicada (con respaldo previo)',
-                  body: `Se procesaron ${chosen.length} hoja(s) respetando separadores de estamento y columnas ocultas.`,
-                });
-              }}
+              disabled={excelBusy || previewSheets.filter((s) => s.selected).length === 0}
+              onClick={handleApplyExcelImport}
             >
-              Aplicar importación con respaldo
+              {excelBusy ? 'Procesando…' : 'Aplicar importación con respaldo'}
             </Button>
           </Card>
 
@@ -714,26 +1096,32 @@ export function AdminPage() {
             <Field label="Alcance de exportación">
               <Dropdown
                 value={
-                  exportScope === 'single'
+                  exportScopeKind === 'single'
                     ? 'Un solo mes'
-                    : exportScope === 'all'
-                      ? 'Todo el año disponible (una pestaña por mes)'
-                      : 'Plantilla limpia sin trabajadores'
+                    : exportScopeKind === 'range'
+                      ? 'Rango de meses (YYYY-MM)'
+                      : exportScopeKind === 'year'
+                        ? 'Año completo (una pestaña por mes)'
+                        : 'Plantilla limpia sin trabajadores'
                 }
-                selectedOptions={[exportScope]}
-                onOptionSelect={(_, d) => d.optionValue && setExportScope(d.optionValue as 'single' | 'all' | 'template')}
+                selectedOptions={[exportScopeKind]}
+                onOptionSelect={(_, d) =>
+                  d.optionValue &&
+                  setExportScopeKind(d.optionValue as 'single' | 'range' | 'year' | 'template')
+                }
               >
                 <Option value="single">Un solo mes</Option>
-                <Option value="all">Todo el año disponible (pestaña por mes)</Option>
+                <Option value="range">Rango de meses</Option>
+                <Option value="year">Año completo (pestaña por mes)</Option>
                 <Option value="template">Plantilla limpia</Option>
               </Dropdown>
             </Field>
 
-            {exportScope === 'single' && (
+            {exportScopeKind === 'single' && (
               <Field label="Mes a exportar">
                 <Dropdown
-                  value={months.find((m) => m.monthId === (exportMonthId || activeMonthId))?.label ?? 'Seleccionar'}
-                  selectedOptions={[exportMonthId || activeMonthId]}
+                  value={months.find((m) => m.monthId === resolvedExportMonthId)?.label ?? 'Sin meses'}
+                  selectedOptions={resolvedExportMonthId ? [resolvedExportMonthId] : []}
                   onOptionSelect={(_, d) => d.optionValue && setExportMonthId(d.optionValue)}
                 >
                   {months.map((m) => (
@@ -745,31 +1133,44 @@ export function AdminPage() {
               </Field>
             )}
 
+            {exportScopeKind === 'range' && (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <Field label="Desde (YYYY-MM)">
+                  <Input
+                    className="mono-num"
+                    placeholder="2025-01"
+                    value={exportFromPeriod}
+                    onChange={(_, d) => setExportFromPeriod(d.value)}
+                  />
+                </Field>
+                <Field label="Hasta (YYYY-MM)">
+                  <Input
+                    className="mono-num"
+                    placeholder="2025-03"
+                    value={exportToPeriod}
+                    onChange={(_, d) => setExportToPeriod(d.value)}
+                  />
+                </Field>
+              </div>
+            )}
+
+            {exportScopeKind === 'year' && (
+              <Field label="Año a exportar">
+                <Input
+                  type="number"
+                  className="mono-num"
+                  value={exportYear}
+                  onChange={(_, d) => setExportYear(d.value)}
+                />
+              </Field>
+            )}
+
             <Button
               appearance="primary"
               icon={<ArrowDownloadRegular />}
-              onClick={async () => {
-                const targetIds =
-                  exportScope === 'template'
-                    ? 'template'
-                    : exportScope === 'all'
-                      ? months.map((m) => m.monthId)
-                      : [exportMonthId || activeMonthId];
-                const fname =
-                  exportScope === 'template'
-                    ? 'RH_Salud_Plantilla_Limpia.xlsx'
-                    : exportScope === 'all'
-                      ? 'RH_Salud_Anual.xlsx'
-                      : `RH_Salud_${months.find((m) => m.monthId === (exportMonthId || activeMonthId))?.period ?? 'mes'}.xlsx`;
-                const total = await dataAdapter.exportWorkbook(targetIds, fname);
-                pushBanner({
-                  intent: 'success',
-                  title: 'Libro .xlsx generado correctamente',
-                  body: `Archivo "${fname}" descargado (${total} registros exportados).`,
-                });
-              }}
+              onClick={handleExportWorkbook}
             >
-              Descargar archivo .xlsx
+              Guardar archivo .xlsx
             </Button>
           </Card>
         </div>
@@ -778,14 +1179,35 @@ export function AdminPage() {
       {/* --- ZONA PELIGROSA --- */}
       {adminSection === 'peligro' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          {months.length > 0 && (
+            <Field label="Mes objetivo para vaciar / eliminar" style={{ maxWidth: '300px' }}>
+              <Dropdown
+                value={months.find((m) => m.monthId === resolvedDangerMonthId)?.label ?? 'Seleccionar mes'}
+                selectedOptions={resolvedDangerMonthId ? [resolvedDangerMonthId] : []}
+                onOptionSelect={(_, d) => d.optionValue && setDangerMonthId(d.optionValue)}
+              >
+                {months.map((m) => (
+                  <Option key={m.monthId} value={m.monthId} text={`${m.label} (${m.period})`}>
+                    {m.label} ({m.period})
+                  </Option>
+                ))}
+              </Dropdown>
+            </Field>
+          )}
+
           <div className={styles.twoCards}>
             <div className={styles.dangerCard}>
               <Text weight="semibold" size={400}>Vaciar un mes</Text>
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
                 Elimina los trabajadores del mes seleccionado manteniendo el periodo y creando respaldo verificado previo.
               </Text>
-              <Button appearance="outline" icon={<DeleteRegular />} onClick={() => setDangerAction('clear_month')}>
-                Vaciar mes activo
+              <Button
+                appearance="outline"
+                icon={<DeleteRegular />}
+                disabled={!resolvedDangerMonthId}
+                onClick={() => setDangerAction('clear_month')}
+              >
+                Vaciar mes seleccionado
               </Button>
             </div>
 
@@ -794,15 +1216,20 @@ export function AdminPage() {
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
                 Borra el mes y su auditoría previa copia de seguridad con verificación de integridad.
               </Text>
-              <Button appearance="outline" icon={<DeleteRegular />} onClick={() => setDangerAction('delete_month')}>
-                Eliminar mes activo
+              <Button
+                appearance="outline"
+                icon={<DeleteRegular />}
+                disabled={!resolvedDangerMonthId}
+                onClick={() => setDangerAction('delete_month')}
+              >
+                Eliminar mes seleccionado
               </Button>
             </div>
 
             <div className={styles.dangerCard}>
               <Text weight="semibold" size={400}>Restablecer base de datos entera</Text>
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                Genera respaldo verificado SHA-256 obligatorio y reinicia la base completa.
+                Genera respaldo verificado SHA-256 obligatorio y reinicia plantilla, meses y auditoría (conserva usuarios y esquema).
               </Text>
               <Button
                 appearance="primary"
@@ -815,18 +1242,44 @@ export function AdminPage() {
             </div>
           </div>
 
-          <Card style={{ padding: '14px', borderRadius: '8px' }}>
-            <Text weight="semibold" size={300} style={{ marginBottom: '6px', display: 'block' }}>
-              Respaldos verificados recientes ({backups.length})
-            </Text>
+          <Card style={{ padding: '14px', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <Text weight="semibold" size={300}>
+                Respaldos verificados recientes ({backups.length})
+              </Text>
+              <Button
+                size="small"
+                appearance="outline"
+                icon={<ShieldCheckmarkRegular />}
+                onClick={async () => {
+                  try {
+                    const b = await dataAdapter.createVerifiedBackupNow();
+                    qc.invalidateQueries({ queryKey: qk.backups });
+                    pushBanner({
+                      intent: 'success',
+                      title: 'Respaldo verificado creado',
+                      body: `${b.path} · SHA-256: ${b.sha256.slice(0, 14)}… (${b.verifiedTables})`,
+                    });
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'Falló el respaldo',
+                      body: err instanceof Error ? err.message : 'Error creando respaldo SQLite.',
+                    });
+                  }
+                }}
+              >
+                Crear respaldo verificado ahora
+              </Button>
+            </div>
             {backups.length === 0 ? (
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                Aún no se han ejecutado respaldos en esta sesión.
+                Aún no se han ejecutado respaldos registrados en SQLite.
               </Text>
             ) : (
-              backups.slice(0, 5).map((b) => (
-                <Text key={b.sha256 + b.createdAt} size={200} className="mono-num" style={{ display: 'block' }}>
-                  {b.integrityOk ? 'OK' : 'ERR'} · {b.path} · sha256:{b.sha256.slice(0, 12)}…
+              backups.slice(0, 8).map((b) => (
+                <Text key={b.id || b.sha256 + b.createdAt} size={200} className="mono-num" style={{ display: 'block' }}>
+                  {b.integrityOk ? 'OK' : 'ERR'} · {b.path} · {b.verifiedTables} · sha256:{b.sha256.slice(0, 12)}… · {formatDateTimeLocale(b.createdAt)}
                 </Text>
               ))
             )}
@@ -849,34 +1302,71 @@ export function AdminPage() {
                     disabled={schemaModal.lockedBase}
                     value={FIELD_TYPES.find((t) => t.value === schemaModal.fieldType)?.label ?? schemaModal.fieldType}
                     selectedOptions={[schemaModal.fieldType]}
-                    onOptionSelect={(_, d) => d.optionValue && setSchemaModal({ ...schemaModal, fieldType: d.optionValue as FieldType })}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue && setSchemaModal({ ...schemaModal, fieldType: d.optionValue as FieldType })
+                    }
                   >
                     {FIELD_TYPES.map((ft) => (
-                      <Option key={ft.value} value={ft.value}>{ft.label}</Option>
+                      <Option key={ft.value} value={ft.value}>
+                        {ft.label}
+                      </Option>
                     ))}
                   </Dropdown>
                 </Field>
                 <Field label="Columna origen Excel">
-                  <Input value={schemaModal.excelCol ?? ''} onChange={(_, d) => setSchemaModal({ ...schemaModal, excelCol: d.value || null })} />
+                  <Input
+                    value={schemaModal.excelCol ?? ''}
+                    onChange={(_, d) => setSchemaModal({ ...schemaModal, excelCol: d.value || null })}
+                  />
                 </Field>
                 <Field label="Orden">
-                  <Input type="number" value={String(schemaModal.sortOrder)} onChange={(_, d) => setSchemaModal({ ...schemaModal, sortOrder: Number(d.value) || 0 })} />
+                  <Input
+                    type="number"
+                    value={String(schemaModal.sortOrder)}
+                    onChange={(_, d) => setSchemaModal({ ...schemaModal, sortOrder: Number(d.value) || 0 })}
+                  />
                 </Field>
                 <Field label="Nota" style={{ gridColumn: '1 / -1' }}>
                   <Input value={schemaModal.note} onChange={(_, d) => setSchemaModal({ ...schemaModal, note: d.value })} />
                 </Field>
-                <Switch checked={schemaModal.visible} label="Visible por defecto" onChange={(_, d) => setSchemaModal({ ...schemaModal, visible: d.checked })} />
-                <Switch checked={schemaModal.sumsToTotal} label="Suma al total" onChange={(_, d) => setSchemaModal({ ...schemaModal, sumsToTotal: d.checked })} />
-                <Switch checked={schemaModal.required} label="Requerido" onChange={(_, d) => setSchemaModal({ ...schemaModal, required: d.checked })} />
-                <Switch checked={schemaModal.exportable} label="Incluir al exportar" onChange={(_, d) => setSchemaModal({ ...schemaModal, exportable: d.checked })} />
+                <Switch
+                  checked={schemaModal.visible}
+                  label="Visible por defecto"
+                  onChange={(_, d) => setSchemaModal({ ...schemaModal, visible: d.checked })}
+                />
+                <Switch
+                  checked={schemaModal.sumsToTotal}
+                  label="Suma al total"
+                  onChange={(_, d) => setSchemaModal({ ...schemaModal, sumsToTotal: d.checked })}
+                />
+                <Switch
+                  checked={schemaModal.required}
+                  label="Requerido"
+                  onChange={(_, d) => setSchemaModal({ ...schemaModal, required: d.checked })}
+                />
+                <Switch
+                  checked={schemaModal.exportable}
+                  label="Incluir al exportar"
+                  onChange={(_, d) => setSchemaModal({ ...schemaModal, exportable: d.checked })}
+                />
               </DialogContent>
               <DialogActions>
-                <Button appearance="secondary" onClick={() => setSchemaModal(null)}>Cancelar</Button>
+                <Button appearance="secondary" onClick={() => setSchemaModal(null)}>
+                  Cancelar
+                </Button>
                 <Button
                   appearance="primary"
                   onClick={async () => {
-                    await saveSchema.mutateAsync(schemaModal);
-                    setSchemaModal(null);
+                    try {
+                      await saveSchema.mutateAsync(schemaModal);
+                      setSchemaModal(null);
+                    } catch (err) {
+                      pushBanner({
+                        intent: 'error',
+                        title: 'Error guardando columna',
+                        body: err instanceof Error ? err.message : 'No se pudo guardar la columna.',
+                      });
+                    }
                   }}
                 >
                   Guardar columna
@@ -896,15 +1386,27 @@ export function AdminPage() {
               Advertencia de dependencias: eliminar esta columna retirará su aporte de los totales calculados en meses abiertos y de futuras exportaciones.
             </DialogContent>
             <DialogActions>
-              <Button appearance="secondary" onClick={() => setDeleteColTarget(null)}>Cancelar</Button>
+              <Button appearance="secondary" onClick={() => setDeleteColTarget(null)}>
+                Cancelar
+              </Button>
               <Button
                 appearance="primary"
                 style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
                 onClick={async () => {
                   if (!deleteColTarget) return;
-                  await dataAdapter.deleteSchemaColumn(deleteColTarget.key);
-                  qc.invalidateQueries({ queryKey: qk.schema });
-                  setDeleteColTarget(null);
+                  try {
+                    await dataAdapter.deleteSchemaColumn(deleteColTarget.key);
+                    qc.invalidateQueries({ queryKey: qk.schema });
+                    qc.invalidateQueries({ queryKey: ['workers'] });
+                    qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+                    setDeleteColTarget(null);
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'No se pudo eliminar columna',
+                      body: err instanceof Error ? err.message : 'Error eliminando columna.',
+                    });
+                  }
                 }}
               >
                 Eliminar columna
@@ -916,22 +1418,42 @@ export function AdminPage() {
 
       {/* Modal usuarios */}
       <Dialog open={Boolean(userModal)} onOpenChange={(_, d) => !d.open && setUserModal(null)}>
-        <DialogSurface style={{ maxWidth: '440px' }}>
+        <DialogSurface style={{ maxWidth: '460px' }}>
           {userModal && (
             <DialogBody>
               <DialogTitle>{userModal.id ? 'Editar usuario' : 'Nuevo usuario'}</DialogTitle>
               <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <Field label="Usuario">
-                  <Input value={userModal.username} onChange={(_, d) => setUserModal({ ...userModal, username: d.value })} />
+                  <Input
+                    value={userModal.username}
+                    disabled={Boolean(userModal.id)}
+                    onChange={(_, d) => setUserModal({ ...userModal, username: d.value })}
+                  />
                 </Field>
                 <Field label="Nombre visible">
-                  <Input value={userModal.displayName} onChange={(_, d) => setUserModal({ ...userModal, displayName: d.value })} />
+                  <Input
+                    value={userModal.displayName}
+                    onChange={(_, d) => setUserModal({ ...userModal, displayName: d.value })}
+                  />
                 </Field>
+                {!userModal.id && (
+                  <Field label="Contraseña inicial (opcional; mín. 8 caracteres o automática)">
+                    <Input
+                      type="password"
+                      value={userModal.initialPassword ?? ''}
+                      placeholder="Vacío = generar clave temporal automática"
+                      onChange={(_, d) => setUserModal({ ...userModal, initialPassword: d.value })}
+                    />
+                  </Field>
+                )}
                 <Field label="Rol">
                   <Dropdown
                     value={userModal.role === 'admin' ? 'Administrador' : 'Solo lectura'}
                     selectedOptions={[userModal.role]}
-                    onOptionSelect={(_, d) => d.optionValue && setUserModal({ ...userModal, role: d.optionValue as 'admin' | 'reader' })}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue &&
+                      setUserModal({ ...userModal, role: d.optionValue as 'admin' | 'reader' })
+                    }
                   >
                     <Option value="admin">Administrador</Option>
                     <Option value="reader">Solo lectura</Option>
@@ -947,15 +1469,65 @@ export function AdminPage() {
                   label="Cuenta activa"
                   onChange={(_, d) => setUserModal({ ...userModal, active: d.checked })}
                 />
+
+                {userModal.id && (
+                  <Button
+                    size="small"
+                    appearance="outline"
+                    icon={<KeyResetRegular />}
+                    onClick={async () => {
+                      if (!userModal.id) return;
+                      try {
+                        const res = await dataAdapter.adminResetUserPassword(userModal.id, null);
+                        qc.invalidateQueries({ queryKey: qk.users });
+                        qc.invalidateQueries({ queryKey: qk.authAudit });
+                        setIssuedCredentials({
+                          username: userModal.username,
+                          temporaryPassword: res.temporaryPassword,
+                          recoveryCode: res.recoveryCode,
+                        });
+                        setUserModal(null);
+                      } catch (err) {
+                        pushBanner({
+                          intent: 'error',
+                          title: 'Error restableciendo clave',
+                          body: err instanceof Error ? err.message : 'No se pudo generar clave temporal.',
+                        });
+                      }
+                    }}
+                  >
+                    Generar nueva clave temporal + código de recuperación
+                  </Button>
+                )}
               </DialogContent>
               <DialogActions>
-                <Button appearance="secondary" onClick={() => setUserModal(null)}>Cancelar</Button>
+                <Button appearance="secondary" onClick={() => setUserModal(null)}>
+                  Cancelar
+                </Button>
                 <Button
                   appearance="primary"
-                  disabled={!userModal.username.trim()}
+                  disabled={!userModal.username.trim() || !userModal.displayName.trim()}
                   onClick={async () => {
-                    await saveUser.mutateAsync(userModal);
-                    setUserModal(null);
+                    try {
+                      const res = await saveUser.mutateAsync({
+                        ...userModal,
+                        initialPassword: userModal.initialPassword?.trim() || null,
+                      });
+                      if (res.recoveryCode || res.temporaryPassword) {
+                        setIssuedCredentials({
+                          username: userModal.username.trim(),
+                          temporaryPassword: res.temporaryPassword,
+                          recoveryCode: res.recoveryCode,
+                        });
+                      }
+                      setUserModal(null);
+                    } catch (err) {
+                      pushBanner({
+                        intent: 'error',
+                        title: 'Error guardando usuario',
+                        body: err instanceof Error ? err.message : 'No se pudo guardar el usuario.',
+                      });
+                    }
                   }}
                 >
                   Guardar usuario
@@ -973,13 +1545,20 @@ export function AdminPage() {
             <DialogTitle>Confirmación fuerte obligatoria</DialogTitle>
             <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <Text>
-                Se generará un respaldo verificado antes de ejecutar esta acción. Escriba exactamente{' '}
+                Se generará y verificará un respaldo SQLite antes de ejecutar esta acción. Escriba exactamente{' '}
                 <strong>{expectedPhrase}</strong> para confirmar:
               </Text>
-              <Input value={dangerText} onChange={(_, d) => setDangerText(d.value)} placeholder={expectedPhrase} className="mono-num" />
+              <Input
+                value={dangerText}
+                onChange={(_, d) => setDangerText(d.value)}
+                placeholder={expectedPhrase}
+                className="mono-num"
+              />
             </DialogContent>
             <DialogActions>
-              <Button appearance="secondary" onClick={() => setDangerAction(null)}>Cancelar</Button>
+              <Button appearance="secondary" onClick={() => setDangerAction(null)}>
+                Cancelar
+              </Button>
               <Button
                 appearance="primary"
                 style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}

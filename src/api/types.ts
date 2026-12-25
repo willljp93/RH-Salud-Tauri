@@ -1,5 +1,5 @@
-export const APP_VERSION = '0.1.0';
-export const APP_BUILD = 'build 2025.02.1';
+export const APP_VERSION = '0.2.0';
+export const APP_BUILD = 'build 2025.02.2';
 
 export const ESTAMENTOS = [
   'Cuadros',
@@ -28,6 +28,47 @@ export interface UserAccount {
   createdAt: string;
 }
 
+export interface SessionInfo {
+  user: UserAccount;
+  token: string;
+  expiresAt: string;
+}
+
+export interface BootstrapResult {
+  session: SessionInfo;
+  recoveryCode: string;
+}
+
+export interface PasswordResetResult {
+  newRecoveryCode: string;
+}
+
+export interface AdminUserSaveInput {
+  id?: string | null;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  canExport: boolean;
+  active: boolean;
+  initialPassword?: string | null;
+}
+
+export interface AdminUserSaveResult {
+  users: UserAccount[];
+  recoveryCode?: string | null;
+  temporaryPassword?: string | null;
+}
+
+export interface AuthAuditEntry {
+  id: string;
+  eventType: string;
+  username: string;
+  userId?: string | null;
+  success: boolean;
+  detail: string;
+  createdAt: string;
+}
+
 export interface MonthRecord {
   monthId: string;
   period: string; // YYYY-MM
@@ -47,6 +88,7 @@ export interface WorkerRecord {
   categoria: string; // C, T, S, O, A
   grupo: string; // IV–XXV
   ci: string; // 11-digit string preserving leading zeros
+  plaza: string; // "Plantilla", "Pluriempleo", etc. (permite pluriempleo con mismo CI)
   cargo: string;
   vinculo: 'Plantilla' | 'Pluriempleo' | 'Contrato Determinado' | 'Misión';
   plazaOcupada: boolean;
@@ -55,6 +97,25 @@ export interface WorkerRecord {
   fields: Record<string, number | string | boolean | null>;
   calculatedTotalCents: number;
   updatedAt: string;
+}
+
+export interface WorkerQuery {
+  monthId: string;
+  search?: string;
+  estamentos?: string[];
+  vinculos?: string[];
+  plazaOcupada?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface WorkerPageResult {
+  items: WorkerRecord[];
+  totalCount: number;
+  filteredCount: number;
+  grandTotalCents: number;
+  page: number;
+  pageSize: number;
 }
 
 export type FieldType =
@@ -104,6 +165,7 @@ export interface SalaryScale {
   salarioEscalaCents: number;
   description: string;
   sortOrder: number;
+  effectiveFrom?: string | null;
 }
 
 export type AuditSeverity = 'error' | 'warning' | 'info';
@@ -139,6 +201,29 @@ export interface DashboardWidget {
   filterValue?: string;
 }
 
+export interface DashboardKpiValue {
+  widgetId: string;
+  value: number;
+}
+
+export interface DashboardChartPoint {
+  label: string;
+  value: number;
+  rawValue: number;
+}
+
+export interface DashboardChartData {
+  widgetId: string;
+  points: DashboardChartPoint[];
+}
+
+export interface DashboardSummaryResponse {
+  monthId: string;
+  workerCount: number;
+  kpis: DashboardKpiValue[];
+  charts: DashboardChartData[];
+}
+
 export interface ComparisonEstamentoRow {
   estamento: string;
   baseCount: number;
@@ -152,6 +237,7 @@ export interface ComparisonEstamentoRow {
 export interface ComparisonMovement {
   id: string;
   ci: string;
+  plaza: string;
   nombre: string;
   estamento: string;
   kind: 'alta' | 'baja' | 'cambio';
@@ -173,10 +259,12 @@ export interface ComparisonReport {
 }
 
 export interface BackupInfo {
+  id: string;
   path: string;
   sha256: string;
   bytes: number;
   integrityOk: boolean;
+  verifiedTables: string;
   createdAt: string;
 }
 
@@ -188,8 +276,35 @@ export interface ImportSheetPreview {
   totalCalculatedCents: number;
   totalExcelCents: number;
   auditWarnings: number;
+  sampleRows: string[];
+  rowErrors: string[];
   selected: boolean;
   yearOverride: string;
   monthOverride: string;
   replaceExisting: boolean;
+  columnOverrides: Record<string, string>;
 }
+
+export interface ImportSheetMapping {
+  sheetName: string;
+  targetPeriod: string;
+  selected: boolean;
+  replaceExisting: boolean;
+  columnOverrides: Record<string, string>;
+}
+
+export interface ImportSummary {
+  monthId: string;
+  period: string;
+  importedWorkers: number;
+  separatorsSkipped: number;
+  auditItemsCreated: number;
+  backupPath?: string | null;
+  rowErrors: string[];
+}
+
+export type ExportScope =
+  | { kind: 'single_month'; monthId: string }
+  | { kind: 'range'; fromPeriod: string; toPeriod: string }
+  | { kind: 'full_year'; year: number }
+  | { kind: 'clean_template' };

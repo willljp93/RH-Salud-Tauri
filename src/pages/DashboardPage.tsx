@@ -12,6 +12,8 @@ import {
   Field,
   Input,
   makeStyles,
+  MessageBar,
+  MessageBarBody,
   Option,
   Text,
   tokens,
@@ -26,12 +28,12 @@ import {
 } from '@fluentui/react-icons';
 import { EChartPanel } from '../components/EChartPanel';
 import {
+  useDashboardSummaryQuery,
   useDashboardWidgetsQuery,
   useMonthsQuery,
   useSaveDashboardMutation,
-  useWorkersQuery,
 } from '../api/hooks';
-import type { DashboardWidget, WorkerRecord } from '../api/types';
+import type { DashboardWidget } from '../api/types';
 import { useAppStore } from '../store/useAppStore';
 import { formatCubanCents, formatCubanCentsCompact, formatIntegerLocale } from '../utils/format';
 
@@ -98,27 +100,17 @@ const useStyles = makeStyles({
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     backgroundColor: tokens.colorNeutralBackground1,
   },
+  emptyCard: {
+    padding: '28px',
+    borderRadius: '8px',
+    border: `1px dashed ${tokens.colorNeutralStroke1}`,
+    textAlign: 'center',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    alignItems: 'center',
+  },
 });
-
-function computeMetric(widget: DashboardWidget, workers: WorkerRecord[]): number {
-  if (widget.metric === 'count') return workers.length;
-  if (widget.metric === 'vacantes') return workers.filter((w) => !w.plazaOcupada).length;
-  if (widget.metric === 'pluriempleo') return workers.filter((w) => w.vinculo === 'Pluriempleo').length;
-  if (widget.metric === 'mision') return workers.filter((w) => w.enMision || w.vinculo === 'Misión').length;
-
-  const getVal = (w: WorkerRecord) =>
-    widget.columnKey === 'total_calculado'
-      ? w.calculatedTotalCents
-      : typeof w.fields[widget.columnKey] === 'number'
-        ? (w.fields[widget.columnKey] as number)
-        : 0;
-
-  if (widget.metric === 'sum') return workers.reduce((acc, w) => acc + getVal(w), 0);
-  if (widget.metric === 'avg') {
-    return workers.length === 0 ? 0 : Math.round(workers.reduce((acc, w) => acc + getVal(w), 0) / workers.length);
-  }
-  return 0;
-}
 
 export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dark' }) {
   const styles = useStyles();
@@ -129,31 +121,55 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     setActiveMonthId,
     setActiveRoute,
     setPlantillaQuickFilter,
+    pushBanner,
   } = useAppStore();
   const isAdmin = sessionUser?.role === 'admin';
 
   const { data: months = [] } = useMonthsQuery();
-  const selectedMonthId = dashboardMonthId || months[0]?.monthId || '';
-  const { data: workers = [] } = useWorkersQuery(selectedMonthId);
+  const selectedMonthId = months.some((m) => m.monthId === dashboardMonthId)
+    ? dashboardMonthId
+    : months[0]?.monthId ?? '';
+
   const { data: widgets = [] } = useDashboardWidgetsQuery();
+  const { data: summary, error: summaryError } = useDashboardSummaryQuery(selectedMonthId);
   const saveDashboard = useSaveDashboardMutation();
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftKind, setDraftKind] = useState<'kpi' | 'chart'>('kpi');
   const [draftMetric, setDraftMetric] = useState<DashboardWidget['metric']>('sum');
-  const [draftGroupBy, setDraftGroupBy] = useState<NonNullable<DashboardWidget['groupBy']>>('estamento');
-  const [draftChartType, setDraftChartType] = useState<NonNullable<DashboardWidget['chartType']>>('bar');
+  const [draftGroupBy, setDraftGroupBy] =
+    useState<NonNullable<DashboardWidget['groupBy']>>('estamento');
+  const [draftChartType, setDraftChartType] =
+    useState<NonNullable<DashboardWidget['chartType']>>('bar');
 
   const kpis = useMemo(() => widgets.filter((w) => w.kind === 'kpi'), [widgets]);
   const charts = useMemo(() => widgets.filter((w) => w.kind === 'chart'), [widgets]);
 
+  const kpiValueMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of summary?.kpis ?? []) {
+      map.set(item.widgetId, item.value);
+    }
+    return map;
+  }, [summary]);
+
+  const chartPointsMap = useMemo(() => {
+    const map = new Map<string, Array<{ label: string; value: number; rawValue: number }>>();
+    for (const item of summary?.charts ?? []) {
+      map.set(item.widgetId, item.points);
+    }
+    return map;
+  }, [summary]);
+
   const activeMonthObj = months.find((m) => m.monthId === selectedMonthId);
   const textColor = effectiveMode === 'dark' ? '#e2e8f0' : '#1e293b';
   const mutedColor = effectiveMode === 'dark' ? '#94a3b8' : '#64748b';
-  const gridLineColor = effectiveMode === 'dark' ? 'rgba(148,163,184,0.16)' : 'rgba(15,23,42,0.08)';
+  const gridLineColor =
+    effectiveMode === 'dark' ? 'rgba(148,163,184,0.16)' : 'rgba(15,23,42,0.08)';
 
   const handleKpiClick = (kpi: DashboardWidget) => {
+    if (!selectedMonthId) return;
     setActiveMonthId(selectedMonthId);
     if (kpi.metric === 'vacantes') {
       setPlantillaQuickFilter({ key: 'plazaOcupada', value: 'false', label: 'Solo vacantes' });
@@ -168,21 +184,10 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
   };
 
   const buildChartOption = (w: DashboardWidget) => {
-    const groupKey = w.groupBy ?? 'estamento';
-    const buckets = new Map<string, WorkerRecord[]>();
-    for (const worker of workers) {
-      const k = String(worker[groupKey] || 'Sin clasificar');
-      const arr = buckets.get(k) ?? [];
-      arr.push(worker);
-      buckets.set(k, arr);
-    }
-    const labels = Array.from(buckets.keys());
+    const points = chartPointsMap.get(w.id) ?? [];
+    const labels = points.map((p) => p.label);
+    const values = points.map((p) => p.value);
     const isMoney = w.metric === 'sum' || w.metric === 'avg';
-    const values = labels.map((l) => {
-      const items = buckets.get(l) ?? [];
-      const raw = computeMetric(w, items);
-      return isMoney ? Number((raw / 100).toFixed(2)) : raw;
-    });
 
     if (w.chartType === 'pie') {
       return {
@@ -193,9 +198,13 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
             type: 'pie',
             radius: ['42%', '70%'],
             center: ['50%', '43%'],
-            itemStyle: { borderRadius: 4, borderWidth: 1, borderColor: effectiveMode === 'dark' ? '#1e293b' : '#ffffff' },
+            itemStyle: {
+              borderRadius: 4,
+              borderWidth: 1,
+              borderColor: effectiveMode === 'dark' ? '#1e293b' : '#ffffff',
+            },
             label: { color: textColor, fontSize: 11 },
-            data: labels.map((name, i) => ({ name, value: values[i] })),
+            data: points.map((p) => ({ name: p.label, value: p.value })),
           },
         ],
       };
@@ -205,7 +214,9 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
       tooltip: {
         trigger: 'axis',
         valueFormatter: (val: unknown) =>
-          isMoney ? formatCubanCents(Math.round(Number(val) * 100), true) : formatIntegerLocale(Number(val)),
+          isMoney
+            ? formatCubanCents(Math.round(Number(val) * 100), true)
+            : formatIntegerLocale(Number(val)),
       },
       grid: { left: 16, right: 16, top: 18, bottom: 26, containLabel: true },
       xAxis: {
@@ -232,6 +243,18 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     };
   };
 
+  const handleSaveWidgets = async (next: DashboardWidget[]) => {
+    try {
+      await saveDashboard.mutateAsync(next);
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'No se pudo guardar el dashboard',
+        body: err instanceof Error ? err.message : 'Error guardando widgets.',
+      });
+    }
+  };
+
   const handleAddWidget = async () => {
     if (!draftTitle.trim()) return;
     const next: DashboardWidget[] = [
@@ -248,7 +271,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
         sortOrder: (widgets.length + 1) * 10,
       },
     ];
-    await saveDashboard.mutateAsync(next);
+    await handleSaveWidgets(next);
     setDraftTitle('');
   };
 
@@ -257,11 +280,11 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     const target = idx + dir;
     if (target < 0 || target >= next.length) return;
     [next[idx], next[target]] = [next[target], next[idx]];
-    await saveDashboard.mutateAsync(next);
+    await handleSaveWidgets(next);
   };
 
   const removeWidget = async (id: string) => {
-    await saveDashboard.mutateAsync(widgets.filter((w) => w.id !== id));
+    await handleSaveWidgets(widgets.filter((w) => w.id !== id));
   };
 
   return (
@@ -272,8 +295,8 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
             Dashboard
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-            Resumen ejecutivo independiente · {activeMonthObj?.label ?? 'Sin mes'}{' '}
-            {activeMonthObj?.closed ? '· Cerrado' : '· Abierto'}
+            Resumen ejecutivo calculado desde SQLite · {activeMonthObj?.label ?? 'Sin meses creados'}{' '}
+            {activeMonthObj ? (activeMonthObj.closed ? '· Cerrado' : '· Abierto') : ''}
           </Text>
         </div>
 
@@ -281,8 +304,8 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
           <Dropdown
             size="small"
             aria-label="Mes del dashboard"
-            value={activeMonthObj?.label ?? 'Seleccionar mes'}
-            selectedOptions={[selectedMonthId]}
+            value={activeMonthObj?.label ?? 'Sin mes disponible'}
+            selectedOptions={selectedMonthId ? [selectedMonthId] : []}
             onOptionSelect={(_, d) => d.optionValue && setDashboardMonthId(d.optionValue)}
             style={{ minWidth: '175px' }}
           >
@@ -306,50 +329,80 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
         </div>
       </div>
 
-      {/* Tarjetas KPI (clicable para filtrar Plantilla) */}
-      <div className={styles.kpiGrid}>
-        {kpis.map((kpi) => {
-          const val = computeMetric(kpi, workers);
-          const isMoney = kpi.metric === 'sum' || kpi.metric === 'avg';
-          return (
-            <Card
-              key={kpi.id}
-              className={styles.kpiCard}
-              onClick={() => handleKpiClick(kpi)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => e.key === 'Enter' && handleKpiClick(kpi)}
-            >
-              <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                {kpi.title}
-              </Text>
-              <Text size={600} weight="semibold" className="tabular-nums">
-                {isMoney ? formatCubanCentsCompact(val) : formatIntegerLocale(val)}
-              </Text>
-              <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                {kpi.subtitle}
-              </Text>
-            </Card>
-          );
-        })}
-      </div>
+      {summaryError && (
+        <MessageBar intent="error">
+          <MessageBarBody>
+            {summaryError instanceof Error ? summaryError.message : 'Error calculando métricas.'}
+          </MessageBarBody>
+        </MessageBar>
+      )}
 
-      {/* Gráficos ECharts visualmente diferenciados de las tarjetas KPI */}
-      <div className={styles.chartsGrid}>
-        {charts.map((chart) => (
-          <div key={chart.id} className={styles.chartCard}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+      {months.length === 0 ? (
+        <div className={styles.emptyCard}>
+          <Text size={400} weight="semibold">
+            No hay meses registrados todavía
+          </Text>
+          <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+            Cree un mes desde la pestaña Meses o importe un libro Excel desde Administración para visualizar cifras reales.
+          </Text>
+        </div>
+      ) : (
+        <>
+          <div className={styles.kpiGrid}>
+            {kpis.map((kpi) => {
+              const val = kpiValueMap.get(kpi.id) ?? 0;
+              const isMoney = kpi.metric === 'sum' || kpi.metric === 'avg';
+              return (
+                <Card
+                  key={kpi.id}
+                  className={styles.kpiCard}
+                  onClick={() => handleKpiClick(kpi)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => e.key === 'Enter' && handleKpiClick(kpi)}
+                >
+                  <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                    {kpi.title}
+                  </Text>
+                  <Text size={600} weight="semibold" className="tabular-nums">
+                    {isMoney ? formatCubanCentsCompact(val) : formatIntegerLocale(val)}
+                  </Text>
+                  <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
+                    {kpi.subtitle}
+                  </Text>
+                </Card>
+              );
+            })}
+          </div>
+
+          {summary && summary.workerCount === 0 ? (
+            <div className={styles.emptyCard}>
               <Text size={400} weight="semibold">
-                {chart.title}
+                Este mes aún no tiene trabajadores cargados
               </Text>
-              <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                {chart.subtitle}
+              <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                Los gráficos aparecerán automáticamente en cuanto registre o importe trabajadores en {activeMonthObj?.label}.
               </Text>
             </div>
-            <EChartPanel option={buildChartOption(chart)} height={265} />
-          </div>
-        ))}
-      </div>
+          ) : (
+            <div className={styles.chartsGrid}>
+              {charts.map((chart) => (
+                <div key={chart.id} className={styles.chartCard}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                    <Text size={400} weight="semibold">
+                      {chart.title}
+                    </Text>
+                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
+                      {chart.subtitle}
+                    </Text>
+                  </div>
+                  <EChartPanel option={buildChartOption(chart)} height={265} />
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
 
       {/* Modal de configuración de Dashboard (solo Admin) */}
       <Dialog open={editorOpen} onOpenChange={(_, d) => !d.open && setEditorOpen(false)}>
@@ -358,18 +411,31 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
             <DialogTitle>Configurar Dashboard</DialogTitle>
             <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                Añada, reordene o elimine tarjetas KPI y gráficos. Los cambios se guardan en la configuración persistente.
+                Añada, reordene o elimine tarjetas KPI y gráficos. Los cambios se guardan en SQLite.
               </Text>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', alignItems: 'end' }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                  gap: '8px',
+                  alignItems: 'end',
+                }}
+              >
                 <Field label="Título">
-                  <Input value={draftTitle} onChange={(_, d) => setDraftTitle(d.value)} placeholder="Ej. Antigüedad total" />
+                  <Input
+                    value={draftTitle}
+                    onChange={(_, d) => setDraftTitle(d.value)}
+                    placeholder="Ej. Antigüedad total"
+                  />
                 </Field>
                 <Field label="Tipo">
                   <Dropdown
                     value={draftKind === 'kpi' ? 'Tarjeta KPI' : 'Gráfico ECharts'}
                     selectedOptions={[draftKind]}
-                    onOptionSelect={(_, d) => d.optionValue && setDraftKind(d.optionValue as 'kpi' | 'chart')}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue && setDraftKind(d.optionValue as 'kpi' | 'chart')
+                    }
                   >
                     <Option value="kpi">Tarjeta KPI</Option>
                     <Option value="chart">Gráfico ECharts</Option>
@@ -379,7 +445,9 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                   <Dropdown
                     value={draftMetric}
                     selectedOptions={[draftMetric]}
-                    onOptionSelect={(_, d) => d.optionValue && setDraftMetric(d.optionValue as DashboardWidget['metric'])}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue && setDraftMetric(d.optionValue as DashboardWidget['metric'])
+                    }
                   >
                     <Option value="sum">Suma CUP</Option>
                     <Option value="avg">Promedio CUP</Option>
@@ -395,7 +463,12 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                       <Dropdown
                         value={draftGroupBy}
                         selectedOptions={[draftGroupBy]}
-                        onOptionSelect={(_, d) => d.optionValue && setDraftGroupBy(d.optionValue as NonNullable<DashboardWidget['groupBy']>)}
+                        onOptionSelect={(_, d) =>
+                          d.optionValue &&
+                          setDraftGroupBy(
+                            d.optionValue as NonNullable<DashboardWidget['groupBy']>
+                          )
+                        }
                       >
                         <Option value="estamento">Estamento</Option>
                         <Option value="categoria">Categoría</Option>
@@ -407,7 +480,12 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                       <Dropdown
                         value={draftChartType}
                         selectedOptions={[draftChartType]}
-                        onOptionSelect={(_, d) => d.optionValue && setDraftChartType(d.optionValue as NonNullable<DashboardWidget['chartType']>)}
+                        onOptionSelect={(_, d) =>
+                          d.optionValue &&
+                          setDraftChartType(
+                            d.optionValue as NonNullable<DashboardWidget['chartType']>
+                          )
+                        }
                       >
                         <Option value="bar">Barras</Option>
                         <Option value="line">Líneas</Option>
@@ -429,21 +507,44 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                 Añadir al dashboard
               </Button>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '280px', overflowY: 'auto' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  maxHeight: '280px',
+                  overflowY: 'auto',
+                }}
+              >
                 {widgets.map((w, idx) => (
                   <div key={w.id} className={styles.widgetRow}>
                     <div>
                       <Text weight="semibold" size={300}>
                         {w.title}
                       </Text>
-                      <Text size={100} style={{ display: 'block', color: tokens.colorNeutralForeground3 }}>
+                      <Text
+                        size={100}
+                        style={{ display: 'block', color: tokens.colorNeutralForeground3 }}
+                      >
                         {w.kind.toUpperCase()} · {w.metric}
                         {w.groupBy ? ` · por ${w.groupBy}` : ''}
                       </Text>
                     </div>
                     <div style={{ display: 'flex', gap: '4px' }}>
-                      <Button size="small" appearance="subtle" icon={<ArrowUpRegular />} onClick={() => moveWidget(idx, -1)} aria-label="Subir" />
-                      <Button size="small" appearance="subtle" icon={<ArrowDownRegular />} onClick={() => moveWidget(idx, 1)} aria-label="Bajar" />
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        icon={<ArrowUpRegular />}
+                        onClick={() => moveWidget(idx, -1)}
+                        aria-label="Subir"
+                      />
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        icon={<ArrowDownRegular />}
+                        onClick={() => moveWidget(idx, 1)}
+                        aria-label="Bajar"
+                      />
                       <Button
                         size="small"
                         appearance="subtle"

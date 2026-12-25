@@ -3,6 +3,8 @@ import {
   Card,
   Dropdown,
   makeStyles,
+  MessageBar,
+  MessageBarBody,
   Option,
   Tab,
   TabList,
@@ -48,9 +50,13 @@ export function ComparativoPage() {
   const [targetId, setTargetId] = useState<string>('');
   const [tab, setTab] = useState<'estamentos' | 'movimientos'>('estamentos');
 
-  const effectiveBase = baseId || months[1]?.monthId || months[0]?.monthId || '';
-  const effectiveTarget = targetId || months[0]?.monthId || '';
-  const { data: report } = useComparisonQuery(effectiveBase, effectiveTarget);
+  const effectiveBase = months.some((m) => m.monthId === baseId)
+    ? baseId
+    : months[1]?.monthId || months[0]?.monthId || '';
+  const effectiveTarget = months.some((m) => m.monthId === targetId)
+    ? targetId
+    : months[0]?.monthId || '';
+  const { data: report, error } = useComparisonQuery(effectiveBase, effectiveTarget);
 
   const estRows = useMemo(
     () => (report?.estamentos ?? []).map((e) => ({ ...e, id: e.estamento })),
@@ -69,7 +75,21 @@ export function ComparativoPage() {
         meta: { label: 'Var. plazas', defaultWidth: 105, align: 'right' } satisfies DataTableColumnMeta,
         cell: ({ getValue }) => {
           const v = Number(getValue());
-          return <span className="tabular-nums" style={{ color: v > 0 ? tokens.colorPaletteGreenForeground1 : v < 0 ? tokens.colorPaletteRedForeground1 : undefined }}>{v > 0 ? `+${v}` : v}</span>;
+          return (
+            <span
+              className="tabular-nums"
+              style={{
+                color:
+                  v > 0
+                    ? tokens.colorPaletteGreenForeground1
+                    : v < 0
+                      ? tokens.colorPaletteRedForeground1
+                      : undefined,
+              }}
+            >
+              {v > 0 ? `+${v}` : v}
+            </span>
+          );
         },
       },
       {
@@ -94,7 +114,17 @@ export function ComparativoPage() {
         cell: ({ getValue }) => {
           const v = Number(getValue());
           return (
-            <strong className="mono-num" style={{ color: v > 0 ? tokens.colorPaletteGreenForeground1 : v < 0 ? tokens.colorPaletteRedForeground1 : undefined }}>
+            <strong
+              className="mono-num"
+              style={{
+                color:
+                  v > 0
+                    ? tokens.colorPaletteGreenForeground1
+                    : v < 0
+                      ? tokens.colorPaletteRedForeground1
+                      : undefined,
+              }}
+            >
               {v > 0 ? '+' : ''}
               {formatCubanCents(v)}
             </strong>
@@ -111,18 +141,24 @@ export function ComparativoPage() {
         id: 'kind',
         accessorKey: 'kind',
         header: 'Movimiento',
-        meta: { label: 'Movimiento', defaultWidth: 110, align: 'center' } satisfies DataTableColumnMeta,
+        meta: { label: 'Movimiento', defaultWidth: 105, align: 'center' } satisfies DataTableColumnMeta,
         cell: ({ getValue }) => {
           const k = String(getValue());
           const label = k === 'alta' ? 'Alta' : k === 'baja' ? 'Baja' : 'Cambio';
-          const color = k === 'alta' ? tokens.colorPaletteGreenForeground1 : k === 'baja' ? tokens.colorPaletteRedForeground1 : tokens.colorPaletteMarigoldForeground1;
+          const color =
+            k === 'alta'
+              ? tokens.colorPaletteGreenForeground1
+              : k === 'baja'
+                ? tokens.colorPaletteRedForeground1
+                : tokens.colorPaletteMarigoldForeground1;
           return <strong style={{ color }}>{label}</strong>;
         },
       },
-      { id: 'nombre', accessorKey: 'nombre', header: 'Trabajador', meta: { label: 'Trabajador', defaultWidth: 210, isName: true } satisfies DataTableColumnMeta },
-      { id: 'ci', accessorKey: 'ci', header: 'CI', meta: { label: 'CI', defaultWidth: 126, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span> },
-      { id: 'estamento', accessorKey: 'estamento', header: 'Estamento', meta: { label: 'Estamento', defaultWidth: 150 } satisfies DataTableColumnMeta },
-      { id: 'detail', accessorKey: 'detail', header: 'Detalle', meta: { label: 'Detalle', defaultWidth: 230 } satisfies DataTableColumnMeta },
+      { id: 'nombre', accessorKey: 'nombre', header: 'Trabajador', meta: { label: 'Trabajador', defaultWidth: 205, isName: true } satisfies DataTableColumnMeta },
+      { id: 'ci', accessorKey: 'ci', header: 'CI', meta: { label: 'CI', defaultWidth: 122, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span> },
+      { id: 'plaza', accessorKey: 'plaza', header: 'Plaza', meta: { label: 'Plaza', defaultWidth: 118 } satisfies DataTableColumnMeta },
+      { id: 'estamento', accessorKey: 'estamento', header: 'Estamento', meta: { label: 'Estamento', defaultWidth: 145 } satisfies DataTableColumnMeta },
+      { id: 'detail', accessorKey: 'detail', header: 'Detalle', meta: { label: 'Detalle', defaultWidth: 220 } satisfies DataTableColumnMeta },
       {
         id: 'deltaCents',
         accessorKey: 'deltaCents',
@@ -130,7 +166,12 @@ export function ComparativoPage() {
         meta: { label: 'Impacto CUP', defaultWidth: 135, align: 'right' } satisfies DataTableColumnMeta,
         cell: ({ getValue }) => {
           const v = Number(getValue());
-          return <strong className="mono-num">{v > 0 ? '+' : ''}{formatCubanCents(v)}</strong>;
+          return (
+            <strong className="mono-num">
+              {v > 0 ? '+' : ''}
+              {formatCubanCents(v)}
+            </strong>
+          );
         },
       },
     ],
@@ -151,7 +192,7 @@ export function ComparativoPage() {
             Comparativo mensual
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-            Comparación real entre meses guardados y movimientos persona por persona
+            Comparación calculada en Rust/SQLite por estamento y plaza (incluye pluriempleo)
           </Text>
         </div>
 
@@ -160,7 +201,7 @@ export function ComparativoPage() {
             size="small"
             aria-label="Mes base"
             value={`Base: ${months.find((m) => m.monthId === effectiveBase)?.label ?? '—'}`}
-            selectedOptions={[effectiveBase]}
+            selectedOptions={effectiveBase ? [effectiveBase] : []}
             onOptionSelect={(_, d) => d.optionValue && setBaseId(d.optionValue)}
           >
             {months.map((m) => (
@@ -174,7 +215,7 @@ export function ComparativoPage() {
             size="small"
             aria-label="Mes comparado"
             value={`Comparado: ${months.find((m) => m.monthId === effectiveTarget)?.label ?? '—'}`}
-            selectedOptions={[effectiveTarget]}
+            selectedOptions={effectiveTarget ? [effectiveTarget] : []}
             onOptionSelect={(_, d) => d.optionValue && setTargetId(d.optionValue)}
           >
             {months.map((m) => (
@@ -185,6 +226,12 @@ export function ComparativoPage() {
           </Dropdown>
         </div>
       </div>
+
+      {error && (
+        <MessageBar intent="error">
+          <MessageBarBody>{error instanceof Error ? error.message : 'Error comparando meses.'}</MessageBarBody>
+        </MessageBar>
+      )}
 
       <div className={styles.kpiStrip}>
         <Card className={styles.kpiCard}>
@@ -199,7 +246,8 @@ export function ComparativoPage() {
         <Card className={styles.kpiCard}>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>Diferencia en nómina</Text>
           <Text size={500} weight="semibold" className="tabular-nums">
-            {deltaMoney > 0 ? '+' : ''}{formatCubanCentsCompact(deltaMoney)}
+            {deltaMoney > 0 ? '+' : ''}
+            {formatCubanCentsCompact(deltaMoney)}
           </Text>
           <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
             Comparado contra mes base
@@ -230,16 +278,18 @@ export function ComparativoPage() {
           searchPlaceholder="Filtrar estamento…"
           footerTotalLabel="Diferencia total"
           footerTotalValue={`${deltaMoney > 0 ? '+' : ''}${formatCubanCents(deltaMoney, true)}`}
+          emptyTitle={months.length === 0 ? 'No hay meses registrados' : 'Sin datos para comparar'}
+          emptyDescription="Cree o importe al menos dos meses distintos para analizar variaciones."
         />
       ) : (
         <DataTable
           tableId="comparativo-movimientos"
           rows={report?.movements ?? []}
           columns={movCols}
-          getSearchText={(m) => `${m.nombre} ${m.ci} ${m.estamento} ${m.detail} ${m.kind}`}
-          searchPlaceholder="Buscar movimiento por trabajador, CI o tipo…"
+          getSearchText={(m) => `${m.nombre} ${m.ci} ${m.plaza} ${m.estamento} ${m.detail} ${m.kind}`}
+          searchPlaceholder="Buscar movimiento por trabajador, CI, plaza o tipo…"
           emptyTitle="Sin movimientos entre los meses seleccionados"
-          emptyDescription="Los registros coinciden en CI, cargo y salario calculado."
+          emptyDescription="Los registros coinciden en CI/plaza, cargo y salario calculado."
         />
       )}
     </div>

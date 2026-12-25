@@ -27,6 +27,7 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserAccount {
     pub id: String,
     pub username: String,
@@ -39,12 +40,60 @@ pub struct UserAccount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub user: UserAccount,
     pub token: String,
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapResult {
+    pub session: SessionInfo,
+    pub recovery_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordResetResult {
+    pub new_recovery_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserSaveInput {
+    pub id: Option<String>,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub can_export: bool,
+    pub active: bool,
+    pub initial_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserSaveResult {
+    pub users: Vec<UserAccount>,
+    pub recovery_code: Option<String>,
+    pub temporary_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthAuditEntry {
+    pub id: String,
+    pub event_type: String,
+    pub username: String,
+    pub user_id: Option<String>,
+    pub success: bool,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MonthRecord {
     pub month_id: String,
     pub period: String, // YYYY-MM
@@ -56,6 +105,7 @@ pub struct MonthRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerRecord {
     pub id: String,
     pub month_id: String,
@@ -65,6 +115,7 @@ pub struct WorkerRecord {
     pub categoria: String,
     pub grupo: String,
     pub ci: String,
+    pub plaza: String,
     pub cargo: String,
     pub vinculo: String, // Plantilla | Pluriempleo | Contrato Determinado | Misión
     pub plaza_ocupada: bool,
@@ -75,6 +126,29 @@ pub struct WorkerRecord {
     pub fields: BTreeMap<String, serde_json::Value>,
     pub calculated_total_cents: MoneyCents,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerQuery {
+    pub month_id: String,
+    pub search: Option<String>,
+    pub estamentos: Option<Vec<String>>,
+    pub vinculos: Option<Vec<String>>,
+    pub plaza_ocupada: Option<bool>,
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPageResult {
+    pub items: Vec<WorkerRecord>,
+    pub total_count: usize,
+    pub filtered_count: usize,
+    pub grand_total_cents: MoneyCents,
+    pub page: usize,
+    pub page_size: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +167,7 @@ pub enum FieldType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SchemaColumn {
     pub key: String,
     pub label: String,
@@ -115,6 +190,7 @@ pub struct SchemaColumn {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogItem {
     pub id: String,
     pub catalog_key: String, // estamentos | categorias | vinculos | cargos
@@ -125,11 +201,13 @@ pub struct CatalogItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SalaryScale {
     pub grupo: String,
     pub salario_escala_cents: MoneyCents,
     pub description: String,
     pub sort_order: i64,
+    pub effective_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,13 +227,16 @@ pub enum AuditStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuditItem {
     pub id: String,
     pub month_id: String,
     pub worker_id: Option<String>,
     pub worker_name: String,
     pub ci: String,
-    pub kind: String, // total_mismatch | invalid_ci | group_normalized | invalid_money | duplicate_ci
+    /// Tipo de hallazgo: total_mismatch | invalid_ci | group_normalized |
+    /// invalid_money | duplicate_ci
+    pub kind: String,
     pub severity: AuditSeverity,
     pub message: String,
     pub field_key: Option<String>,
@@ -166,6 +247,7 @@ pub struct AuditItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardWidget {
     pub id: String,
     pub kind: String, // "kpi" | "chart"
@@ -176,9 +258,43 @@ pub struct DashboardWidget {
     pub group_by: Option<String>,
     pub chart_type: Option<String>, // "bar" | "line" | "pie" | "stacked_bar"
     pub sort_order: i64,
+    pub filter_key: Option<String>,
+    pub filter_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardKpiValue {
+    pub widget_id: String,
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardChartPoint {
+    pub label: String,
+    pub value: f64,
+    pub raw_value: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardChartData {
+    pub widget_id: String,
+    pub points: Vec<DashboardChartPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummaryResponse {
+    pub month_id: String,
+    pub worker_count: usize,
+    pub kpis: Vec<DashboardKpiValue>,
+    pub charts: Vec<DashboardChartData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComparisonEstamentoRow {
     pub estamento: String,
     pub base_count: i64,
@@ -190,8 +306,11 @@ pub struct ComparisonEstamentoRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComparisonMovement {
+    pub id: String,
     pub ci: String,
+    pub plaza: String,
     pub nombre: String,
     pub estamento: String,
     pub kind: String, // "alta" | "baja" | "cambio"
@@ -202,6 +321,7 @@ pub struct ComparisonMovement {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComparisonReport {
     pub base_month_id: String,
     pub target_month_id: String,
@@ -214,6 +334,7 @@ pub struct ComparisonReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SheetPreview {
     pub sheet_name: String,
     pub detected_period: Option<String>,
@@ -223,9 +344,11 @@ pub struct SheetPreview {
     pub total_excel_cents: MoneyCents,
     pub audit_warnings: usize,
     pub sample_rows: Vec<String>,
+    pub row_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSheetMapping {
     pub sheet_name: String,
     pub target_period: String, // YYYY-MM
@@ -235,6 +358,7 @@ pub struct ImportSheetMapping {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSummary {
     pub month_id: String,
     pub period: String,
@@ -242,16 +366,20 @@ pub struct ImportSummary {
     pub separators_skipped: usize,
     pub audit_items_created: usize,
     pub backup_path: Option<String>,
+    pub row_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExportScope {
     SingleMonth {
+        #[serde(rename = "monthId")]
         month_id: String,
     },
     Range {
+        #[serde(rename = "fromPeriod")]
         from_period: String,
+        #[serde(rename = "toPeriod")]
         to_period: String,
     },
     FullYear {
@@ -261,10 +389,13 @@ pub enum ExportScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupInfo {
+    pub id: String,
     pub path: String,
     pub sha256: String,
     pub bytes: u64,
     pub integrity_ok: bool,
+    pub verified_tables: String,
     pub created_at: String,
 }

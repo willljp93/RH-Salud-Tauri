@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 — 2026-12-25
+
+### Conectado end-to-end contra Rust + SQLite (sin pantallas nuevas)
+- **Autenticación, sesiones y recuperación real (`crates/rh-core/src/auth.rs`, `src-tauri/src/lib.rs`, `src/components/AuthGate.tsx`, `src/App.tsx`)**:
+  - Arranque inicial obligatorio sobre base vacía (`check_first_run` / `bootstrap_admin`) con generación y exhibición única del código de recuperación.
+  - Inicio de sesión (`login_session`), expiración de tokens (`sessions`), cierre real de sesión (`logout_session`) y cambio de clave verificando contraseña actual e invalidando otras sesiones (`change_password`).
+  - Recuperación con código de un solo uso y regeneración inmediata (`reset_password_with_recovery_code`), además de cambio forzado cuando `mustChangePassword` está activo y bitácora `auth_audit_logs` sin secretos en texto plano.
+- **Pluriempleo, CRUD SQLite y migración v2 (`db.rs`, `service.rs`, `WorkerModal.tsx`, `PlantillaPage.tsx`)**:
+  - Eliminada la unicidad global de `ci`; migración `v2` crea el índice único compuesto `(month_id, ci, plaza)` preservando registros previos y permitiendo al mismo `CI` ocupar múltiples plazas mientras rechaza duplicados exactos.
+  - Consulta paginada y filtrado en SQLite (`list_workers_paginated`), creación/edición/eliminación transaccional verificando rol Administrador y bloqueo en meses cerrados.
+- **Catálogos, escalas con vigencia, Dashboard SQL y Comparativo (`service.rs`, `DashboardPage.tsx`, `ComparativoPage.tsx`, `AuditoriaPage.tsx`, `MesesPage.tsx`, `AdminPage.tsx`)**:
+  - Dashboard calculado desde SQLite en Rust (`compute_dashboard_summary`); comparativo mensual emparejado por `(ci, plaza)`; escalas salariales con `effective_from` (`YYYY-MM`) aplicadas solo a meses abiertos.
+  - Gestión de usuarios (alta con clave temporal y código de recuperación mostrados una sola vez, activación/desactivación, reseteo por Admin, baja segura impidiendo eliminar al último Administrador activo).
+- **Excel real, respaldos verificados y adaptación Windows 11 (`excel.rs`, `db.rs`, `adapter.ts`, `fluentTheme.ts`, `format.ts`)**:
+  - Vista previa de hojas `.xlsx` reales con errores por fila (`rowErrors`), mapeo opcional de columnas (`columnOverrides`), confirmación cuando falta el año y exportación real en 4 alcances (`single_month`, `range`, `full_year`, `clean_template`) con manejo correcto al cancelar el diálogo nativo.
+  - Respaldo `VACUUM INTO` con `PRAGMA integrity_check`, validación exacta de conteos por tabla respecto a la base activa, SHA-256 y bitácora `backups_log`.
+  - Seguimiento en vivo de `prefers-color-scheme`, muestreo de `AccentColor` del sistema operativo y formateo numérico/fechas con `Intl`.
+- **Limpieza de dependencias y CI (`package.json`, `package-lock.json`, `vite.config.ts`, `.github/workflows/windows-ci.yml`)**:
+  - Eliminadas dependencias no usadas de plantilla (`@google/genai`, `express`, `lucide-react`, `dotenv`, `autoprefixer`, `tsx`, `@types/express`), eliminado `bun.lock` obsoleto y regenerado `package-lock.json` limpio.
+  - Actualizado `.github/workflows/windows-ci.yml` para usar `cache: npm` y `npm ci --no-audit --no-fund`.
+- **Pruebas Rust ampliadas (`crates/rh-core/src/tests.rs`)**:
+  - Pruebas para auth/sesiones/recuperación de un solo uso/bitácora sin secretos/RBAC, pluriempleo `(ci, plaza)`, paginación y dashboard SQL, escalas con `effective_from`, respaldos corruptos y ciclo completo `.xlsx` exportar → previsualizar → importar + bloqueo en mes cerrado.
+- **Pendiente documentado**: restauración guiada desde respaldo en la interfaz (respaldo manual sustituyendo el archivo `.sqlite` verificado); validación de ejecución de `cargo test`/`clippy`/`tauri build` en entorno Windows con toolchain Rust instalado.
+
 ## 0.1.9 — 2026-12-25
 
 ### Corregido (CI run #9 — `npm ERESOLVE` en `vite@8.4.6` y limpieza Tailwind)

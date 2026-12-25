@@ -1,10 +1,11 @@
 /**
  * Adaptador unificado de datos:
- * - En app real de escritorio Windows (Tauri 2): delega vía `invoke(...)` en `src-tauri` -> `crates/rh-core` (Rust + SQLite).
- * - En vista previa web de AI Studio: utiliza almacén ficticio en `localStorage`, claramente identificado.
- * Cero SQL en JavaScript.
+ * - En aplicación de escritorio Windows (Tauri 2): delega 100% vía IPC (`invoke`) en `src-tauri` -> `crates/rh-core` (Rust + SQLite),
+ *   sin fallbacks silenciosos ni `localStorage`.
+ * - En vista previa web (navegador): utiliza almacén ficticio en `localStorage` exclusivamente para demostración visual.
  */
 import { invoke } from '@tauri-apps/api/core';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
   buildInitialAuditItems,
   buildInitialWorkersMap,
@@ -17,27 +18,42 @@ import {
   DEFAULT_SCHEMA_COLUMNS,
 } from './mockData';
 import type {
+  AdminUserSaveInput,
+  AdminUserSaveResult,
   AuditItem,
   AuditStatus,
+  AuthAuditEntry,
   BackupInfo,
+  BootstrapResult,
   CatalogItem,
   ComparisonEstamentoRow,
   ComparisonMovement,
   ComparisonReport,
+  DashboardChartData,
+  DashboardSummaryResponse,
   DashboardWidget,
+  ExportScope,
+  ImportSheetMapping,
+  ImportSheetPreview,
+  ImportSummary,
   MonthRecord,
+  PasswordResetResult,
   SalaryScale,
   SchemaColumn,
+  SessionInfo,
   UserAccount,
+  WorkerPageResult,
+  WorkerQuery,
   WorkerRecord,
 } from './types';
 import { downloadRealXlsxWorkbook } from '../utils/xlsxWriter';
 import { formatPeriodLabel, isValidCi11 } from '../utils/format';
+import { useAppStore } from '../store/useAppStore';
 
 export const IS_TAURI_RUNTIME =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-const STORAGE_KEY = 'rh_salud_preview_state_v1';
+const STORAGE_KEY = 'rh_salud_preview_state_v2';
 
 interface PreviewDatabase {
   users: UserAccount[];
@@ -49,6 +65,55 @@ interface PreviewDatabase {
   auditItems: AuditItem[];
   dashboardWidgets: DashboardWidget[];
   backups: BackupInfo[];
+}
+
+interface TauriErrorShape {
+  code?: string;
+  message?: string;
+}
+
+function parseTauriError(err: unknown): Error {
+  if (err && typeof err === 'object') {
+    const shaped = err as TauriErrorShape;
+    if (typeof shaped.message === 'string' && shaped.message.trim()) {
+      const error = new Error(shaped.message);
+      (error as Error & { code?: string }).code = shaped.code;
+      return error;
+    }
+  }
+  if (typeof err === 'string' && err.trim()) {
+    try {
+      const parsed = JSON.parse(err) as TauriErrorShape;
+      if (parsed.message) {
+        const error = new Error(parsed.message);
+        (error as Error & { code?: string }).code = parsed.code;
+        return error;
+      }
+    } catch {
+      return new Error(err);
+    }
+  }
+  if (err instanceof Error) return err;
+  return new Error('Error inesperado al comunicarse con el núcleo Rust.');
+}
+
+async function tauriInvoke<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  includeToken = true
+): Promise<T> {
+  const token = useAppStore.getState().sessionToken;
+  const payload = includeToken ? { ...args, token } : args;
+  try {
+    return await invoke<T>(cmd, payload);
+  } catch (rawErr) {
+    const parsed = parseTauriError(rawErr);
+    const code = (parsed as Error & { code?: string }).code;
+    if (includeToken && token && code === 'UNAUTHORIZED') {
+      useAppStore.getState().setSession(null);
+    }
+    throw parsed;
+  }
 }
 
 function createFreshPreviewDb(): PreviewDatabase {
@@ -99,26 +164,130 @@ function createMockBackup(reason: string): BackupInfo {
   }
   const hex = (h >>> 0).toString(16).padStart(8, '0').repeat(8);
   return {
+    id: uid('bkp'),
     path: `%LOCALAPPDATA%\\RH Salud Tauri\\backups\\rh_salud_backup_${ts}.sqlite`,
     sha256: hex,
     bytes: 284160,
     integrityOk: true,
+    verifiedTables: 'months:3, workers:404',
     createdAt: new Date().toISOString(),
   };
+}
+
+function computePreviewMetric(widget: DashboardWidget, workers: WorkerRecord[]): number {
+  if (widget.metric === 'count') return workers.length;
+  if (widget.metric === 'vacantes') return workers.filter((w) => !w.plazaOcupada).length;
+  if (widget.metric === 'pluriempleo') return workers.filter((w) => w.vinculo === 'Pluriempleo').length;
+  if (widget.metric === 'mision') return workers.filter((w) => w.enMision || w.vinculo === 'Misión').length;
+
+  const getVal = (w: WorkerRecord) =>
+    widget.columnKey === 'total_calculado'
+      ? w.calculatedTotalCents
+      : typeof w.fields[widget.columnKey] === 'number'
+        ? (w.fields[widget.columnKey] as number)
+        : 0;
+
+  if (widget.metric === 'sum') return workers.reduce((acc, w) => acc + getVal(w), 0);
+  if (widget.metric === 'avg') {
+    return workers.length === 0
+      ? 0
+      : Math.round(workers.reduce((acc, w) => acc + getVal(w), 0) / workers.length);
+  }
+  return 0;
 }
 
 export const dataAdapter = {
   isTauri: IS_TAURI_RUNTIME,
 
-  // --- Sesión / Usuarios ---
+  // --- Autenticación y Usuarios ---
+  async checkFirstRun(): Promise<boolean> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<boolean>('check_first_run', {}, false);
+    }
+    return false;
+  },
+
+  async bootstrapAdmin(
+    username: string,
+    displayName: string,
+    password: string
+  ): Promise<BootstrapResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BootstrapResult>(
+        'cmd_bootstrap_admin',
+        { username, displayName, password },
+        false
+      );
+    }
+    throw new Error('La creación inicial de administrador solo aplica en el entorno de escritorio SQLite.');
+  },
+
+  async login(username: string, password: string): Promise<SessionInfo> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SessionInfo>('cmd_login', { username, password }, false);
+    }
+    throw new Error(
+      'En la vista previa web no se validan contraseñas reales. Use los botones de vista previa.'
+    );
+  },
+
+  async validateSession(): Promise<UserAccount> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<UserAccount>('cmd_validate_session');
+    }
+    const user = useAppStore.getState().sessionUser;
+    if (!user) throw new Error('Sin sesión activa.');
+    return user;
+  },
+
+  async logout(): Promise<void> {
+    if (IS_TAURI_RUNTIME) {
+      try {
+        await tauriInvoke<void>('cmd_logout');
+      } finally {
+        useAppStore.getState().setSession(null);
+      }
+      return;
+    }
+    useAppStore.getState().setSession(null);
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<PasswordResetResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<PasswordResetResult>('cmd_change_password', {
+        currentPassword,
+        newPassword,
+      });
+    }
+    throw new Error('El cambio real de contraseña requiere almacenamiento SQLite + Argon2id en Tauri.');
+  },
+
+  async recoverPassword(
+    username: string,
+    recoveryCode: string,
+    newPassword: string
+  ): Promise<PasswordResetResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<PasswordResetResult>(
+        'cmd_recover_password',
+        { username, recoveryCode, newPassword },
+        false
+      );
+    }
+    throw new Error('La recuperación por código de un solo uso requiere SQLite local en Tauri.');
+  },
+
   async getUsers(): Promise<UserAccount[]> {
     if (IS_TAURI_RUNTIME) {
-      return invoke<UserAccount[]>('cmd_list_users');
+      return tauriInvoke<UserAccount[]>('cmd_list_users');
     }
     return loadPreviewDb().users;
   },
 
   async previewLoginByRole(role: 'admin' | 'reader', canExport = true): Promise<UserAccount> {
+    if (IS_TAURI_RUNTIME) {
+      throw new Error('El acceso de vista previa está deshabilitado en escritorio.');
+    }
     const db = loadPreviewDb();
     const match =
       db.users.find((u) => u.role === role && u.canExport === canExport && u.active) ??
@@ -129,33 +298,84 @@ export const dataAdapter = {
     return match;
   },
 
-  async saveUser(user: UserAccount): Promise<UserAccount[]> {
+  async saveUser(input: AdminUserSaveInput): Promise<AdminUserSaveResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<AdminUserSaveResult>('cmd_save_user', { input });
+    }
     const db = loadPreviewDb();
-    const idx = db.users.findIndex((u) => u.id === user.id);
-    if (idx >= 0) db.users[idx] = user;
-    else db.users.push({ ...user, id: uid('u'), createdAt: new Date().toISOString() });
+    const idx = input.id ? db.users.findIndex((u) => u.id === input.id) : -1;
+    const saved: UserAccount = {
+      id: idx >= 0 ? db.users[idx].id : uid('u'),
+      username: input.username.trim(),
+      displayName: input.displayName.trim(),
+      role: input.role,
+      canExport: input.role === 'admin' ? true : input.canExport,
+      mustChangePassword: idx >= 0 ? db.users[idx].mustChangePassword : true,
+      active: input.active,
+      createdAt: idx >= 0 ? db.users[idx].createdAt : new Date().toISOString(),
+    };
+    if (idx >= 0) db.users[idx] = saved;
+    else db.users.push(saved);
     savePreviewDb(db);
-    return db.users;
+    return {
+      users: db.users,
+      recoveryCode: idx < 0 ? 'REC-VISTA-PREVIA' : null,
+      temporaryPassword: idx < 0 ? input.initialPassword || 'Preview#2025' : null,
+    };
+  },
+
+  async adminResetUserPassword(
+    userId: string,
+    customTempPassword?: string | null
+  ): Promise<AdminUserSaveResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<AdminUserSaveResult>('cmd_admin_reset_user_password', {
+        userId,
+        customTempPassword: customTempPassword?.trim() || null,
+      });
+    }
+    const db = loadPreviewDb();
+    const target = db.users.find((u) => u.id === userId);
+    if (target) target.mustChangePassword = true;
+    savePreviewDb(db);
+    return {
+      users: db.users,
+      temporaryPassword: customTempPassword?.trim() || 'Temp#Preview99',
+      recoveryCode: 'REC-PREVIEW-NUEVO',
+    };
   },
 
   async deleteUser(userId: string): Promise<UserAccount[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<UserAccount[]>('cmd_delete_user', { userId });
+    }
     const db = loadPreviewDb();
     db.users = db.users.filter((u) => u.id !== userId);
     savePreviewDb(db);
     return db.users;
   },
 
+  async listAuthAudit(limit = 50): Promise<AuthAuditEntry[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<AuthAuditEntry[]>('cmd_list_auth_audit', { limit });
+    }
+    return [];
+  },
+
   // --- Meses ---
   async listMonths(): Promise<MonthRecord[]> {
     if (IS_TAURI_RUNTIME) {
-      return invoke<MonthRecord[]>('cmd_list_months');
+      return tauriInvoke<MonthRecord[]>('cmd_list_months');
     }
     return [...loadPreviewDb().months].sort((a, b) => b.period.localeCompare(a.period));
   },
 
   async createEmptyMonth(period: string, label?: string): Promise<MonthRecord> {
     if (IS_TAURI_RUNTIME) {
-      return invoke<MonthRecord>('cmd_create_month', { period, label: label ?? formatPeriodLabel(period) });
+      return tauriInvoke<MonthRecord>('cmd_create_month', {
+        period,
+        label: label ?? formatPeriodLabel(period),
+      });
     }
     const db = loadPreviewDb();
     if (db.months.some((m) => m.period === period)) {
@@ -179,7 +399,7 @@ export const dataAdapter = {
 
   async copyMonth(sourceMonthId: string, targetPeriod: string, targetLabel?: string): Promise<MonthRecord> {
     if (IS_TAURI_RUNTIME) {
-      return invoke<MonthRecord>('cmd_copy_month', {
+      return tauriInvoke<MonthRecord>('cmd_copy_month', {
         sourceMonthId,
         targetPeriod,
         targetLabel: targetLabel ?? formatPeriodLabel(targetPeriod),
@@ -214,28 +434,44 @@ export const dataAdapter = {
     return record;
   },
 
-  async toggleMonthClosed(monthId: string): Promise<MonthRecord[]> {
+  async setMonthClosed(monthId: string, closed: boolean): Promise<MonthRecord[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<MonthRecord[]>('cmd_set_month_closed', { monthId, closed });
+    }
     const db = loadPreviewDb();
     const m = db.months.find((x) => x.monthId === monthId);
     if (m) {
-      m.closed = !m.closed;
+      m.closed = closed;
       m.updatedAt = new Date().toISOString();
     }
     savePreviewDb(db);
     return [...db.months].sort((a, b) => b.period.localeCompare(a.period));
   },
 
-  async deleteMonth(monthId: string): Promise<MonthRecord[]> {
+  async deleteMonth(monthId: string, typedConfirmation?: string): Promise<BackupInfo> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BackupInfo>('cmd_delete_month', {
+        monthId,
+        typedConfirmation: typedConfirmation ?? null,
+      });
+    }
     const db = loadPreviewDb();
-    db.backups.unshift(createMockBackup(`delete-month-${monthId}`));
+    const backup = createMockBackup(`delete-month-${monthId}`);
+    db.backups.unshift(backup);
     db.months = db.months.filter((m) => m.monthId !== monthId);
     delete db.workersByMonth[monthId];
     db.auditItems = db.auditItems.filter((a) => a.monthId !== monthId);
     savePreviewDb(db);
-    return [...db.months].sort((a, b) => b.period.localeCompare(a.period));
+    return backup;
   },
 
-  async clearMonth(monthId: string): Promise<BackupInfo> {
+  async clearMonth(monthId: string, typedConfirmation: string): Promise<BackupInfo> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BackupInfo>('cmd_clear_month', { monthId, typedConfirmation });
+    }
+    if (typedConfirmation.trim() !== 'VACIAR MES') {
+      throw new Error('Debe escribir exactamente: VACIAR MES');
+    }
     const db = loadPreviewDb();
     const backup = createMockBackup(`clear-month-${monthId}`);
     db.backups.unshift(backup);
@@ -245,7 +481,13 @@ export const dataAdapter = {
     return backup;
   },
 
-  async resetEntireDatabase(): Promise<BackupInfo> {
+  async resetEntireDatabase(typedConfirmation: string): Promise<BackupInfo> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BackupInfo>('cmd_danger_reset_database', { typedConfirmation });
+    }
+    if (typedConfirmation.trim() !== 'RESTABLECER BASE') {
+      throw new Error('Debe escribir exactamente: RESTABLECER BASE');
+    }
     const backup = createMockBackup('full-reset');
     const fresh = createFreshPreviewDb();
     fresh.backups = [backup];
@@ -254,12 +496,50 @@ export const dataAdapter = {
   },
 
   // --- Trabajadores ---
-  async listWorkers(monthId: string): Promise<WorkerRecord[]> {
+  async listWorkersPage(query: WorkerQuery): Promise<WorkerPageResult> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<WorkerPageResult>('cmd_list_workers', { query });
+    }
     const db = loadPreviewDb();
-    return db.workersByMonth[monthId] ?? [];
+    const all = db.workersByMonth[query.monthId] ?? [];
+    const q = (query.search ?? '').trim().toLowerCase();
+    const estSet = new Set(query.estamentos ?? []);
+    const vinSet = new Set(query.vinculos ?? []);
+
+    const filtered = all.filter((w) => {
+      if (query.plazaOcupada !== undefined && w.plazaOcupada !== query.plazaOcupada) return false;
+      if (estSet.size > 0 && !estSet.has(w.estamento)) return false;
+      if (vinSet.size > 0 && !vinSet.has(w.vinculo)) return false;
+      if (q) {
+        const hay = `${w.nombre} ${w.ci} ${w.plaza} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const grandTotalCents = filtered.reduce((acc, w) => acc + w.calculatedTotalCents, 0);
+    const page = Math.max(1, query.page ?? 1);
+    const pageSize = Math.max(1, query.pageSize ?? 500);
+    const start = (page - 1) * pageSize;
+    return {
+      items: filtered.slice(start, start + pageSize),
+      totalCount: all.length,
+      filteredCount: filtered.length,
+      grandTotalCents,
+      page,
+      pageSize,
+    };
+  },
+
+  async listWorkers(monthId: string): Promise<WorkerRecord[]> {
+    const res = await this.listWorkersPage({ monthId, page: 1, pageSize: 5000 });
+    return res.items;
   },
 
   async saveWorker(worker: WorkerRecord): Promise<WorkerRecord> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<WorkerRecord>('cmd_save_worker', { worker });
+    }
     const db = loadPreviewDb();
     const month = db.months.find((m) => m.monthId === worker.monthId);
     if (month?.closed) {
@@ -269,15 +549,24 @@ export const dataAdapter = {
       throw new Error('El CI debe contener exactamente 11 dígitos.');
     }
 
+    const cleanPlaza = (worker.plaza || (worker.vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla')).trim();
     const list = db.workersByMonth[worker.monthId] ?? [];
-    const duplicate = list.find((w) => w.ci === worker.ci && w.id !== worker.id);
+    const duplicate = list.find(
+      (w) =>
+        w.ci === worker.ci &&
+        w.plaza.trim().toLowerCase() === cleanPlaza.toLowerCase() &&
+        w.id !== worker.id
+    );
     if (duplicate) {
-      throw new Error(`El CI ${worker.ci} ya existe en este mes (${duplicate.nombre}).`);
+      throw new Error(
+        `Ya existe el CI ${worker.ci} en la plaza "${cleanPlaza}" (${duplicate.nombre}). Para pluriempleo indique una plaza distinta.`
+      );
     }
 
     const calculatedTotalCents = computeWorkerTotalCents(worker.fields, db.schema);
     const saved: WorkerRecord = {
       ...worker,
+      plaza: cleanPlaza,
       id: worker.id || uid('w'),
       calculatedTotalCents,
       updatedAt: new Date().toISOString(),
@@ -295,33 +584,42 @@ export const dataAdapter = {
     return saved;
   },
 
-  async deleteWorkers(monthId: string, ids: string[]): Promise<void> {
+  async deleteWorkers(monthId: string, ids: string[]): Promise<number> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<number>('cmd_delete_workers', { monthId, ids });
+    }
     const db = loadPreviewDb();
     const month = db.months.find((m) => m.monthId === monthId);
     if (month?.closed) {
       throw new Error(`El mes "${month.label}" está cerrado.`);
     }
     const idSet = new Set(ids);
-    db.workersByMonth[monthId] = (db.workersByMonth[monthId] ?? []).filter((w) => !idSet.has(w.id));
+    const prev = db.workersByMonth[monthId] ?? [];
+    db.workersByMonth[monthId] = prev.filter((w) => !idSet.has(w.id));
     db.auditItems = db.auditItems.filter((a) => !a.workerId || !idSet.has(a.workerId));
     savePreviewDb(db);
+    return prev.length - db.workersByMonth[monthId].length;
   },
 
   // --- Esquema / Catálogos / Escalas ---
   async getSchema(): Promise<SchemaColumn[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SchemaColumn[]>('cmd_get_schema');
+    }
     return [...loadPreviewDb().schema].sort((a, b) => a.sortOrder - b.sortOrder);
   },
 
   async saveSchemaColumn(col: SchemaColumn): Promise<SchemaColumn[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SchemaColumn[]>('cmd_save_schema_column', { col });
+    }
     const db = loadPreviewDb();
     const idx = db.schema.findIndex((c) => c.key === col.key);
     if (idx >= 0) db.schema[idx] = col;
     else db.schema.push(col);
-    // Recalcular totales de meses abiertos si cambió sumsToTotal
     for (const m of db.months) {
       if (!m.closed) {
-        const list = db.workersByMonth[m.monthId] ?? [];
-        for (const w of list) {
+        for (const w of db.workersByMonth[m.monthId] ?? []) {
           w.calculatedTotalCents = computeWorkerTotalCents(w.fields, db.schema);
         }
       }
@@ -331,6 +629,9 @@ export const dataAdapter = {
   },
 
   async deleteSchemaColumn(key: string): Promise<SchemaColumn[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SchemaColumn[]>('cmd_delete_schema_column', { key });
+    }
     const db = loadPreviewDb();
     const target = db.schema.find((c) => c.key === key);
     if (target?.lockedBase) {
@@ -342,10 +643,16 @@ export const dataAdapter = {
   },
 
   async getCatalogs(): Promise<CatalogItem[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<CatalogItem[]>('cmd_get_catalogs');
+    }
     return loadPreviewDb().catalogs;
   },
 
   async saveCatalogItem(item: CatalogItem): Promise<CatalogItem[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<CatalogItem[]>('cmd_save_catalog_item', { item });
+    }
     const db = loadPreviewDb();
     const idx = db.catalogs.findIndex((c) => c.id === item.id);
     if (idx >= 0) db.catalogs[idx] = item;
@@ -355,6 +662,9 @@ export const dataAdapter = {
   },
 
   async deleteCatalogItem(id: string): Promise<CatalogItem[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<CatalogItem[]>('cmd_delete_catalog_item', { id });
+    }
     const db = loadPreviewDb();
     db.catalogs = db.catalogs.filter((c) => c.id !== id);
     savePreviewDb(db);
@@ -362,10 +672,16 @@ export const dataAdapter = {
   },
 
   async getSalaryScales(): Promise<SalaryScale[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SalaryScale[]>('cmd_get_salary_scales');
+    }
     return [...loadPreviewDb().scales].sort((a, b) => a.sortOrder - b.sortOrder);
   },
 
   async saveSalaryScale(scale: SalaryScale): Promise<SalaryScale[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SalaryScale[]>('cmd_save_salary_scale', { scale });
+    }
     const db = loadPreviewDb();
     const idx = db.scales.findIndex((s) => s.grupo === scale.grupo);
     if (idx >= 0) db.scales[idx] = scale;
@@ -376,17 +692,18 @@ export const dataAdapter = {
 
   async recalculateOpenMonthsFromScales(): Promise<number> {
     if (IS_TAURI_RUNTIME) {
-      return invoke<number>('cmd_recalculate_open_scales');
+      return tauriInvoke<number>('cmd_recalculate_open_scales');
     }
     const db = loadPreviewDb();
-    const scaleMap = new Map(db.scales.map((s) => [s.grupo, s.salarioEscalaCents]));
+    const scaleMap = new Map(db.scales.map((s) => [s.grupo, s]));
     let updated = 0;
     for (const m of db.months) {
       if (m.closed) continue;
       for (const w of db.workersByMonth[m.monthId] ?? []) {
-        const nextScale = scaleMap.get(w.grupo);
-        if (nextScale !== undefined) {
-          w.fields.sal_escala = nextScale;
+        const sc = scaleMap.get(w.grupo);
+        if (sc !== undefined) {
+          if (sc.effectiveFrom && m.period < sc.effectiveFrom) continue;
+          w.fields.sal_escala = sc.salarioEscalaCents;
           w.calculatedTotalCents = computeWorkerTotalCents(w.fields, db.schema);
           updated++;
         }
@@ -398,11 +715,17 @@ export const dataAdapter = {
 
   // --- Auditoría ---
   async getAuditItems(monthId?: string): Promise<AuditItem[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<AuditItem[]>('cmd_get_audit_items', { monthId: monthId || null });
+    }
     const items = loadPreviewDb().auditItems;
     return monthId ? items.filter((a) => a.monthId === monthId) : items;
   },
 
   async updateAuditStatus(ids: string[], status: AuditStatus): Promise<AuditItem[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<AuditItem[]>('cmd_update_audit_status', { ids, status });
+    }
     const db = loadPreviewDb();
     const idSet = new Set(ids);
     for (const item of db.auditItems) {
@@ -424,31 +747,80 @@ export const dataAdapter = {
 
   // --- Dashboard ---
   async getDashboardWidgets(): Promise<DashboardWidget[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<DashboardWidget[]>('cmd_get_dashboard_widgets');
+    }
     return [...loadPreviewDb().dashboardWidgets].sort((a, b) => a.sortOrder - b.sortOrder);
   },
 
   async saveDashboardWidgets(widgets: DashboardWidget[]): Promise<DashboardWidget[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<DashboardWidget[]>('cmd_save_dashboard_widgets', { widgets });
+    }
     const db = loadPreviewDb();
     db.dashboardWidgets = widgets.map((w, idx) => ({ ...w, sortOrder: (idx + 1) * 10 }));
     savePreviewDb(db);
     return db.dashboardWidgets;
   },
 
+  async getDashboardSummary(monthId: string): Promise<DashboardSummaryResponse> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<DashboardSummaryResponse>('cmd_get_dashboard_summary', { monthId });
+    }
+    const db = loadPreviewDb();
+    const workers = db.workersByMonth[monthId] ?? [];
+    const widgets = [...db.dashboardWidgets].sort((a, b) => a.sortOrder - b.sortOrder);
+    const kpis = widgets
+      .filter((w) => w.kind === 'kpi')
+      .map((w) => ({ widgetId: w.id, value: computePreviewMetric(w, workers) }));
+    const charts: DashboardChartData[] = widgets
+      .filter((w) => w.kind === 'chart')
+      .map((w) => {
+        const groupKey = w.groupBy ?? 'estamento';
+        const buckets = new Map<string, WorkerRecord[]>();
+        for (const worker of workers) {
+          const k = String(worker[groupKey] || 'Sin clasificar');
+          const arr = buckets.get(k) ?? [];
+          arr.push(worker);
+          buckets.set(k, arr);
+        }
+        const isMoney = w.metric === 'sum' || w.metric === 'avg';
+        return {
+          widgetId: w.id,
+          points: Array.from(buckets.entries()).map(([label, items]) => {
+            const raw = computePreviewMetric(w, items);
+            return {
+              label,
+              value: isMoney ? Number((raw / 100).toFixed(2)) : raw,
+              rawValue: raw,
+            };
+          }),
+        };
+      });
+    return { monthId, workerCount: workers.length, kpis, charts };
+  },
+
   // --- Comparativo ---
   async compareMonths(baseMonthId: string, targetMonthId: string): Promise<ComparisonReport> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ComparisonReport>('cmd_compare_months', {
+        baseMonthId,
+        targetMonthId,
+      });
+    }
     const db = loadPreviewDb();
     const baseWorkers = db.workersByMonth[baseMonthId] ?? [];
     const targetWorkers = db.workersByMonth[targetMonthId] ?? [];
 
     const estMap = new Map<string, ComparisonEstamentoRow>();
-    const baseByCi = new Map<string, WorkerRecord>();
-    const targetByCi = new Map<string, WorkerRecord>();
+    const baseByKey = new Map<string, WorkerRecord>();
+    const targetByKey = new Map<string, WorkerRecord>();
     let baseTotalCents = 0;
     let targetTotalCents = 0;
 
     for (const w of baseWorkers) {
       baseTotalCents += w.calculatedTotalCents;
-      baseByCi.set(w.ci, w);
+      baseByKey.set(`${w.ci}::${w.plaza}`, w);
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -465,7 +837,7 @@ export const dataAdapter = {
 
     for (const w of targetWorkers) {
       targetTotalCents += w.calculatedTotalCents;
-      targetByCi.set(w.ci, w);
+      targetByKey.set(`${w.ci}::${w.plaza}`, w);
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -487,16 +859,17 @@ export const dataAdapter = {
     }));
 
     const movements: ComparisonMovement[] = [];
-    for (const [ci, tw] of targetByCi.entries()) {
-      const bw = baseByCi.get(ci);
+    for (const [slotKey, tw] of targetByKey.entries()) {
+      const bw = baseByKey.get(slotKey);
       if (!bw) {
         movements.push({
-          id: `mov-alta-${ci}`,
-          ci,
+          id: `mov-alta-${slotKey}`,
+          ci: tw.ci,
+          plaza: tw.plaza,
           nombre: tw.nombre,
           estamento: tw.estamento,
           kind: 'alta',
-          detail: `Ingreso en ${tw.cargo}`,
+          detail: `Ingreso en ${tw.cargo} (${tw.plaza})`,
           baseTotalCents: 0,
           targetTotalCents: tw.calculatedTotalCents,
           deltaCents: tw.calculatedTotalCents,
@@ -507,8 +880,9 @@ export const dataAdapter = {
         bw.estamento !== tw.estamento
       ) {
         movements.push({
-          id: `mov-chg-${ci}`,
-          ci,
+          id: `mov-chg-${slotKey}`,
+          ci: tw.ci,
+          plaza: tw.plaza,
           nombre: tw.nombre,
           estamento: tw.estamento,
           kind: 'cambio',
@@ -520,15 +894,16 @@ export const dataAdapter = {
       }
     }
 
-    for (const [ci, bw] of baseByCi.entries()) {
-      if (!targetByCi.has(ci)) {
+    for (const [slotKey, bw] of baseByKey.entries()) {
+      if (!targetByKey.has(slotKey)) {
         movements.push({
-          id: `mov-baja-${ci}`,
-          ci,
+          id: `mov-baja-${slotKey}`,
+          ci: bw.ci,
+          plaza: bw.plaza,
           nombre: bw.nombre,
           estamento: bw.estamento,
           kind: 'baja',
-          detail: `Baja desde ${bw.cargo}`,
+          detail: `Baja desde ${bw.cargo} (${bw.plaza})`,
           baseTotalCents: bw.calculatedTotalCents,
           targetTotalCents: 0,
           deltaCents: -bw.calculatedTotalCents,
@@ -548,26 +923,101 @@ export const dataAdapter = {
     };
   },
 
-  // --- Exportación real .xlsx ---
-  async exportWorkbook(monthIds: string[] | 'template', filename: string): Promise<number> {
-    const db = loadPreviewDb();
-    if (monthIds === 'template') {
-      downloadRealXlsxWorkbook(filename, [], db.schema);
-      return 0;
+  // --- Excel real ---
+  async pickAndPreviewExcel(): Promise<{ filePath: string; sheets: ImportSheetPreview[] } | null> {
+    if (!IS_TAURI_RUNTIME) {
+      throw new Error('El selector de archivos Excel nativo está disponible en la aplicación Windows Tauri.');
     }
-    const sheets = monthIds
-      .map((id) => {
-        const month = db.months.find((m) => m.monthId === id);
-        if (!month) return null;
-        return { month, workers: db.workersByMonth[id] ?? [] };
-      })
-      .filter((x): x is { month: MonthRecord; workers: WorkerRecord[] } => x !== null);
-    downloadRealXlsxWorkbook(filename, sheets, db.schema);
-    return sheets.reduce((acc, s) => acc + s.workers.length, 0);
+    const chosen = await openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Libros de Excel', extensions: ['xlsx', 'xlsm', 'xls'] }],
+    });
+    if (!chosen || typeof chosen !== 'string') {
+      return null;
+    }
+    const rawSheets = await tauriInvoke<Array<Omit<ImportSheetPreview, 'selected' | 'yearOverride' | 'monthOverride' | 'replaceExisting' | 'columnOverrides'>>>(
+      'cmd_preview_excel',
+      { filePath: chosen }
+    );
+    const defaultYear = String(new Date().getFullYear());
+    const sheets: ImportSheetPreview[] = rawSheets.map((s) => {
+      const [detYear, detMonth] = (s.detectedPeriod ?? '').split('-');
+      return {
+        ...s,
+        selected: s.estimatedWorkers > 0,
+        yearOverride: detYear && /^\d{4}$/.test(detYear) ? detYear : defaultYear,
+        monthOverride: detMonth && /^\d{2}$/.test(detMonth) ? detMonth : '',
+        replaceExisting: false,
+        columnOverrides: {},
+      };
+    });
+    return { filePath: chosen, sheets };
   },
 
-  // --- Simulación de importación de hoja en vista previa ---
-  async applySimulatedExcelImport(period: string, label: string, workerCount: number): Promise<MonthRecord> {
+  async importExcel(filePath: string, mappings: ImportSheetMapping[]): Promise<ImportSummary[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ImportSummary[]>('cmd_import_excel', { filePath, mappings });
+    }
+    throw new Error('La importación Excel real con calamine se ejecuta en la aplicación Tauri.');
+  },
+
+  async exportWorkbook(
+    scope: ExportScope,
+    defaultFilename: string
+  ): Promise<{ cancelled: boolean; exportedCount: number; outputPath?: string }> {
+    if (IS_TAURI_RUNTIME) {
+      const outputPath = await saveDialog({
+        defaultPath: defaultFilename,
+        filters: [{ name: 'Libro Excel (.xlsx)', extensions: ['xlsx'] }],
+      });
+      if (!outputPath) {
+        return { cancelled: true, exportedCount: 0 };
+      }
+      const exportedCount = await tauriInvoke<number>('cmd_export_excel', {
+        outputPath,
+        scope,
+      });
+      return { cancelled: false, exportedCount, outputPath };
+    }
+
+    const db = loadPreviewDb();
+    if (scope.kind === 'clean_template') {
+      downloadRealXlsxWorkbook(defaultFilename, [], db.schema);
+      return { cancelled: false, exportedCount: 0 };
+    }
+    let selectedMonths: MonthRecord[] = [];
+    if (scope.kind === 'single_month') {
+      selectedMonths = db.months.filter((m) => m.monthId === scope.monthId);
+    } else if (scope.kind === 'range') {
+      selectedMonths = db.months
+        .filter((m) => m.period >= scope.fromPeriod && m.period <= scope.toPeriod)
+        .sort((a, b) => a.period.localeCompare(b.period));
+    } else if (scope.kind === 'full_year') {
+      const prefix = `${scope.year}-`;
+      selectedMonths = db.months
+        .filter((m) => m.period.startsWith(prefix))
+        .sort((a, b) => a.period.localeCompare(b.period));
+    }
+    const sheets = selectedMonths.map((month) => ({
+      month,
+      workers: db.workersByMonth[month.monthId] ?? [],
+    }));
+    downloadRealXlsxWorkbook(defaultFilename, sheets, db.schema);
+    return {
+      cancelled: false,
+      exportedCount: sheets.reduce((acc, s) => acc + s.workers.length, 0),
+    };
+  },
+
+  async applySimulatedExcelImport(
+    period: string,
+    label: string,
+    workerCount: number
+  ): Promise<MonthRecord> {
+    if (IS_TAURI_RUNTIME) {
+      throw new Error('La importación simulada está prohibida en Tauri; use importExcel.');
+    }
     const db = loadPreviewDb();
     db.backups.unshift(createMockBackup(`reimport-${period}`));
     const existing = db.months.find((m) => m.period === period);
@@ -601,10 +1051,16 @@ export const dataAdapter = {
   },
 
   async listBackups(): Promise<BackupInfo[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BackupInfo[]>('cmd_list_backups');
+    }
     return loadPreviewDb().backups;
   },
 
   async createVerifiedBackupNow(): Promise<BackupInfo> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<BackupInfo>('cmd_create_backup');
+    }
     const db = loadPreviewDb();
     const backup = createMockBackup('manual');
     db.backups.unshift(backup);

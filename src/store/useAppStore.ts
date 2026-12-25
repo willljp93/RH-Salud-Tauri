@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { AccentPreset, ThemeMode } from '../theme/fluentTheme';
-import type { UserAccount } from '../api/types';
+import type { SessionInfo, UserAccount } from '../api/types';
+
+export const IS_TAURI_WEBVIEW =
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export type NavRoute =
   | 'dashboard'
@@ -31,7 +34,10 @@ export interface BannerNotice {
 
 interface AppStoreState {
   sessionUser: UserAccount | null;
+  sessionToken: string | null;
+  sessionExpiresAt: string | null;
   setSessionUser: (user: UserAccount | null) => void;
+  setSession: (session: SessionInfo | null) => void;
 
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
@@ -71,11 +77,31 @@ const DEFAULT_TABLE_PREFS: TablePreferences = {
   cargoMode: 'column',
 };
 
+function makeBannerId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `bn-${crypto.randomUUID()}`;
+  }
+  return `bn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export const useAppStore = create<AppStoreState>()(
   persist(
     (set) => ({
       sessionUser: null,
-      setSessionUser: (user) => set({ sessionUser: user }),
+      sessionToken: null,
+      sessionExpiresAt: null,
+      setSessionUser: (user) =>
+        set((s) => ({
+          sessionUser: user,
+          sessionToken: user ? s.sessionToken : null,
+          sessionExpiresAt: user ? s.sessionExpiresAt : null,
+        })),
+      setSession: (session) =>
+        set({
+          sessionUser: session?.user ?? null,
+          sessionToken: session?.token ?? null,
+          sessionExpiresAt: session?.expiresAt ?? null,
+        }),
 
       themeMode: 'system',
       setThemeMode: (themeMode) => set({ themeMode }),
@@ -91,9 +117,9 @@ export const useAppStore = create<AppStoreState>()(
       sidebarCollapsed: false,
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
 
-      activeMonthId: 'm-2025-02',
+      activeMonthId: IS_TAURI_WEBVIEW ? '' : 'm-2025-02',
       setActiveMonthId: (activeMonthId) => set({ activeMonthId }),
-      dashboardMonthId: 'm-2025-02',
+      dashboardMonthId: IS_TAURI_WEBVIEW ? '' : 'm-2025-02',
       setDashboardMonthId: (dashboardMonthId) => set({ dashboardMonthId }),
 
       plantillaQuickFilter: null,
@@ -113,18 +139,20 @@ export const useAppStore = create<AppStoreState>()(
           },
         })),
 
-      banners: [
-        {
-          id: 'preview-mode-banner',
-          intent: 'info',
-          title: 'Entorno de vista previa web',
-          body: 'Los datos mostrados son 100% ficticios. En la aplicación Windows (Tauri 2), los registros residen en SQLite (%LOCALAPPDATA%) gestionados por el núcleo Rust.',
-        },
-      ],
+      banners: IS_TAURI_WEBVIEW
+        ? []
+        : [
+            {
+              id: 'preview-mode-banner',
+              intent: 'info',
+              title: 'Entorno de vista previa web',
+              body: 'Los datos mostrados son 100% ficticios. En la aplicación Windows (Tauri 2), los registros residen en SQLite (%LOCALAPPDATA%) gestionados por el núcleo Rust.',
+            },
+          ],
       dismissBanner: (id) => set((s) => ({ banners: s.banners.filter((b) => b.id !== id) })),
       pushBanner: (notice) =>
         set((s) => ({
-          banners: [{ ...notice, id: `bn-${Date.now()}` }, ...s.banners.slice(0, 3)],
+          banners: [{ ...notice, id: makeBannerId() }, ...s.banners.slice(0, 3)],
         })),
     }),
     {

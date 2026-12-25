@@ -1,11 +1,24 @@
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 use crate::error::{RhError, RhResult};
 use crate::models::{BackupInfo, ESTAMENTOS};
+
+const CORE_TABLES: &[&str] = &[
+    "users",
+    "months",
+    "workers",
+    "schema_columns",
+    "catalogs",
+    "salary_scales",
+    "audit_items",
+    "dashboard_widgets",
+];
 
 /// Ruta oficial en `%LOCALAPPDATA%\RH Salud Tauri\rh_salud.sqlite`.
 /// No migra desde `%APPDATA%`.
@@ -42,14 +55,24 @@ pub fn open_database(path: &Path) -> RhResult<Connection> {
     Ok(conn)
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> RhResult<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
 /// Migraciones aditivas y seguras: nunca borra datos del usuario.
 pub fn run_migrations(conn: &Connection) -> RhResult<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
             description TEXT NOT NULL,
             applied_at TEXT NOT NULL
-        );",
+         );",
     )?;
 
     let current: i64 = conn.query_row(
@@ -193,6 +216,141 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
         tx.commit()?;
     }
 
+    if current < 2 {
+        let needs_plaza = !has_column(conn, "workers", "plaza")?;
+        let needs_scale_eff = !has_column(conn, "salary_scales", "effective_from")?;
+        let needs_widget_fk = !has_column(conn, "dashboard_widgets", "filter_key")?;
+        let needs_widget_fv = !has_column(conn, "dashboard_widgets", "filter_value")?;
+
+        let tx = conn.unchecked_transaction()?;
+        if needs_plaza {
+            tx.execute(
+                "ALTER TABLE workers ADD COLUMN plaza TEXT NOT NULL DEFAULT 'Plantilla'",
+                [],
+            )?;
+            // Si existían registros previos con vínculo Pluriempleo compartiendo CI,
+            // se diferencian preservando todos los datos antes del índice compuesto.
+            let mut stmt = tx.prepare(
+                "SELECT id, month_id, ci, plaza, vinculo, row_order
+                 FROM workers ORDER BY month_id, row_order, id",
+            )?;
+            let existing = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut seen = HashSet::new();
+            for (id, month_id, ci, plaza, vinculo, row_order) in existing {
+                let mut candidate = plaza.trim().to_string();
+                if candidate.is_empty() {
+                    candidate = "Plantilla".to_string();
+                }
+                if !seen.insert((month_id.clone(), ci.clone(), candidate.clone())) {
+                    let base = if vinculo == "Pluriempleo" {
+                        "Pluriempleo"
+                    } else {
+                        "Plaza"
+                    };
+                    let mut suffix = row_order.max(2);
+                    loop {
+                        let next = format!("{base} #{suffix}");
+                        if seen.insert((month_id.clone(), ci.clone(), next.clone())) {
+                            candidate = next;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                    tx.execute(
+                        "UPDATE workers SET plaza = ?1 WHERE id = ?2",
+                        params![candidate, id],
+                    )?;
+                }
+            }
+        }
+
+        if needs_scale_eff {
+            tx.execute("ALTER TABLE salary_scales ADD COLUMN effective_from TEXT", [])?;
+        }
+        if needs_widget_fk {
+            tx.execute("ALTER TABLE dashboard_widgets ADD COLUMN filter_key TEXT", [])?;
+        }
+        if needs_widget_fv {
+            tx.execute(
+                "ALTER TABLE dashboard_widgets ADD COLUMN filter_value TEXT",
+                [],
+            )?;
+        }
+
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_month_ci_plaza
+             ON workers(month_id, ci, plaza);
+
+             CREATE INDEX IF NOT EXISTS idx_workers_month_estamento
+             ON workers(month_id, estamento);
+
+             CREATE TABLE IF NOT EXISTS sessions (
+                 token TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 expires_at TEXT NOT NULL,
+                 revoked_at TEXT,
+                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+             CREATE TABLE IF NOT EXISTS auth_audit_logs (
+                 id TEXT PRIMARY KEY,
+                 event_type TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 user_id TEXT,
+                 success INTEGER NOT NULL,
+                 detail TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_auth_audit_created
+             ON auth_audit_logs(created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS backups_log (
+                 id TEXT PRIMARY KEY,
+                 path TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 integrity_ok INTEGER NOT NULL,
+                 verified_tables TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL
+             );",
+        )?;
+
+        tx.execute(
+            "UPDATE schema_columns
+             SET unique_in_month = 0,
+                 note = 'Carnet de identidad (11 dígitos; combinable con plaza para pluriempleo)'
+             WHERE key = 'ci'",
+            [],
+        )?;
+
+        seed_v2_metadata(&tx)?;
+
+        let description = "Sesiones, auth audit, pluriempleo (month_id, ci, plaza) y backups v2";
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            params![2_i64, description, applied_at],
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
 
@@ -213,7 +371,168 @@ struct BaseColumnSeed<'a> {
     locked_base: i64,
 }
 
-/// Siembra únicamente metadatos estructurales (esquema fijo, catálogos base y escalas vacías/referencia).
+fn seed_v2_metadata(conn: &Connection) -> RhResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_columns (
+            key, label, field_type, note, sort_order, visible, sums_to_total,
+            excel_col, required, unique_in_month, catalog_key, width, exportable, locked_base
+        ) VALUES (
+            'plaza', 'Plaza', 'text',
+            'Identificador de plaza (permite pluriempleo con mismo CI)',
+            59, 1, 0, NULL, 1, 0, NULL, 135, 1, 1
+        )",
+        [],
+    )?;
+
+    // Escalas salariales de referencia estructural (grupos romanos editables por Admin;
+    // nunca incluye datos personales).
+    let scales = [
+        ("IV", 245_000, "Servicios básicos", 10),
+        ("VI", 281_000, "Operarios generales", 20),
+        ("VIII", 311_000, "Operarios calificados", 30),
+        ("X", 341_000, "Auxiliares y soporte", 40),
+        ("XI", 361_000, "Técnicos nivel medio", 50),
+        ("XII", 381_000, "Enfermería técnica / Admin", 60),
+        ("XIV", 421_000, "Tecnólogos de la salud", 70),
+        ("XV", 441_000, "Lic. Enfermería / Especialistas", 80),
+        ("XVII", 481_000, "Médicos / Estomatólogos", 90),
+        ("XIX", 531_000, "Especialistas II grado", 100),
+        ("XXI", 581_000, "Cuadros de dirección", 110),
+        ("XXV", 671_000, "Alta dirección hospitalaria", 120),
+    ];
+    for (grupo, cents, desc, ord) in scales {
+        conn.execute(
+            "INSERT OR IGNORE INTO salary_scales (
+                grupo, salario_escala_cents, description, sort_order
+             ) VALUES (?1, ?2, ?3, ?4)",
+            params![grupo, cents, desc, ord],
+        )?;
+    }
+
+    // Widgets iniciales de dashboard únicamente si la tabla está vacía.
+    let w_count: i64 = conn.query_row("SELECT COUNT(*) FROM dashboard_widgets", [], |r| r.get(0))?;
+    if w_count == 0 {
+        let widgets = [
+            (
+                "kpi-nomina",
+                "kpi",
+                "Nómina total",
+                "Fuente única SQL (incluye ocultas)",
+                "sum",
+                "total_calculado",
+                None::<&str>,
+                None::<&str>,
+                10_i64,
+                None::<&str>,
+                None::<&str>,
+            ),
+            (
+                "kpi-plazas",
+                "kpi",
+                "Trabajadores activos",
+                "Registros del periodo",
+                "count",
+                "ci",
+                None,
+                None,
+                20,
+                None,
+                None,
+            ),
+            (
+                "kpi-mision",
+                "kpi",
+                "En misión",
+                "Personal en colaboración externa",
+                "mision",
+                "vinculo",
+                None,
+                None,
+                30,
+                Some("vinculo"),
+                Some("Misión"),
+            ),
+            (
+                "kpi-pluri",
+                "kpi",
+                "Pluriempleo",
+                "Plazas secundarias activas",
+                "pluriempleo",
+                "vinculo",
+                None,
+                None,
+                40,
+                Some("vinculo"),
+                Some("Pluriempleo"),
+            ),
+            (
+                "kpi-vac",
+                "kpi",
+                "Plazas vacantes",
+                "Sin ocupación registrada",
+                "vacantes",
+                "plazaOcupada",
+                None,
+                None,
+                50,
+                None,
+                None,
+            ),
+            (
+                "chart-est",
+                "chart",
+                "Nómina por estamento",
+                "Distribución en CUP calculada",
+                "sum",
+                "total_calculado",
+                Some("estamento"),
+                Some("bar"),
+                60,
+                None,
+                None,
+            ),
+            (
+                "chart-vin",
+                "chart",
+                "Composición por vínculo",
+                "Cantidad de plazas",
+                "count",
+                "ci",
+                Some("vinculo"),
+                Some("pie"),
+                70,
+                None,
+                None,
+            ),
+            (
+                "chart-grp",
+                "chart",
+                "Masa salarial por grupo escala",
+                "Grupos romanos IV–XXV",
+                "sum",
+                "total_calculado",
+                Some("grupo"),
+                Some("line"),
+                80,
+                None,
+                None,
+            ),
+        ];
+        for (id, kind, title, sub, metric, col_key, grp, ctype, ord, fk, fv) in widgets {
+            conn.execute(
+                "INSERT INTO dashboard_widgets (
+                    id, kind, title, subtitle, metric, column_key,
+                    group_by, chart_type, sort_order, filter_key, filter_value
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, kind, title, sub, metric, col_key, grp, ctype, ord, fk, fv],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Siembra únicamente metadatos estructurales (esquema fijo y catálogos base).
 /// Nunca siembra trabajadores demo ni usuarios ni contraseñas prellenadas.
 fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     let base_cols = [
@@ -275,7 +594,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             sums_to_total: 0,
             excel_col: Some("D"),
             required: 1,
-            unique_in_month: 1,
+            unique_in_month: 0,
             catalog_key: None,
             width: 130,
             exportable: 1,
@@ -739,34 +1058,123 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     Ok(())
 }
 
-/// Crea un respaldo consistente mediante `VACUUM INTO`, ejecuta `PRAGMA integrity_check`
-/// y devuelve su hash SHA-256 verificado. Obligatorio antes de operaciones destructivas.
-pub fn create_verified_backup(conn: &Connection, db_path: &Path) -> RhResult<BackupInfo> {
-    let backup_dir = default_backup_dir(db_path);
-    fs::create_dir_all(&backup_dir)?;
-    let ts = Utc::now().format("%Y%m%d_%H%M%S");
-    let backup_path = backup_dir.join(format!("rh_salud_backup_{ts}.sqlite"));
-    let escaped = backup_path.to_string_lossy().replace('\'', "''");
-
-    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
-
-    let verify_conn = Connection::open(&backup_path)?;
-    let integrity: String = verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+/// Verifica una copia de respaldo comprobando `PRAGMA integrity_check`, existencia de tablas
+/// clave, coincidencia exacta de conteos respecto a la base origen y cálculo SHA-256.
+pub fn verify_backup_file(
+    source_conn: &Connection,
+    backup_path: &Path,
+) -> RhResult<(String, u64, String)> {
+    if !backup_path.exists() {
+        return Err(RhError::BackupFailed(
+            "El archivo de respaldo no fue creado en disco.".into(),
+        ));
+    }
+    let verify_conn = Connection::open(backup_path)
+        .map_err(|e| RhError::BackupFailed(format!("No se pudo abrir el respaldo: {e}")))?;
+    let integrity: String = verify_conn
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .map_err(|e| RhError::BackupFailed(format!("PRAGMA integrity_check falló: {e}")))?;
     if integrity.to_lowercase() != "ok" {
         let msg = format!("PRAGMA integrity_check devolvió: {integrity}");
         return Err(RhError::BackupFailed(msg));
     }
 
-    let bytes = fs::read(&backup_path)?;
+    let mut table_counts = Vec::new();
+    for table in CORE_TABLES {
+        let exists: i64 = verify_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            let msg = format!("Falta la tabla obligatoria '{table}' en el respaldo.");
+            return Err(RhError::BackupFailed(msg));
+        }
+
+        let src_count: i64 =
+            source_conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        let bak_count: i64 =
+            verify_conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        if src_count != bak_count {
+            let msg = format!(
+                "Conteo inconsistente en tabla '{table}': origen {src_count}, respaldo {bak_count}."
+            );
+            return Err(RhError::BackupFailed(msg));
+        }
+        table_counts.push(format!("{table}:{bak_count}"));
+    }
+
+    let bytes = fs::read(backup_path)?;
+    if bytes.is_empty() {
+        return Err(RhError::BackupFailed(
+            "El archivo de respaldo está vacío.".into(),
+        ));
+    }
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let sha256 = hex::encode(hasher.finalize());
+    let summary = format!("{} tablas ({})", CORE_TABLES.len(), table_counts.join(", "));
+    Ok((sha256, bytes.len() as u64, summary))
+}
+
+/// Crea un respaldo consistente mediante `VACUUM INTO`, verifica integridad + tablas + conteos
+/// y guarda el registro verificado en `backups_log`. Obligatorio antes de operaciones destructivas.
+pub fn create_verified_backup(conn: &Connection, db_path: &Path) -> RhResult<BackupInfo> {
+    let backup_dir = default_backup_dir(db_path);
+    fs::create_dir_all(&backup_dir)?;
+    let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+    let backup_path = backup_dir.join(format!("rh_salud_backup_{ts}.sqlite"));
+    let escaped = backup_path.to_string_lossy().replace('\'', "''");
+
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+
+    let (sha256, byte_len, verified_tables) = verify_backup_file(conn, &backup_path)?;
+    let id = Uuid::new_v4().to_string();
+    let created_at = Utc::now().to_rfc3339();
+    let path_str = backup_path.to_string_lossy().to_string();
+
+    conn.execute(
+        "INSERT INTO backups_log (
+            id, path, sha256, bytes, integrity_ok, verified_tables, created_at
+         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+        params![
+            id,
+            path_str,
+            sha256,
+            byte_len as i64,
+            verified_tables,
+            created_at
+        ],
+    )?;
 
     Ok(BackupInfo {
-        path: backup_path.to_string_lossy().to_string(),
+        id,
+        path: path_str,
         sha256,
-        bytes: bytes.len() as u64,
+        bytes: byte_len,
         integrity_ok: true,
-        created_at: Utc::now().to_rfc3339(),
+        verified_tables,
+        created_at,
     })
+}
+
+pub fn list_backups(conn: &Connection) -> RhResult<Vec<BackupInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, path, sha256, bytes, integrity_ok, verified_tables, created_at
+         FROM backups_log ORDER BY created_at DESC LIMIT 50",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(BackupInfo {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                sha256: r.get(2)?,
+                bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                integrity_ok: r.get::<_, i64>(4)? != 0,
+                verified_tables: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }

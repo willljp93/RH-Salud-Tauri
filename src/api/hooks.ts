@@ -1,24 +1,28 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { dataAdapter } from './adapter';
 import type {
+  AdminUserSaveInput,
   AuditStatus,
   CatalogItem,
   DashboardWidget,
   SalaryScale,
   SchemaColumn,
-  UserAccount,
+  WorkerQuery,
   WorkerRecord,
 } from './types';
 
 export const qk = {
   months: ['months'] as const,
   workers: (monthId: string) => ['workers', monthId] as const,
+  workersPage: (query: WorkerQuery) => ['workers', query.monthId, query] as const,
   schema: ['schema'] as const,
   catalogs: ['catalogs'] as const,
   scales: ['scales'] as const,
   audit: (monthId?: string) => ['audit', monthId ?? 'all'] as const,
   dashboard: ['dashboard-widgets'] as const,
+  dashboardSummary: (monthId: string) => ['dashboard-summary', monthId] as const,
   users: ['users'] as const,
+  authAudit: ['auth-audit'] as const,
   compare: (baseId: string, targetId: string) => ['compare', baseId, targetId] as const,
   backups: ['backups'] as const,
 };
@@ -32,6 +36,14 @@ export function useWorkersQuery(monthId: string) {
     queryKey: qk.workers(monthId),
     queryFn: () => dataAdapter.listWorkers(monthId),
     enabled: Boolean(monthId),
+  });
+}
+
+export function useWorkersPageQuery(query: WorkerQuery) {
+  return useQuery({
+    queryKey: qk.workersPage(query),
+    queryFn: () => dataAdapter.listWorkersPage(query),
+    enabled: Boolean(query.monthId),
   });
 }
 
@@ -58,8 +70,24 @@ export function useDashboardWidgetsQuery() {
   return useQuery({ queryKey: qk.dashboard, queryFn: () => dataAdapter.getDashboardWidgets() });
 }
 
+export function useDashboardSummaryQuery(monthId: string) {
+  return useQuery({
+    queryKey: qk.dashboardSummary(monthId),
+    queryFn: () => dataAdapter.getDashboardSummary(monthId),
+    enabled: Boolean(monthId),
+  });
+}
+
 export function useUsersQuery() {
   return useQuery({ queryKey: qk.users, queryFn: () => dataAdapter.getUsers() });
+}
+
+export function useAuthAuditQuery(enabled = true) {
+  return useQuery({
+    queryKey: qk.authAudit,
+    queryFn: () => dataAdapter.listAuthAudit(40),
+    enabled,
+  });
 }
 
 export function useComparisonQuery(baseMonthId: string, targetMonthId: string) {
@@ -79,7 +107,8 @@ export function useSaveWorkerMutation(monthId: string) {
   return useMutation({
     mutationFn: (worker: WorkerRecord) => dataAdapter.saveWorker(worker),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: qk.workers(monthId) });
+      qc.invalidateQueries({ queryKey: ['workers', monthId] });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
       qc.invalidateQueries({ queryKey: ['compare'] });
       qc.invalidateQueries({ queryKey: ['audit'] });
     },
@@ -91,7 +120,8 @@ export function useDeleteWorkersMutation(monthId: string) {
   return useMutation({
     mutationFn: (ids: string[]) => dataAdapter.deleteWorkers(monthId, ids),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: qk.workers(monthId) });
+      qc.invalidateQueries({ queryKey: ['workers', monthId] });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
       qc.invalidateQueries({ queryKey: ['audit'] });
       qc.invalidateQueries({ queryKey: ['compare'] });
     },
@@ -105,6 +135,7 @@ export function useSaveSchemaMutation() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: qk.schema });
       qc.invalidateQueries({ queryKey: ['workers'] });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
     },
   });
 }
@@ -133,6 +164,7 @@ export function useAuditActionMutation() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['audit'] });
       qc.invalidateQueries({ queryKey: ['workers'] });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
     },
   });
 }
@@ -141,14 +173,20 @@ export function useSaveDashboardMutation() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (widgets: DashboardWidget[]) => dataAdapter.saveDashboardWidgets(widgets),
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.dashboard }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: qk.dashboard });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+    },
   });
 }
 
 export function useSaveUserMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (user: UserAccount) => dataAdapter.saveUser(user),
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.users }),
+    mutationFn: (input: AdminUserSaveInput) => dataAdapter.saveUser(input),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: qk.users });
+      qc.invalidateQueries({ queryKey: qk.authAudit });
+    },
   });
 }

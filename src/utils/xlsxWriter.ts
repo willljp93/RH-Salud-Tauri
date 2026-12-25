@@ -165,6 +165,9 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
           // CI como texto para jamás perder ceros a la izquierda
           return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.ci)}</t></is></c>`;
         }
+        if (c.key === 'plaza') {
+          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.plaza)}</t></is></c>`;
+        }
         if (c.key === 'cargo') {
           return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.cargo)}</t></is></c>`;
         }

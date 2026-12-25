@@ -28,7 +28,7 @@ import { formatCubanCents, isValidCi11, normalizeCi11, parseCubanMoneyToCents } 
 const useStyles = makeStyles({
   gridIdentity: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
     gap: '10px',
     marginBottom: '14px',
   },
@@ -61,6 +61,7 @@ const workerSchema = z.object({
   ci: z
     .string()
     .refine((v) => isValidCi11(v), 'El CI debe contener exactamente 11 dígitos.'),
+  plaza: z.string().trim().min(1, 'Indique la plaza (ej. Plantilla o Pluriempleo).'),
   categoria: z.string().min(1, 'Seleccione categoría.'),
   grupo: z.string().min(1, 'Seleccione grupo.'),
   estamento: z.string().min(1, 'Seleccione estamento.'),
@@ -125,6 +126,7 @@ export function WorkerModal({
     defaultValues: {
       nombre: '',
       ci: '',
+      plaza: 'Plantilla',
       categoria: '',
       grupo: '',
       estamento: '',
@@ -143,6 +145,7 @@ export function WorkerModal({
       reset({
         nombre: initialWorker.nombre,
         ci: initialWorker.ci,
+        plaza: initialWorker.plaza || (initialWorker.vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla'),
         categoria: initialWorker.categoria,
         grupo: initialWorker.grupo,
         estamento: initialWorker.estamento,
@@ -153,7 +156,10 @@ export function WorkerModal({
       });
       const initialMoney: Record<string, string> = {};
       for (const col of moneyColumns) {
-        const cents = typeof initialWorker.fields[col.key] === 'number' ? (initialWorker.fields[col.key] as number) : 0;
+        const cents =
+          typeof initialWorker.fields[col.key] === 'number'
+            ? (initialWorker.fields[col.key] as number)
+            : 0;
         initialMoney[col.key] = cents === 0 ? '' : formatCubanCents(cents);
       }
       setMoneyInputs(initialMoney);
@@ -161,6 +167,7 @@ export function WorkerModal({
       reset({
         nombre: '',
         ci: '',
+        plaza: 'Plantilla',
         categoria: '',
         grupo: '',
         estamento: '',
@@ -204,9 +211,19 @@ export function WorkerModal({
   const onSubmit = async (vals: WorkerFormValues) => {
     setFormError(null);
     const cleanCi = normalizeCi11(vals.ci);
-    const dup = existingWorkers.find((w) => w.ci === cleanCi && w.id !== initialWorker?.id);
+    const cleanPlaza = vals.plaza.trim();
+
+    // Pluriempleo: el mismo CI puede existir en plazas distintas, pero nunca duplicado en la misma plaza.
+    const dup = existingWorkers.find(
+      (w) =>
+        w.ci === cleanCi &&
+        (w.plaza || 'Plantilla').trim().toLowerCase() === cleanPlaza.toLowerCase() &&
+        w.id !== initialWorker?.id
+    );
     if (dup) {
-      setFormError(`Ya existe un trabajador con CI ${cleanCi} en este mes (${dup.nombre}).`);
+      setFormError(
+        `Ya existe el CI ${cleanCi} en la plaza "${cleanPlaza}" (${dup.nombre}). Para pluriempleo cambie el nombre de plaza (ej. "Pluriempleo Guardia").`
+      );
       return;
     }
 
@@ -231,7 +248,9 @@ export function WorkerModal({
 
     if (Object.keys(nextMoneyErrors).length > 0) {
       setMoneyErrors(nextMoneyErrors);
-      setFormError('Corrija los importes inválidos antes de guardar (formato cubano: ej. 4.500 o 4.500,50).');
+      setFormError(
+        'Corrija los importes inválidos antes de guardar (formato cubano: ej. 4.500 o 4.500,50).'
+      );
       return;
     }
 
@@ -243,6 +262,7 @@ export function WorkerModal({
         rowOrder: initialWorker?.rowOrder ?? existingWorkers.length + 1,
         nombre: vals.nombre.trim(),
         ci: cleanCi,
+        plaza: cleanPlaza,
         categoria: vals.categoria,
         grupo: vals.grupo,
         estamento: vals.estamento,
@@ -304,17 +324,19 @@ export function WorkerModal({
                           </Option>
                         ))}
                       </Combobox>
-                      {isAdmin && field.value.trim().length > 2 && !cargoOpts.some((c) => c.label === field.value.trim()) && (
-                        <Button
-                          size="small"
-                          appearance="subtle"
-                          icon={<AddRegular />}
-                          onClick={() => onCreateCatalogOption('cargos', field.value.trim())}
-                          style={{ marginTop: '4px', width: 'fit-content' }}
-                        >
-                          Agregar "{field.value.trim()}" al catálogo
-                        </Button>
-                      )}
+                      {isAdmin &&
+                        field.value.trim().length > 2 &&
+                        !cargoOpts.some((c) => c.label === field.value.trim()) && (
+                          <Button
+                            size="small"
+                            appearance="subtle"
+                            icon={<AddRegular />}
+                            onClick={() => onCreateCatalogOption('cargos', field.value.trim())}
+                            style={{ marginTop: '4px', width: 'fit-content' }}
+                          >
+                            Agregar "{field.value.trim()}" al catálogo
+                          </Button>
+                        )}
                     </Field>
                   )}
                 />
@@ -331,6 +353,18 @@ export function WorkerModal({
                         maxLength={11}
                         placeholder="00120545678"
                         className="mono-num"
+                      />
+                    </Field>
+                  )}
+                />
+                <Controller
+                  name="plaza"
+                  control={control}
+                  render={({ field }) => (
+                    <Field label="Plaza / Contrato *" validationMessage={errors.plaza?.message}>
+                      <Input
+                        {...field}
+                        placeholder="Plantilla o Pluriempleo"
                       />
                     </Field>
                   )}
@@ -413,6 +447,14 @@ export function WorkerModal({
                           if (d.optionValue) {
                             field.onChange(d.optionValue);
                             if (d.optionValue === 'Misión') setValue('enMision', true);
+                            if (d.optionValue === 'Pluriempleo' && watch('plaza') === 'Plantilla') {
+                              setValue('plaza', 'Pluriempleo');
+                            } else if (
+                              d.optionValue === 'Plantilla' &&
+                              watch('plaza') === 'Pluriempleo'
+                            ) {
+                              setValue('plaza', 'Plantilla');
+                            }
                           }
                         }}
                       >
@@ -473,7 +515,11 @@ export function WorkerModal({
                       }}
                       placeholder="0,00"
                       className="mono-num"
-                      contentAfter={<span style={{ fontSize: '11px', color: tokens.colorNeutralForeground3 }}>CUP</span>}
+                      contentAfter={
+                        <span style={{ fontSize: '11px', color: tokens.colorNeutralForeground3 }}>
+                          CUP
+                        </span>
+                      }
                     />
                   </Field>
                 ))}
@@ -483,7 +529,12 @@ export function WorkerModal({
                 <Text size={300} weight="semibold">
                   Total calculado en vivo (incluye columnas ocultas que suman)
                 </Text>
-                <Text size={500} weight="semibold" className="mono-num" style={{ color: tokens.colorBrandForeground1 }}>
+                <Text
+                  size={500}
+                  weight="semibold"
+                  className="mono-num"
+                  style={{ color: tokens.colorBrandForeground1 }}
+                >
                   {formatCubanCents(liveTotalCents, true)}
                 </Text>
               </div>

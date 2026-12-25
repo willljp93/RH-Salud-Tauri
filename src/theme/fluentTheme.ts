@@ -110,27 +110,86 @@ const BRAND_RAMP_MAP: Record<Exclude<AccentPreset, 'system'>, BrandVariants> = {
   },
 };
 
-function detectSystemAccentBrand(): BrandVariants {
-  // En Windows 11/Chromium el acento del sistema puede consultarse con AccentColor
-  // y si no está disponible se utiliza el azul-petróleo institucional de salud.
+const FALLBACK_SYSTEM_BRAND: BrandVariants = {
+  10: '#031d26',
+  20: '#063140',
+  30: '#094356',
+  40: '#0c546a',
+  50: '#0e647d',
+  60: '#0e7490',
+  70: '#1687a4',
+  80: '#229bb8',
+  90: '#39afc9',
+  100: '#56c2d9',
+  110: '#78d3e6',
+  120: '#9de1ef',
+  130: '#c1edf6',
+  140: '#ddf6fb',
+  150: '#eefbfd',
+  160: '#f6fdfe',
+};
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return `#${[clamp(r), clamp(g), clamp(b)]
+    .map((v) => v.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+function mixHex(r: number, g: number, b: number, target: number, factor: number): string {
+  return rgbToHex(
+    r + (target - r) * factor,
+    g + (target - g) * factor,
+    b + (target - b) * factor
+  );
+}
+
+function buildRampFromRgb(r: number, g: number, b: number): BrandVariants {
   return {
-    10: '#031d26',
-    20: '#063140',
-    30: '#094356',
-    40: '#0c546a',
-    50: '#0e647d',
-    60: '#0e7490',
-    70: '#1687a4',
-    80: '#229bb8',
-    90: '#39afc9',
-    100: '#56c2d9',
-    110: '#78d3e6',
-    120: '#9de1ef',
-    130: '#c1edf6',
-    140: '#ddf6fb',
-    150: '#eefbfd',
-    160: '#f6fdfe',
+    10: mixHex(r, g, b, 0, 0.78),
+    20: mixHex(r, g, b, 0, 0.64),
+    30: mixHex(r, g, b, 0, 0.48),
+    40: mixHex(r, g, b, 0, 0.34),
+    50: mixHex(r, g, b, 0, 0.18),
+    60: rgbToHex(r, g, b),
+    70: mixHex(r, g, b, 255, 0.12),
+    80: mixHex(r, g, b, 255, 0.24),
+    90: mixHex(r, g, b, 255, 0.36),
+    100: mixHex(r, g, b, 255, 0.48),
+    110: mixHex(r, g, b, 255, 0.6),
+    120: mixHex(r, g, b, 255, 0.72),
+    130: mixHex(r, g, b, 255, 0.82),
+    140: mixHex(r, g, b, 255, 0.89),
+    150: mixHex(r, g, b, 255, 0.94),
+    160: mixHex(r, g, b, 255, 0.97),
   };
+}
+
+function detectSystemAccentBrand(): BrandVariants {
+  if (typeof document === 'undefined' || !document.body) {
+    return FALLBACK_SYSTEM_BRAND;
+  }
+  try {
+    const probe = document.createElement('span');
+    probe.style.color = 'AccentColor';
+    probe.style.display = 'none';
+    document.body.appendChild(probe);
+    const computed = window.getComputedStyle(probe).color;
+    probe.remove();
+
+    const m = computed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (!m) return FALLBACK_SYSTEM_BRAND;
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    // Ignorar negro/blanco puros si el motor web no expone acento real
+    if ((r === 0 && g === 0 && b === 0) || (r === 255 && g === 255 && b === 255)) {
+      return FALLBACK_SYSTEM_BRAND;
+    }
+    return buildRampFromRgb(r, g, b);
+  } catch {
+    return FALLBACK_SYSTEM_BRAND;
+  }
 }
 
 export function buildFluentTheme(mode: 'light' | 'dark', accent: AccentPreset): Theme {
@@ -146,8 +205,9 @@ export function buildFluentTheme(mode: 'light' | 'dark', accent: AccentPreset): 
   };
 }
 
-export function resolveEffectiveMode(mode: ThemeMode): 'light' | 'dark' {
+export function resolveEffectiveMode(mode: ThemeMode, prefersDark?: boolean): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') return mode;
+  if (typeof prefersDark === 'boolean') return prefersDark ? 'dark' : 'light';
   if (typeof window !== 'undefined' && window.matchMedia) {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }

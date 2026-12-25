@@ -1,37 +1,61 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use rh_core::audit::save_audit_items;
+use rh_core::audit::{list_audit_items, update_audit_status};
 use rh_core::auth::{
-    bootstrap_admin, change_password_with_recovery, login, needs_first_run_setup, require_admin,
-    require_can_export, reset_password_with_recovery_code,
+    admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin,
+    change_password, list_auth_audit_logs, list_users, login_session, logout_session,
+    needs_first_run_setup, require_admin, reset_password_with_recovery_code, validate_session,
 };
-use rh_core::db::{create_verified_backup, default_db_path, open_database};
-use rh_core::error::ErrorPayload;
-use rh_core::excel::{export_months_to_xlsx, preview_xlsx, read_sheet_for_import};
+use rh_core::db::{create_verified_backup, default_db_path, list_backups, open_database};
+use rh_core::error::{ErrorPayload, RhError};
+use rh_core::excel::{export_workbook_from_db, import_sheets_from_xlsx, preview_xlsx};
 use rh_core::models::{
-    BackupInfo, ImportSheetMapping, ImportSummary, MonthRecord, SheetPreview, UserAccount,
+    AdminUserSaveInput, AdminUserSaveResult, AuditItem, AuditStatus, AuthAuditEntry, BackupInfo,
+    BootstrapResult, CatalogItem, ComparisonReport, DashboardSummaryResponse, DashboardWidget,
+    ExportScope, ImportSheetMapping, ImportSummary, MonthRecord, PasswordResetResult, SalaryScale,
+    SchemaColumn, SessionInfo, SheetPreview, UserAccount, WorkerPageResult, WorkerQuery,
     WorkerRecord,
 };
 use rh_core::service::{
-    apply_salary_scales_to_open_months, copy_month, create_empty_month, ensure_danger_confirmation,
+    apply_salary_scales_to_open_months, clear_month_with_backup, compare_months_from_db,
+    compute_dashboard_summary, copy_month, create_empty_month, delete_catalog_item,
+    delete_month_with_backup, delete_schema_column, delete_workers, get_catalogs,
+    get_dashboard_widgets, get_salary_scales, get_schema, list_months, list_workers_paginated,
+    reset_database_with_backup, save_catalog_item, save_dashboard_widgets, save_salary_scale,
+    save_schema_column, save_worker, set_month_closed,
 };
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use tauri::State;
 
 pub struct AppState {
     pub db_path: PathBuf,
     pub conn: Mutex<Connection>,
-    pub current_user: Mutex<Option<UserAccount>>,
+    pub active_token: Mutex<Option<String>>,
 }
 
-fn map_err(err: rh_core::error::RhError) -> ErrorPayload {
+fn map_err(err: RhError) -> ErrorPayload {
     err.into()
 }
 
-fn require_session(state: &State<'_, AppState>) -> Result<UserAccount, ErrorPayload> {
+fn lock_conn<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, Connection>, ErrorPayload> {
+    state.conn.lock().map_err(|_| ErrorPayload {
+        code: "LOCK_ERROR",
+        message: "Error interno de bloqueo en SQLite.".into(),
+    })
+}
+
+fn resolve_token(
+    state: &State<'_, AppState>,
+    token: Option<String>,
+) -> Result<String, ErrorPayload> {
+    if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
+        return Ok(t);
+    }
     state
-        .current_user
+        .active_token
         .lock()
         .map_err(|_| ErrorPayload {
             code: "LOCK_ERROR",
@@ -42,6 +66,15 @@ fn require_session(state: &State<'_, AppState>) -> Result<UserAccount, ErrorPayl
             code: "UNAUTHORIZED",
             message: "Debe iniciar sesión primero.".into(),
         })
+}
+
+fn require_session(
+    state: &State<'_, AppState>,
+    conn: &Connection,
+    token: Option<String>,
+) -> Result<UserAccount, ErrorPayload> {
+    let tok = resolve_token(state, token)?;
+    validate_session(conn, &tok).map_err(map_err)
 }
 
 #[tauri::command]
@@ -56,10 +89,7 @@ fn get_app_info() -> serde_json::Value {
 
 #[tauri::command]
 fn check_first_run(state: State<'_, AppState>) -> Result<bool, ErrorPayload> {
-    let conn = state.conn.lock().map_err(|_| ErrorPayload {
-        code: "LOCK_ERROR",
-        message: "Error de bloqueo de base de datos.".into(),
-    })?;
+    let conn = lock_conn(&state)?;
     needs_first_run_setup(&conn).map_err(map_err)
 }
 
@@ -69,14 +99,14 @@ fn cmd_bootstrap_admin(
     username: String,
     display_name: String,
     password: String,
-) -> Result<UserAccount, ErrorPayload> {
-    let conn = state.conn.lock().map_err(|_| ErrorPayload {
-        code: "LOCK_ERROR",
-        message: "Error de bloqueo.".into(),
-    })?;
-    let user = bootstrap_admin(&conn, &username, &display_name, &password).map_err(map_err)?;
-    *state.current_user.lock().unwrap() = Some(user.clone());
-    Ok(user)
+) -> Result<BootstrapResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let res = bootstrap_admin(&conn, &username, &display_name, &password)
+        .map_err(map_err)?;
+    if let Ok(mut guard) = state.active_token.lock() {
+        *guard = Some(res.session.token.clone());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -84,35 +114,46 @@ fn cmd_login(
     state: State<'_, AppState>,
     username: String,
     password: String,
-) -> Result<UserAccount, ErrorPayload> {
-    let conn = state.conn.lock().map_err(|_| ErrorPayload {
-        code: "LOCK_ERROR",
-        message: "Error de bloqueo.".into(),
-    })?;
-    let user = login(&conn, &username, &password).map_err(map_err)?;
-    *state.current_user.lock().unwrap() = Some(user.clone());
-    Ok(user)
+) -> Result<SessionInfo, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let session = login_session(&conn, &username, &password).map_err(map_err)?;
+    if let Ok(mut guard) = state.active_token.lock() {
+        *guard = Some(session.token.clone());
+    }
+    Ok(session)
 }
 
 #[tauri::command]
-fn cmd_logout(state: State<'_, AppState>) {
-    if let Ok(mut guard) = state.current_user.lock() {
+fn cmd_validate_session(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<UserAccount, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    require_session(&state, &conn, token)
+}
+
+#[tauri::command]
+fn cmd_logout(state: State<'_, AppState>, token: Option<String>) -> Result<(), ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    if let Ok(tok) = resolve_token(&state, token) {
+        logout_session(&conn, &tok).map_err(map_err)?;
+    }
+    if let Ok(mut guard) = state.active_token.lock() {
         *guard = None;
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn cmd_change_password_first_use(
+fn cmd_change_password(
     state: State<'_, AppState>,
+    current_password: String,
     new_password: String,
-) -> Result<String, ErrorPayload> {
-    let user = require_session(&state)?;
-    let conn = state.conn.lock().unwrap();
-    let code = change_password_with_recovery(&conn, &user.id, &new_password).map_err(map_err)?;
-    let mut updated = user;
-    updated.must_change_password = false;
-    *state.current_user.lock().unwrap() = Some(updated);
-    Ok(code)
+    token: Option<String>,
+) -> Result<PasswordResetResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let tok = resolve_token(&state, token)?;
+    change_password(&conn, &tok, &current_password, &new_password).map_err(map_err)
 }
 
 #[tauri::command]
@@ -121,35 +162,76 @@ fn cmd_recover_password(
     username: String,
     recovery_code: String,
     new_password: String,
-) -> Result<(), ErrorPayload> {
-    let conn = state.conn.lock().unwrap();
+) -> Result<PasswordResetResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
     reset_password_with_recovery_code(&conn, &username, &recovery_code, &new_password)
         .map_err(map_err)
 }
 
 #[tauri::command]
-fn cmd_list_months(state: State<'_, AppState>) -> Result<Vec<MonthRecord>, ErrorPayload> {
-    let _user = require_session(&state)?;
-    let conn = state.conn.lock().unwrap();
-    let mut stmt = conn
-        .prepare("SELECT month_id, period, label, closed, source_note, created_at, updated_at FROM months ORDER BY period DESC")
-        .map_err(|e| map_err(e.into()))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(MonthRecord {
-                month_id: r.get(0)?,
-                period: r.get(1)?,
-                label: r.get(2)?,
-                closed: r.get::<_, i64>(3)? != 0,
-                source_note: r.get(4)?,
-                created_at: r.get(5)?,
-                updated_at: r.get(6)?,
-            })
-        })
-        .map_err(|e| map_err(e.into()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| map_err(e.into()))?;
-    Ok(rows)
+fn cmd_list_users(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<UserAccount>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    list_users(&conn, &actor).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_user(
+    state: State<'_, AppState>,
+    input: AdminUserSaveInput,
+    token: Option<String>,
+) -> Result<AdminUserSaveResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    admin_save_user(&conn, &actor, input).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_admin_reset_user_password(
+    state: State<'_, AppState>,
+    user_id: String,
+    custom_temp_password: Option<String>,
+    token: Option<String>,
+) -> Result<AdminUserSaveResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_user(
+    state: State<'_, AppState>,
+    user_id: String,
+    token: Option<String>,
+) -> Result<Vec<UserAccount>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    admin_delete_user(&conn, &actor, &user_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_auth_audit(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    token: Option<String>,
+) -> Result<Vec<AuthAuditEntry>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    list_auth_audit_logs(&conn, &actor, limit.unwrap_or(50)).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_months(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<MonthRecord>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    list_months(&conn).map_err(map_err)
 }
 
 #[tauri::command]
@@ -157,10 +239,11 @@ fn cmd_create_month(
     state: State<'_, AppState>,
     period: String,
     label: String,
+    token: Option<String>,
 ) -> Result<MonthRecord, ErrorPayload> {
-    let user = require_session(&state)?;
-    let conn = state.conn.lock().unwrap();
-    create_empty_month(&conn, &user, &period, &label).map_err(map_err)
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    create_empty_month(&conn, &actor, &period, &label).map_err(map_err)
 }
 
 #[tauri::command]
@@ -169,12 +252,13 @@ fn cmd_copy_month(
     source_month_id: String,
     target_period: String,
     target_label: String,
+    token: Option<String>,
 ) -> Result<MonthRecord, ErrorPayload> {
-    let user = require_session(&state)?;
-    let mut conn = state.conn.lock().unwrap();
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
     copy_month(
         &mut conn,
-        &user,
+        &actor,
         &source_month_id,
         &target_period,
         &target_label,
@@ -183,10 +267,270 @@ fn cmd_copy_month(
 }
 
 #[tauri::command]
-fn cmd_create_backup(state: State<'_, AppState>) -> Result<BackupInfo, ErrorPayload> {
-    let user = require_session(&state)?;
-    require_admin(&user).map_err(map_err)?;
-    let conn = state.conn.lock().unwrap();
+fn cmd_set_month_closed(
+    state: State<'_, AppState>,
+    month_id: String,
+    closed: bool,
+    token: Option<String>,
+) -> Result<Vec<MonthRecord>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    set_month_closed(&conn, &actor, &month_id, closed).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_month(
+    state: State<'_, AppState>,
+    month_id: String,
+    typed_confirmation: Option<String>,
+    token: Option<String>,
+) -> Result<BackupInfo, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    delete_month_with_backup(
+        &mut conn,
+        &state.db_path,
+        &actor,
+        &month_id,
+        typed_confirmation.as_deref(),
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_clear_month(
+    state: State<'_, AppState>,
+    month_id: String,
+    typed_confirmation: String,
+    token: Option<String>,
+) -> Result<BackupInfo, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    clear_month_with_backup(
+        &mut conn,
+        &state.db_path,
+        &actor,
+        &month_id,
+        &typed_confirmation,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_workers(
+    state: State<'_, AppState>,
+    query: WorkerQuery,
+    token: Option<String>,
+) -> Result<WorkerPageResult, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    list_workers_paginated(&conn, query).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_worker(
+    state: State<'_, AppState>,
+    worker: WorkerRecord,
+    token: Option<String>,
+) -> Result<WorkerRecord, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_worker(&mut conn, &actor, worker).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_workers(
+    state: State<'_, AppState>,
+    month_id: String,
+    ids: Vec<String>,
+    token: Option<String>,
+) -> Result<usize, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    delete_workers(&mut conn, &actor, &month_id, &ids).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_schema(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<SchemaColumn>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    get_schema(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_schema_column(
+    state: State<'_, AppState>,
+    col: SchemaColumn,
+    token: Option<String>,
+) -> Result<Vec<SchemaColumn>, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_schema_column(&mut conn, &actor, col).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_schema_column(
+    state: State<'_, AppState>,
+    key: String,
+    token: Option<String>,
+) -> Result<Vec<SchemaColumn>, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    delete_schema_column(&mut conn, &actor, &key).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_catalogs(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<CatalogItem>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    get_catalogs(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_catalog_item(
+    state: State<'_, AppState>,
+    item: CatalogItem,
+    token: Option<String>,
+) -> Result<Vec<CatalogItem>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_catalog_item(&conn, &actor, item).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_catalog_item(
+    state: State<'_, AppState>,
+    id: String,
+    token: Option<String>,
+) -> Result<Vec<CatalogItem>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    delete_catalog_item(&conn, &actor, &id).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_salary_scales(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<SalaryScale>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    get_salary_scales(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_salary_scale(
+    state: State<'_, AppState>,
+    scale: SalaryScale,
+    token: Option<String>,
+) -> Result<Vec<SalaryScale>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_salary_scale(&conn, &actor, scale).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_recalculate_open_scales(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<usize, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    apply_salary_scales_to_open_months(&mut conn, &actor).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_audit_items(
+    state: State<'_, AppState>,
+    month_id: Option<String>,
+    token: Option<String>,
+) -> Result<Vec<AuditItem>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    list_audit_items(&conn, month_id.as_deref()).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_update_audit_status(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    status: AuditStatus,
+    token: Option<String>,
+) -> Result<Vec<AuditItem>, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    update_audit_status(&mut conn, &actor, &ids, status).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_dashboard_widgets(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<DashboardWidget>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    get_dashboard_widgets(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_dashboard_widgets(
+    state: State<'_, AppState>,
+    widgets: Vec<DashboardWidget>,
+    token: Option<String>,
+) -> Result<Vec<DashboardWidget>, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_dashboard_widgets(&mut conn, &actor, widgets).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_dashboard_summary(
+    state: State<'_, AppState>,
+    month_id: String,
+    token: Option<String>,
+) -> Result<DashboardSummaryResponse, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    compute_dashboard_summary(&conn, &month_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_compare_months(
+    state: State<'_, AppState>,
+    base_month_id: String,
+    target_month_id: String,
+    token: Option<String>,
+) -> Result<ComparisonReport, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    compare_months_from_db(&conn, &base_month_id, &target_month_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_backups(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<Vec<BackupInfo>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    require_admin(&actor).map_err(map_err)?;
+    list_backups(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_create_backup(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<BackupInfo, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    require_admin(&actor).map_err(map_err)?;
     create_verified_backup(&conn, &state.db_path).map_err(map_err)
 }
 
@@ -194,9 +538,11 @@ fn cmd_create_backup(state: State<'_, AppState>) -> Result<BackupInfo, ErrorPayl
 fn cmd_preview_excel(
     state: State<'_, AppState>,
     file_path: String,
+    token: Option<String>,
 ) -> Result<Vec<SheetPreview>, ErrorPayload> {
-    let user = require_session(&state)?;
-    require_admin(&user).map_err(map_err)?;
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    require_admin(&actor).map_err(map_err)?;
     preview_xlsx(&PathBuf::from(file_path)).map_err(map_err)
 }
 
@@ -205,116 +551,42 @@ fn cmd_import_excel(
     state: State<'_, AppState>,
     file_path: String,
     mappings: Vec<ImportSheetMapping>,
+    token: Option<String>,
 ) -> Result<Vec<ImportSummary>, ErrorPayload> {
-    let user = require_session(&state)?;
-    require_admin(&user).map_err(map_err)?;
-
-    let mut conn = state.conn.lock().unwrap();
-    let backup = create_verified_backup(&conn, &state.db_path).map_err(map_err)?;
-    let excel_path = PathBuf::from(&file_path);
-
-    let mut summaries = Vec::new();
-    for map in mappings.into_iter().filter(|m| m.selected) {
-        let month_id = format!("m-{}", uuid::Uuid::new_v4());
-        let parsed =
-            read_sheet_for_import(&excel_path, &map.sheet_name, &month_id).map_err(map_err)?;
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let tx = conn.transaction().map_err(|e| map_err(e.into()))?;
-        if map.replace_existing {
-            tx.execute(
-                "DELETE FROM months WHERE period = ?1",
-                params![map.target_period],
-            )
-            .map_err(|e| map_err(e.into()))?;
-        }
-        tx.execute(
-            "INSERT INTO months (month_id, period, label, closed, source_note, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5)",
-            params![
-                month_id,
-                map.target_period,
-                map.sheet_name,
-                format!("Importado desde Excel ({})", map.sheet_name),
-                now
-            ],
-        )
-        .map_err(|e| map_err(e.into()))?;
-
-        for w in &parsed.workers {
-            tx.execute(
-                "INSERT INTO workers (
-                    id, month_id, row_order, estamento, nombre, categoria, grupo, ci, cargo,
-                    vinculo, plaza_ocupada, en_mision, excel_total_cents, fields_json,
-                    calculated_total_cents, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    w.id,
-                    month_id,
-                    w.row_order,
-                    w.estamento,
-                    w.nombre,
-                    w.categoria,
-                    w.grupo,
-                    w.ci,
-                    w.cargo,
-                    w.vinculo,
-                    w.plaza_ocupada as i64,
-                    w.en_mision as i64,
-                    w.excel_total_cents.map(|m| m.0),
-                    serde_json::to_string(&w.fields).unwrap_or_else(|_| "{}".into()),
-                    w.calculated_total_cents.0,
-                    now
-                ],
-            )
-            .map_err(|e| map_err(e.into()))?;
-        }
-        save_audit_items(&tx, &parsed.audit_items).map_err(map_err)?;
-        tx.commit().map_err(|e| map_err(e.into()))?;
-
-        summaries.push(ImportSummary {
-            month_id,
-            period: map.target_period,
-            imported_workers: parsed.workers.len(),
-            separators_skipped: parsed.separators_skipped,
-            audit_items_created: parsed.audit_items.len(),
-            backup_path: Some(backup.path.clone()),
-        });
-    }
-
-    Ok(summaries)
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    import_sheets_from_xlsx(
+        &mut conn,
+        &state.db_path,
+        &actor,
+        &PathBuf::from(file_path),
+        mappings,
+    )
+    .map_err(map_err)
 }
 
 #[tauri::command]
 fn cmd_export_excel(
     state: State<'_, AppState>,
     output_path: String,
-    sheets: Vec<(MonthRecord, Vec<WorkerRecord>)>,
-) -> Result<(), ErrorPayload> {
-    let user = require_session(&state)?;
-    require_can_export(&user).map_err(map_err)?;
-    export_months_to_xlsx(&PathBuf::from(output_path), &sheets).map_err(map_err)
-}
-
-#[tauri::command]
-fn cmd_recalculate_open_scales(state: State<'_, AppState>) -> Result<usize, ErrorPayload> {
-    let user = require_session(&state)?;
-    let mut conn = state.conn.lock().unwrap();
-    apply_salary_scales_to_open_months(&mut conn, &user).map_err(map_err)
+    scope: ExportScope,
+    token: Option<String>,
+) -> Result<usize, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    export_workbook_from_db(&conn, &actor, &PathBuf::from(output_path), scope).map_err(map_err)
 }
 
 #[tauri::command]
 fn cmd_danger_reset_database(
     state: State<'_, AppState>,
     typed_confirmation: String,
+    token: Option<String>,
 ) -> Result<BackupInfo, ErrorPayload> {
-    let user = require_session(&state)?;
-    ensure_danger_confirmation(&user, "RESTABLECER BASE", &typed_confirmation).map_err(map_err)?;
-    let conn = state.conn.lock().unwrap();
-    let backup = create_verified_backup(&conn, &state.db_path).map_err(map_err)?;
-    conn.execute_batch("DELETE FROM audit_items; DELETE FROM workers; DELETE FROM months;")
-        .map_err(|e| map_err(e.into()))?;
-    Ok(backup)
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    reset_database_with_backup(&mut conn, &state.db_path, &actor, &typed_confirmation)
+        .map_err(map_err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -327,24 +599,51 @@ pub fn run() {
         .manage(AppState {
             db_path,
             conn: Mutex::new(conn),
-            current_user: Mutex::new(None),
+            active_token: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             check_first_run,
             cmd_bootstrap_admin,
             cmd_login,
+            cmd_validate_session,
             cmd_logout,
-            cmd_change_password_first_use,
+            cmd_change_password,
             cmd_recover_password,
+            cmd_list_users,
+            cmd_save_user,
+            cmd_admin_reset_user_password,
+            cmd_delete_user,
+            cmd_list_auth_audit,
             cmd_list_months,
             cmd_create_month,
             cmd_copy_month,
+            cmd_set_month_closed,
+            cmd_delete_month,
+            cmd_clear_month,
+            cmd_list_workers,
+            cmd_save_worker,
+            cmd_delete_workers,
+            cmd_get_schema,
+            cmd_save_schema_column,
+            cmd_delete_schema_column,
+            cmd_get_catalogs,
+            cmd_save_catalog_item,
+            cmd_delete_catalog_item,
+            cmd_get_salary_scales,
+            cmd_save_salary_scale,
+            cmd_recalculate_open_scales,
+            cmd_get_audit_items,
+            cmd_update_audit_status,
+            cmd_get_dashboard_widgets,
+            cmd_save_dashboard_widgets,
+            cmd_get_dashboard_summary,
+            cmd_compare_months,
+            cmd_list_backups,
             cmd_create_backup,
             cmd_preview_excel,
             cmd_import_excel,
             cmd_export_excel,
-            cmd_recalculate_open_scales,
             cmd_danger_reset_database
         ])
         .run(tauri::generate_context!())

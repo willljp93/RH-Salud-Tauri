@@ -3,6 +3,8 @@ import {
   Button,
   Dropdown,
   makeStyles,
+  MessageBar,
+  MessageBarBody,
   Option,
   Text,
   tokens,
@@ -45,7 +47,7 @@ const KIND_LABELS: Record<string, string> = {
   invalid_ci: 'CI inválido',
   group_normalized: 'Grupo X1/x',
   invalid_money: 'Importe inválido',
-  duplicate_ci: 'CI duplicado',
+  duplicate_ci: 'CI y plaza duplicados',
 };
 
 export function AuditoriaPage() {
@@ -58,7 +60,10 @@ export function AuditoriaPage() {
   const [statusFilter, setStatusFilter] = useState<'open' | 'applied' | 'ignored' | 'all'>('open');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  const { data: items = [] } = useAuditQuery(monthFilter || undefined);
+  const effectiveMonthFilter =
+    monthFilter && months.some((m) => m.monthId === monthFilter) ? monthFilter : '';
+
+  const { data: items = [], error } = useAuditQuery(effectiveMonthFilter || undefined);
   const auditAction = useAuditActionMutation();
 
   const filtered = useMemo(() => {
@@ -71,13 +76,23 @@ export function AuditoriaPage() {
 
   const runBatch = async (ids: string[], status: 'applied' | 'ignored' | 'open') => {
     if (!ids.length) return;
-    await auditAction.mutateAsync({ ids, status });
-    setSelectedIds([]);
-    pushBanner({
-      intent: 'success',
-      title: 'Auditoría actualizada',
-      body: `${ids.length} registro(s) marcados como "${status === 'applied' ? 'Aplicado' : status === 'ignored' ? 'Ignorado' : 'Reabierto'}".`,
-    });
+    try {
+      await auditAction.mutateAsync({ ids, status });
+      setSelectedIds([]);
+      pushBanner({
+        intent: 'success',
+        title: 'Auditoría actualizada',
+        body: `${ids.length} registro(s) marcados como "${
+          status === 'applied' ? 'Aplicado' : status === 'ignored' ? 'Ignorado' : 'Reabierto'
+        }".`,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'No se pudo actualizar auditoría',
+        body: err instanceof Error ? err.message : 'Error aplicando cambios de auditoría.',
+      });
+    }
   };
 
   const columns = useMemo<DataColumnDef<AuditItem>[]>(
@@ -107,7 +122,7 @@ export function AuditoriaPage() {
         id: 'kind',
         accessorKey: 'kind',
         header: 'Tipo',
-        meta: { label: 'Tipo', defaultWidth: 150 } satisfies DataTableColumnMeta,
+        meta: { label: 'Tipo', defaultWidth: 155 } satisfies DataTableColumnMeta,
         cell: ({ getValue }) => KIND_LABELS[String(getValue())] ?? String(getValue()),
       },
       { id: 'workerName', accessorKey: 'workerName', header: 'Trabajador', meta: { label: 'Trabajador', defaultWidth: 195, isName: true } satisfies DataTableColumnMeta },
@@ -117,7 +132,7 @@ export function AuditoriaPage() {
         id: 'suggestedValue',
         accessorKey: 'suggestedValue',
         header: 'Sugerido',
-        meta: { label: 'Sugerido', defaultWidth: 110, align: 'right' } satisfies DataTableColumnMeta,
+        meta: { label: 'Sugerido', defaultWidth: 120, align: 'right' } satisfies DataTableColumnMeta,
         cell: ({ row }) => (
           <span className="mono-num">
             {row.original.currentValue} {row.original.suggestedValue ? `→ ${row.original.suggestedValue}` : ''}
@@ -153,9 +168,15 @@ export function AuditoriaPage() {
         <Dropdown
           size="small"
           aria-label="Filtrar por mes"
-          value={monthFilter ? months.find((m) => m.monthId === monthFilter)?.label ?? 'Mes' : 'Todos los meses'}
-          selectedOptions={[monthFilter || 'all']}
-          onOptionSelect={(_, d) => setMonthFilter(d.optionValue === 'all' ? '' : String(d.optionValue))}
+          value={
+            effectiveMonthFilter
+              ? months.find((m) => m.monthId === effectiveMonthFilter)?.label ?? 'Mes'
+              : 'Todos los meses'
+          }
+          selectedOptions={[effectiveMonthFilter || 'all']}
+          onOptionSelect={(_, d) =>
+            setMonthFilter(d.optionValue === 'all' ? '' : String(d.optionValue))
+          }
         >
           <Option value="all">Todos los meses</Option>
           {months.map((m) => (
@@ -166,7 +187,12 @@ export function AuditoriaPage() {
         </Dropdown>
       </div>
 
-      {/* Filtros separados visualmente de etiquetas de estado */}
+      {error && (
+        <MessageBar intent="error">
+          <MessageBarBody>{error instanceof Error ? error.message : 'Error cargando auditoría.'}</MessageBarBody>
+        </MessageBar>
+      )}
+
       <div className={styles.filterStrip}>
         <Button size="small" appearance={severityFilter === 'all' ? 'primary' : 'outline'} onClick={() => setSeverityFilter('all')}>
           Todas

@@ -24,7 +24,8 @@ impl Ci11 {
         Ok(Self(digits))
     }
 
-    /// Normaliza una celda numérica de Excel (p.ej. `85010112345.0` o `1205456789.0` con cero inicial perdido).
+    /// Normaliza una celda numérica de Excel (p.ej. `85010112345.0` o `1205456789.0`
+    /// con cero inicial perdido).
     pub fn from_excel_numeric(num: f64) -> RhResult<Self> {
         if !num.is_finite() || num < 0.0 || num.fract() != 0.0 {
             let msg = format!("CI numérico inválido en Excel: {num}");

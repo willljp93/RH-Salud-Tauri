@@ -2,13 +2,18 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
 use crate::error::{RhError, RhResult};
-use crate::models::{Role, UserAccount};
+use crate::models::{
+    AdminUserSaveInput, AdminUserSaveResult, AuthAuditEntry, BootstrapResult, PasswordResetResult,
+    Role, SessionInfo, UserAccount,
+};
+
+const SESSION_TTL_HOURS: i64 = 12;
 
 fn hash_secret(secret: &str) -> RhResult<String> {
     let salt = SaltString::generate(&mut OsRng);
@@ -42,61 +47,171 @@ pub fn generate_recovery_code() -> String {
     )
 }
 
+fn generate_temporary_password() -> String {
+    let mut raw = [0u8; 9];
+    OsRng.fill_bytes(&mut raw);
+    format!("Rh-{}!", hex::encode(raw))
+}
+
+fn generate_session_token() -> String {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+pub fn record_auth_audit(
+    conn: &Connection,
+    event_type: &str,
+    username: &str,
+    user_id: Option<&str>,
+    success: bool,
+    detail: &str,
+) -> RhResult<()> {
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO auth_audit_logs (
+            id, event_type, username, user_id, success, detail, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            event_type,
+            username,
+            user_id,
+            success as i64,
+            detail,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_auth_audit_logs(
+    conn: &Connection,
+    actor: &UserAccount,
+    limit: usize,
+) -> RhResult<Vec<AuthAuditEntry>> {
+    require_admin(actor)?;
+    let lim = limit.clamp(1, 500) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, event_type, username, user_id, success, detail, created_at
+         FROM auth_audit_logs ORDER BY created_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![lim], |r| {
+            Ok(AuthAuditEntry {
+                id: r.get(0)?,
+                event_type: r.get(1)?,
+                username: r.get(2)?,
+                user_id: r.get(3)?,
+                success: r.get::<_, i64>(4)? != 0,
+                detail: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn create_session_for_user(conn: &Connection, user: UserAccount) -> RhResult<SessionInfo> {
+    let token = generate_session_token();
+    let now = Utc::now();
+    let created_at = now.to_rfc3339();
+    let expires_at = (now + Duration::hours(SESSION_TTL_HOURS)).to_rfc3339();
+    conn.execute(
+        "INSERT INTO sessions (token, user_id, created_at, expires_at, revoked_at)
+         VALUES (?1, ?2, ?3, ?4, NULL)",
+        params![token, user.id, created_at, expires_at],
+    )?;
+    Ok(SessionInfo {
+        user,
+        token,
+        expires_at,
+    })
+}
+
 pub fn needs_first_run_setup(conn: &Connection) -> RhResult<bool> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     Ok(count == 0)
 }
 
 /// Crea el administrador inicial sobre base vacía. Sin usuario/clave por defecto en código.
+/// Genera un código de recuperación de un solo uso (almacenado solo como hash Argon2id)
+/// y abre la sesión inicial autenticada.
 pub fn bootstrap_admin(
     conn: &Connection,
     username: &str,
     display_name: &str,
     password: &str,
-) -> RhResult<UserAccount> {
+) -> RhResult<BootstrapResult> {
     if !needs_first_run_setup(conn)? {
-        return Err(RhError::Conflict(
-            "La base de datos ya contiene usuarios. No es posible repetir el arranque inicial."
-                .into(),
-        ));
+        let msg = concat!(
+            "La base de datos ya contiene usuarios. ",
+            "No es posible repetir el arranque inicial."
+        );
+        return Err(RhError::Conflict(msg.into()));
     }
-    if username.trim().len() < 3 {
-        return Err(RhError::Validation(
-            "El nombre de usuario debe tener al menos 3 caracteres.".into(),
-        ));
+    let uname = username.trim().to_lowercase();
+    let dname = display_name.trim();
+    if uname.len() < 3 {
+        let msg = "El nombre de usuario debe tener al menos 3 caracteres.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    if dname.len() < 2 {
+        let msg = "El nombre visible debe tener al menos 2 caracteres.";
+        return Err(RhError::Validation(msg.into()));
     }
     if password.len() < 8 {
-        let msg = "La contraseña debe tener al menos 8 caracteres.".to_string();
-        return Err(RhError::Validation(msg));
+        let msg = "La contraseña debe tener al menos 8 caracteres.";
+        return Err(RhError::Validation(msg.into()));
     }
 
     let id = Uuid::new_v4().to_string();
-    let hash = hash_secret(password)?;
+    let pw_hash = hash_secret(password)?;
+    let recovery_code = generate_recovery_code();
+    let rec_hash = hash_secret(&recovery_code)?;
     let now = Utc::now().to_rfc3339();
-    let uname = username.trim().to_lowercase();
-    let dname = display_name.trim();
+
     conn.execute(
-        "INSERT INTO users (id, username, display_name, role, password_hash, can_export, must_change_password, active, created_at)
-         VALUES (?1, ?2, ?3, 'admin', ?4, 1, 1, 1, ?5)",
-        params![id, uname, dname, hash, now],
+        "INSERT INTO users (
+            id, username, display_name, role, password_hash, recovery_code_hash,
+            can_export, must_change_password, active, created_at
+        ) VALUES (?1, ?2, ?3, 'admin', ?4, ?5, 1, 0, 1, ?6)",
+        params![id, uname, dname, pw_hash, rec_hash, now],
     )?;
 
-    Ok(UserAccount {
-        id,
-        username: uname,
+    let user = UserAccount {
+        id: id.clone(),
+        username: uname.clone(),
         display_name: dname.to_string(),
         role: Role::Admin,
         can_export: true,
-        must_change_password: true,
+        must_change_password: false,
         active: true,
         created_at: now,
+    };
+
+    let session = create_session_for_user(conn, user)?;
+    record_auth_audit(
+        conn,
+        "bootstrap_admin",
+        &uname,
+        Some(&id),
+        true,
+        "Administrador inicial creado con código de recuperación.",
+    )?;
+
+    Ok(BootstrapResult {
+        session,
+        recovery_code,
     })
 }
 
-pub fn login(conn: &Connection, username: &str, password: &str) -> RhResult<UserAccount> {
+fn fetch_user_with_hash(conn: &Connection, username: &str) -> RhResult<(UserAccount, String)> {
     let uname = username.trim().to_lowercase();
-    let row = conn.query_row(
-        "SELECT id, username, display_name, role, password_hash, can_export, must_change_password, active, created_at
+    conn.query_row(
+        "SELECT id, username, display_name, role, password_hash, can_export,
+                must_change_password, active, created_at
          FROM users WHERE username = ?1",
         params![uname],
         |r| {
@@ -120,81 +235,590 @@ pub fn login(conn: &Connection, username: &str, password: &str) -> RhResult<User
                 r.get::<_, String>(4)?,
             ))
         },
+    )
+    .map_err(|_| RhError::Auth("Credenciales inválidas.".into()))
+}
+
+pub fn login_session(conn: &Connection, username: &str, password: &str) -> RhResult<SessionInfo> {
+    let uname = username.trim().to_lowercase();
+    let (user, hash) = match fetch_user_with_hash(conn, &uname) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = record_auth_audit(conn, "login", &uname, None, false, "Usuario no encontrado.");
+            return Err(err);
+        }
+    };
+
+    if !user.active {
+        let _ = record_auth_audit(
+            conn,
+            "login",
+            &uname,
+            Some(&user.id),
+            false,
+            "Intento de acceso a cuenta deshabilitada.",
+        );
+        return Err(RhError::Auth(
+            "Esta cuenta se encuentra deshabilitada.".into(),
+        ));
+    }
+
+    if !verify_secret(password, &hash) {
+        let _ = record_auth_audit(
+            conn,
+            "login",
+            &uname,
+            Some(&user.id),
+            false,
+            "Contraseña incorrecta.",
+        );
+        return Err(RhError::Auth("Credenciales inválidas.".into()));
+    }
+
+    let session = create_session_for_user(conn, user.clone())?;
+    record_auth_audit(
+        conn,
+        "login",
+        &user.username,
+        Some(&user.id),
+        true,
+        "Inicio de sesión exitoso.",
+    )?;
+    Ok(session)
+}
+
+pub fn validate_session(conn: &Connection, token: &str) -> RhResult<UserAccount> {
+    let clean_token = token.trim();
+    if clean_token.is_empty() {
+        return Err(RhError::Auth("Debe iniciar sesión primero.".into()));
+    }
+
+    let row = conn.query_row(
+        "SELECT s.expires_at, s.revoked_at, u.id, u.username, u.display_name, u.role,
+                u.can_export, u.must_change_password, u.active, u.created_at
+         FROM sessions s
+         INNER JOIN users u ON u.id = s.user_id
+         WHERE s.token = ?1",
+        params![clean_token],
+        |r| {
+            let role_s: String = r.get(5)?;
+            let role = if role_s == "admin" {
+                Role::Admin
+            } else {
+                Role::Reader
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                UserAccount {
+                    id: r.get(2)?,
+                    username: r.get(3)?,
+                    display_name: r.get(4)?,
+                    role,
+                    can_export: r.get::<_, i64>(6)? != 0,
+                    must_change_password: r.get::<_, i64>(7)? != 0,
+                    active: r.get::<_, i64>(8)? != 0,
+                    created_at: r.get(9)?,
+                },
+            ))
+        },
     );
 
-    let (user, hash) = row.map_err(|_| RhError::Auth("Credenciales inválidas.".into()))?;
+    let (expires_at, revoked_at, user) =
+        row.map_err(|_| RhError::Auth("Sesión inválida o cerrada. Inicie sesión.".into()))?;
+
+    if revoked_at.is_some() {
+        return Err(RhError::Auth(
+            "La sesión fue cerrada. Inicie sesión nuevamente.".into(),
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if expires_at <= now {
+        let _ = conn.execute(
+            "UPDATE sessions SET revoked_at = ?1 WHERE token = ?2 AND revoked_at IS NULL",
+            params![now, clean_token],
+        );
+        return Err(RhError::Auth(
+            "La sesión ha expirado. Inicie sesión nuevamente.".into(),
+        ));
+    }
+
     if !user.active {
         return Err(RhError::Auth(
             "Esta cuenta se encuentra deshabilitada.".into(),
         ));
     }
-    if !verify_secret(password, &hash) {
-        return Err(RhError::Auth("Credenciales inválidas.".into()));
-    }
+
     Ok(user)
 }
 
-/// Cambia la contraseña en primer uso y entrega un código de recuperación de un solo uso (almacenado hasheado).
-pub fn change_password_with_recovery(
+pub fn logout_session(conn: &Connection, token: &str) -> RhResult<()> {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let meta: Option<(String, String)> = conn
+        .query_row(
+            "SELECT u.id, u.username
+             FROM sessions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.token = ?1",
+            params![clean],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE token = ?2 AND revoked_at IS NULL",
+        params![now, clean],
+    )?;
+
+    if let Some((uid, uname)) = meta {
+        record_auth_audit(
+            conn,
+            "logout",
+            &uname,
+            Some(&uid),
+            true,
+            "Sesión cerrada por el usuario.",
+        )?;
+    }
+    Ok(())
+}
+
+/// Cambia la contraseña verificando la clave actual, exigiendo política mínima (>= 8 caracteres),
+/// invalidando todas las demás sesiones activas del usuario y entregando un nuevo código de
+/// recuperación de un solo uso (almacenado solo como hash Argon2id).
+pub fn change_password(
     conn: &Connection,
-    user_id: &str,
+    token: &str,
+    current_password: &str,
     new_password: &str,
-) -> RhResult<String> {
+) -> RhResult<PasswordResetResult> {
+    let actor = validate_session(conn, token)?;
     if new_password.len() < 8 {
-        return Err(RhError::Validation(
-            "La nueva contraseña debe tener al menos 8 caracteres.".into(),
+        let msg = "La nueva contraseña debe tener al menos 8 caracteres.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    if new_password == current_password {
+        let msg = "La nueva contraseña debe ser distinta de la contraseña actual.";
+        return Err(RhError::Validation(msg.into()));
+    }
+
+    let (_, current_hash) = fetch_user_with_hash(conn, &actor.username)?;
+    if !verify_secret(current_password, &current_hash) {
+        let _ = record_auth_audit(
+            conn,
+            "password_change",
+            &actor.username,
+            Some(&actor.id),
+            false,
+            "Contraseña actual incorrecta.",
+        );
+        return Err(RhError::Auth(
+            "La contraseña actual es incorrecta.".into(),
         ));
     }
+
     let pw_hash = hash_secret(new_password)?;
     let recovery = generate_recovery_code();
     let rec_hash = hash_secret(&recovery)?;
+    let now = Utc::now().to_rfc3339();
 
-    let changed = conn.execute(
+    conn.execute(
         "UPDATE users
          SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 0
          WHERE id = ?3",
-        params![pw_hash, rec_hash, user_id],
+        params![pw_hash, rec_hash, actor.id],
     )?;
-    if changed == 0 {
-        return Err(RhError::NotFound("Usuario no encontrado.".into()));
-    }
-    Ok(recovery)
+
+    // Invalida otras sesiones activas para proteger la cuenta tras cambio de clave.
+    conn.execute(
+        "UPDATE sessions
+         SET revoked_at = ?1
+         WHERE user_id = ?2 AND token != ?3 AND revoked_at IS NULL",
+        params![now, actor.id, token.trim()],
+    )?;
+
+    record_auth_audit(
+        conn,
+        "password_change",
+        &actor.username,
+        Some(&actor.id),
+        true,
+        "Contraseña actualizada y otras sesiones invalidadas.",
+    )?;
+
+    Ok(PasswordResetResult {
+        new_recovery_code: recovery,
+    })
 }
 
-/// Restablece contraseña usando el código de recuperación de un solo uso y lo invalida.
+/// Restablece contraseña usando el código de recuperación de un solo uso, invalida sesiones
+/// previas y regenera inmediatamente un nuevo código de recuperación de un solo uso.
 pub fn reset_password_with_recovery_code(
     conn: &Connection,
     username: &str,
     recovery_code: &str,
     new_password: &str,
-) -> RhResult<()> {
+) -> RhResult<PasswordResetResult> {
     if new_password.len() < 8 {
-        return Err(RhError::Validation(
-            "La nueva contraseña debe tener al menos 8 caracteres.".into(),
-        ));
+        let msg = "La nueva contraseña debe tener al menos 8 caracteres.";
+        return Err(RhError::Validation(msg.into()));
     }
     let uname = username.trim().to_lowercase();
-    let (id, rec_hash): (String, Option<String>) = conn
+    let row = conn
         .query_row(
-            "SELECT id, recovery_code_hash FROM users WHERE username = ?1",
+            "SELECT id, recovery_code_hash, active FROM users WHERE username = ?1",
             params![uname],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            },
         )
-        .map_err(|_| RhError::Auth("Usuario o código de recuperación inválido.".into()))?;
+        .map_err(|_| RhError::Auth("Usuario o código de recuperación inválido.".into()));
+
+    let (id, rec_hash, active) = match row {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = record_auth_audit(
+                conn,
+                "recovery_used",
+                &uname,
+                None,
+                false,
+                "Usuario inválido en recuperación.",
+            );
+            return Err(err);
+        }
+    };
+
+    if !active {
+        let _ = record_auth_audit(
+            conn,
+            "recovery_used",
+            &uname,
+            Some(&id),
+            false,
+            "Cuenta deshabilitada intentó recuperación.",
+        );
+        return Err(RhError::Auth(
+            "Esta cuenta se encuentra deshabilitada.".into(),
+        ));
+    }
 
     let stored = rec_hash.ok_or_else(|| {
         RhError::Auth("No existe un código de recuperación activo para esta cuenta.".into())
     })?;
     if !verify_secret(recovery_code.trim(), &stored) {
-        return Err(RhError::Auth("Código de recuperación inválido.".into()));
+        let _ = record_auth_audit(
+            conn,
+            "recovery_used",
+            &uname,
+            Some(&id),
+            false,
+            "Código de recuperación incorrecto.",
+        );
+        return Err(RhError::Auth(
+            "Código de recuperación inválido.".into(),
+        ));
     }
 
     let new_hash = hash_secret(new_password)?;
+    let next_recovery = generate_recovery_code();
+    let next_rec_hash = hash_secret(&next_recovery)?;
+    let now = Utc::now().to_rfc3339();
+
     conn.execute(
-        "UPDATE users SET password_hash = ?1, recovery_code_hash = NULL, must_change_password = 0 WHERE id = ?2",
-        params![new_hash, id],
+        "UPDATE users
+         SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 0
+         WHERE id = ?3",
+        params![new_hash, next_rec_hash, id],
     )?;
-    Ok(())
+
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now, id],
+    )?;
+
+    record_auth_audit(
+        conn,
+        "recovery_used",
+        &uname,
+        Some(&id),
+        true,
+        "Recuperación ejecutada; sesiones cerradas y código regenerado.",
+    )?;
+
+    Ok(PasswordResetResult {
+        new_recovery_code: next_recovery,
+    })
+}
+
+pub fn list_users(conn: &Connection, actor: &UserAccount) -> RhResult<Vec<UserAccount>> {
+    require_admin(actor)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, username, display_name, role, can_export,
+                must_change_password, active, created_at
+         FROM users ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let role_s: String = r.get(3)?;
+            let role = if role_s == "admin" {
+                Role::Admin
+            } else {
+                Role::Reader
+            };
+            Ok(UserAccount {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                display_name: r.get(2)?,
+                role,
+                can_export: r.get::<_, i64>(4)? != 0,
+                must_change_password: r.get::<_, i64>(5)? != 0,
+                active: r.get::<_, i64>(6)? != 0,
+                created_at: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn active_admin_count(conn: &Connection, exclude_user_id: Option<&str>) -> RhResult<i64> {
+    let count: i64 = match exclude_user_id {
+        Some(eid) => conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1 AND id != ?1",
+            params![eid],
+            |r| r.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1",
+            [],
+            |r| r.get(0),
+        )?,
+    };
+    Ok(count)
+}
+
+pub fn admin_save_user(
+    conn: &Connection,
+    actor: &UserAccount,
+    input: AdminUserSaveInput,
+) -> RhResult<AdminUserSaveResult> {
+    require_admin(actor)?;
+    let uname = input.username.trim().to_lowercase();
+    let dname = input.display_name.trim();
+    if uname.len() < 3 {
+        let msg = "El nombre de usuario debe tener al menos 3 caracteres.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    if dname.len() < 2 {
+        let msg = "El nombre visible debe tener al menos 2 caracteres.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    let role_str = match input.role {
+        Role::Admin => "admin",
+        Role::Reader => "reader",
+    };
+    let can_export = input.role == Role::Admin || input.can_export;
+
+    if let Some(uid) = input.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let keeps_active_admin = input.role == Role::Admin && input.active;
+        if !keeps_active_admin && active_admin_count(conn, Some(uid))? == 0 {
+            let msg = "Debe permanecer al menos una cuenta Administrador activa.";
+            return Err(RhError::Conflict(msg.into()));
+        }
+
+        let updated = conn
+            .execute(
+                "UPDATE users
+                 SET username = ?1, display_name = ?2, role = ?3, can_export = ?4, active = ?5
+                 WHERE id = ?6",
+                params![uname, dname, role_str, can_export as i64, input.active as i64, uid],
+            )
+            .map_err(|e| RhError::Conflict(format!("No se pudo actualizar usuario: {e}")))?;
+
+        if updated == 0 {
+            return Err(RhError::NotFound("Usuario no encontrado.".into()));
+        }
+
+        if !input.active {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![now, uid],
+            )?;
+        }
+
+        record_auth_audit(
+            conn,
+            "admin_user_update",
+            &uname,
+            Some(uid),
+            true,
+            &format!(
+                "Actualizado por {} (rol: {role_str}, activo: {})",
+                actor.username, input.active
+            ),
+        )?;
+
+        return Ok(AdminUserSaveResult {
+            users: list_users(conn, actor)?,
+            recovery_code: None,
+            temporary_password: None,
+        });
+    }
+
+    let temp_password = match input.initial_password.filter(|p| !p.is_empty()) {
+        Some(p) => {
+            if p.len() < 8 {
+                let msg = "La contraseña inicial debe tener al menos 8 caracteres.";
+                return Err(RhError::Validation(msg.into()));
+            }
+            p
+        }
+        None => generate_temporary_password(),
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let pw_hash = hash_secret(&temp_password)?;
+    let recovery_code = generate_recovery_code();
+    let rec_hash = hash_secret(&recovery_code)?;
+    let now = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO users (
+            id, username, display_name, role, password_hash, recovery_code_hash,
+            can_export, must_change_password, active, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
+        params![
+            id,
+            uname,
+            dname,
+            role_str,
+            pw_hash,
+            rec_hash,
+            can_export as i64,
+            input.active as i64,
+            now
+        ],
+    )
+    .map_err(|e| RhError::Conflict(format!("No se pudo crear usuario '{uname}': {e}")))?;
+
+    record_auth_audit(
+        conn,
+        "admin_user_create",
+        &uname,
+        Some(&id),
+        true,
+        &format!("Cuenta creada por {} (rol: {role_str}).", actor.username),
+    )?;
+
+    Ok(AdminUserSaveResult {
+        users: list_users(conn, actor)?,
+        recovery_code: Some(recovery_code),
+        temporary_password: Some(temp_password),
+    })
+}
+
+pub fn admin_reset_user_password(
+    conn: &Connection,
+    actor: &UserAccount,
+    user_id: &str,
+    custom_temp_password: Option<String>,
+) -> RhResult<AdminUserSaveResult> {
+    require_admin(actor)?;
+    let target_username: String = conn
+        .query_row(
+            "SELECT username FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| RhError::NotFound("Usuario no encontrado.".into()))?;
+
+    let temp_password = match custom_temp_password.filter(|p| !p.is_empty()) {
+        Some(p) => {
+            if p.len() < 8 {
+                let msg = "La contraseña temporal debe tener al menos 8 caracteres.";
+                return Err(RhError::Validation(msg.into()));
+            }
+            p
+        }
+        None => generate_temporary_password(),
+    };
+
+    let pw_hash = hash_secret(&temp_password)?;
+    let recovery_code = generate_recovery_code();
+    let rec_hash = hash_secret(&recovery_code)?;
+    let now = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "UPDATE users
+         SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 1
+         WHERE id = ?3",
+        params![pw_hash, rec_hash, user_id],
+    )?;
+
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now, user_id],
+    )?;
+
+    record_auth_audit(
+        conn,
+        "admin_password_reset",
+        &target_username,
+        Some(user_id),
+        true,
+        &format!("Clave restablecida por administrador {}.", actor.username),
+    )?;
+
+    Ok(AdminUserSaveResult {
+        users: list_users(conn, actor)?,
+        recovery_code: Some(recovery_code),
+        temporary_password: Some(temp_password),
+    })
+}
+
+pub fn admin_delete_user(
+    conn: &Connection,
+    actor: &UserAccount,
+    user_id: &str,
+) -> RhResult<Vec<UserAccount>> {
+    require_admin(actor)?;
+    if actor.id == user_id {
+        let msg = "No puede eliminar su propia cuenta en sesión.";
+        return Err(RhError::Conflict(msg.into()));
+    }
+    let (uname, role_s): (String, String) = conn
+        .query_row(
+            "SELECT username, role FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| RhError::NotFound("Usuario no encontrado.".into()))?;
+
+    if role_s == "admin" && active_admin_count(conn, Some(user_id))? == 0 {
+        let msg = "Debe existir al menos una cuenta Administrador activa.";
+        return Err(RhError::Conflict(msg.into()));
+    }
+
+    conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+    record_auth_audit(
+        conn,
+        "admin_user_delete",
+        &uname,
+        Some(user_id),
+        true,
+        &format!("Cuenta eliminada por {}.", actor.username),
+    )?;
+    list_users(conn, actor)
 }
 
 pub fn require_admin(user: &UserAccount) -> RhResult<()> {

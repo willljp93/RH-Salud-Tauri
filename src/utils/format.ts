@@ -1,7 +1,15 @@
 /**
  * Utilidades estrictas de dinero en centavos enteros (i64 conceptualmente) y CI de 11 dígitos.
  * Regla cubana/española: `4.500` = cuatro mil quinientos (450.000 centavos), NUNCA 4,50.
+ * Los formatos regionales de enteros y fechas respetan `Intl` del sistema operativo.
  */
+
+function resolveLocale(): string {
+  if (typeof navigator !== 'undefined' && navigator.language) {
+    return navigator.language;
+  }
+  return 'es-CU';
+}
 
 export function parseCubanMoneyToCents(raw: string): { ok: true; cents: number } | { ok: false; error: string } {
   const cleaned = raw
@@ -71,7 +79,12 @@ export function parseCubanMoneyToCents(raw: string): { ok: true; cents: number }
   }
 
   const units = Number.parseInt(intPart, 10);
-  const centsVal = decPart.length === 0 ? 0 : decPart.length === 1 ? Number.parseInt(decPart, 10) * 10 : Number.parseInt(decPart, 10);
+  const centsVal =
+    decPart.length === 0
+      ? 0
+      : decPart.length === 1
+        ? Number.parseInt(decPart, 10) * 10
+        : Number.parseInt(decPart, 10);
   if (!Number.isSafeInteger(units * 100 + centsVal)) {
     return { ok: false, error: 'Importe fuera de rango seguro.' };
   }
@@ -101,7 +114,24 @@ export function formatCubanCentsCompact(cents: number): string {
 }
 
 export function formatIntegerLocale(val: number): string {
-  return Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  try {
+    return new Intl.NumberFormat(resolveLocale(), { maximumFractionDigits: 0 }).format(Math.round(val));
+  } catch {
+    return Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  }
+}
+
+export function formatDateTimeLocale(isoString: string): string {
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return isoString;
+  try {
+    return new Intl.DateTimeFormat(resolveLocale(), {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(dt);
+  } catch {
+    return isoString;
+  }
 }
 
 export function normalizeCi11(raw: string): string {
@@ -114,6 +144,21 @@ export function isValidCi11(raw: string): boolean {
 
 export function formatPeriodLabel(period: string): string {
   const [y, m] = period.split('-');
+  const monthIdx = Number.parseInt(m ?? '0', 10);
+  const yearNum = Number.parseInt(y ?? '0', 10);
+  if (monthIdx >= 1 && monthIdx <= 12 && yearNum > 0) {
+    try {
+      const date = new Date(Date.UTC(yearNum, monthIdx - 1, 15));
+      const monthName = new Intl.DateTimeFormat(resolveLocale(), {
+        month: 'long',
+        timeZone: 'UTC',
+      }).format(date);
+      const cap = monthName.charAt(0).toUpperCase() + monthName.slice(1);
+      return `${cap} ${yearNum}`;
+    } catch {
+      // Fallback below
+    }
+  }
   const names = [
     '',
     'Enero',
@@ -129,6 +174,5 @@ export function formatPeriodLabel(period: string): string {
     'Noviembre',
     'Diciembre',
   ];
-  const idx = Number.parseInt(m ?? '0', 10);
-  return names[idx] ? `${names[idx]} ${y}` : period;
+  return names[monthIdx] ? `${names[monthIdx]} ${y}` : period;
 }

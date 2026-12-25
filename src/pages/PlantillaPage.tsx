@@ -10,6 +10,8 @@ import {
   DialogTitle,
   Dropdown,
   makeStyles,
+  MessageBar,
+  MessageBarBody,
   Option,
   Text,
   tokens,
@@ -17,6 +19,8 @@ import {
 import {
   AddRegular,
   ArrowDownloadRegular,
+  ChevronLeftRegular,
+  ChevronRightRegular,
   DeleteRegular,
   DismissRegular,
 } from '@fluentui/react-icons';
@@ -31,11 +35,11 @@ import {
   useSaveCatalogMutation,
   useSaveWorkerMutation,
   useSchemaQuery,
-  useWorkersQuery,
+  useWorkersPageQuery,
 } from '../api/hooks';
-import type { CatalogItem, WorkerRecord } from '../api/types';
+import type { CatalogItem, WorkerQuery, WorkerRecord } from '../api/types';
 import { useAppStore } from '../store/useAppStore';
-import { formatCubanCents } from '../utils/format';
+import { formatCubanCents, formatIntegerLocale } from '../utils/format';
 
 const useStyles = makeStyles({
   page: {
@@ -63,6 +67,8 @@ const GROUP_BY_OPTIONS = [
   { value: 'none', label: 'Sin agrupar' },
 ];
 
+const PAGE_SIZE = 200;
+
 export function PlantillaPage() {
   const styles = useStyles();
   const {
@@ -87,9 +93,43 @@ export function PlantillaPage() {
   };
 
   const { data: months = [] } = useMonthsQuery();
-  const currentMonthId = activeMonthId || months[0]?.monthId || '';
+  const currentMonthId = months.some((m) => m.monthId === activeMonthId)
+    ? activeMonthId
+    : months[0]?.monthId ?? '';
   const activeMonth = months.find((m) => m.monthId === currentMonthId);
-  const { data: workers = [] } = useWorkersQuery(currentMonthId);
+
+  const [searchText, setSearchText] = useState('');
+  const [page, setPage] = useState(1);
+  const [filterEstamentos, setFilterEstamentos] = useState<string[]>([]);
+  const [filterVinculos, setFilterVinculos] = useState<string[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingWorker, setEditingWorker] = useState<WorkerRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WorkerRecord[] | null>(null);
+
+  const queryParams = useMemo<WorkerQuery>(() => {
+    const vinculos = [...filterVinculos];
+    if (plantillaQuickFilter?.key === 'vinculo' && !vinculos.includes(plantillaQuickFilter.value)) {
+      vinculos.push(plantillaQuickFilter.value);
+    }
+    return {
+      monthId: currentMonthId,
+      search: searchText.trim() || undefined,
+      estamentos: filterEstamentos.length > 0 ? filterEstamentos : undefined,
+      vinculos: vinculos.length > 0 ? vinculos : undefined,
+      plazaOcupada: plantillaQuickFilter?.key === 'plazaOcupada' ? false : undefined,
+      page,
+      pageSize: PAGE_SIZE,
+    };
+  }, [currentMonthId, searchText, filterEstamentos, filterVinculos, plantillaQuickFilter, page]);
+
+  const { data: pageResult, error: workersError } = useWorkersPageQuery(queryParams);
+  const workers = pageResult?.items ?? [];
+  const totalCount = pageResult?.totalCount ?? 0;
+  const filteredCount = pageResult?.filteredCount ?? 0;
+  const grandTotalCents = pageResult?.grandTotalCents ?? 0;
+  const totalPages = Math.max(1, Math.ceil(filteredCount / PAGE_SIZE));
+
   const { data: schema = [] } = useSchemaQuery();
   const { data: catalogs = [] } = useCatalogsQuery();
   const { data: scales = [] } = useSalaryScalesQuery();
@@ -98,28 +138,9 @@ export function PlantillaPage() {
   const deleteWorkers = useDeleteWorkersMutation(currentMonthId);
   const saveCatalog = useSaveCatalogMutation();
 
-  const [filterEstamentos, setFilterEstamentos] = useState<string[]>([]);
-  const [filterVinculos, setFilterVinculos] = useState<string[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editingWorker, setEditingWorker] = useState<WorkerRecord | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<WorkerRecord[] | null>(null);
-
-  const visibleWorkers = useMemo(() => {
-    return workers.filter((w) => {
-      if (plantillaQuickFilter) {
-        if (plantillaQuickFilter.key === 'plazaOcupada' && w.plazaOcupada) return false;
-        if (plantillaQuickFilter.key === 'vinculo' && w.vinculo !== plantillaQuickFilter.value) return false;
-      }
-      if (filterEstamentos.length > 0 && !filterEstamentos.includes(w.estamento)) return false;
-      if (filterVinculos.length > 0 && !filterVinculos.includes(w.vinculo)) return false;
-      return true;
-    });
-  }, [workers, plantillaQuickFilter, filterEstamentos, filterVinculos]);
-
-  const grandTotalCents = useMemo(
-    () => visibleWorkers.reduce((acc, w) => acc + w.calculatedTotalCents, 0),
-    [visibleWorkers]
+  const estamentoCatalogOpts = useMemo(
+    () => catalogs.filter((c) => c.catalogKey === 'estamentos' && c.active).map((c) => c.label),
+    [catalogs]
   );
 
   const columns = useMemo<DataColumnDef<WorkerRecord>[]>(() => {
@@ -141,7 +162,14 @@ export function PlantillaPage() {
                   {w.nombre}
                 </span>
                 {prefs.cargoMode === 'under-name' && (
-                  <span style={{ fontSize: '11px', color: tokens.colorNeutralForeground3, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  <span
+                    style={{
+                      fontSize: '11px',
+                      color: tokens.colorNeutralForeground3,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
                     {w.cargo}
                   </span>
                 )}
@@ -164,7 +192,13 @@ export function PlantillaPage() {
           meta: { label: col.label, defaultWidth: col.width, align: 'center' } satisfies DataTableColumnMeta,
           cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span>,
         });
-      } else if (col.key === 'categoria' || col.key === 'grupo' || col.key === 'estamento' || col.key === 'vinculo') {
+      } else if (
+        col.key === 'plaza' ||
+        col.key === 'categoria' ||
+        col.key === 'grupo' ||
+        col.key === 'estamento' ||
+        col.key === 'vinculo'
+      ) {
         baseCols.push({
           id: col.key,
           accessorKey: col.key,
@@ -194,7 +228,10 @@ export function PlantillaPage() {
           cell: ({ getValue }) => {
             const cents = Number(getValue() ?? 0);
             return (
-              <span className="mono-num" style={{ color: cents === 0 ? tokens.colorNeutralForeground4 : undefined }}>
+              <span
+                className="mono-num"
+                style={{ color: cents === 0 ? tokens.colorNeutralForeground4 : undefined }}
+              >
                 {cents === 0 ? '—' : formatCubanCents(cents)}
               </span>
             );
@@ -212,7 +249,6 @@ export function PlantillaPage() {
     return baseCols;
   }, [schema, prefs.cargoMode]);
 
-  // Columnas ocultas por defecto desde esquema si el usuario no las ha mostrado manualmente
   const effectiveHiddenColumns = useMemo(() => {
     const schemaDefaultHidden = schema.filter((c) => !c.visible).map((c) => c.key);
     if (prefs.hiddenColumns.length === 0) return schemaDefaultHidden;
@@ -228,30 +264,48 @@ export function PlantillaPage() {
 
   const handleExport = async () => {
     if (!canExport || !currentMonthId) return;
-    const count = await dataAdapter.exportWorkbook(
-      [currentMonthId],
-      `RH_Salud_${activeMonth?.period ?? 'mes'}.xlsx`
-    );
-    pushBanner({
-      intent: 'success',
-      title: 'Exportación Excel (.xlsx) completada',
-      body: `Se descargó el libro .xlsx real con ${count} registros y encabezados de estamento.`,
-    });
+    try {
+      const res = await dataAdapter.exportWorkbook(
+        { kind: 'single_month', monthId: currentMonthId },
+        `RH_Salud_${activeMonth?.period ?? 'mes'}.xlsx`
+      );
+      if (res.cancelled) return;
+      pushBanner({
+        intent: 'success',
+        title: 'Exportación Excel (.xlsx) completada',
+        body: `Libro guardado con ${res.exportedCount} registros y encabezados de estamento.`,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'Error al exportar Excel',
+        body: err instanceof Error ? err.message : 'No se pudo generar el libro .xlsx.',
+      });
+    }
   };
 
   const handleCreateCatalogOption = async (catalogKey: CatalogItem['catalogKey'], label: string) => {
-    await saveCatalog.mutateAsync({
-      id: '',
-      catalogKey,
-      code: label.slice(0, 4).toUpperCase(),
-      label,
-      sortOrder: catalogs.length * 10 + 10,
-      active: true,
-    });
+    try {
+      await saveCatalog.mutateAsync({
+        id: '',
+        catalogKey,
+        code: label.slice(0, 4).toUpperCase(),
+        label,
+        sortOrder: catalogs.length * 10 + 10,
+        active: true,
+      });
+    } catch (err) {
+      pushBanner({
+        intent: 'error',
+        title: 'No se pudo guardar en catálogo',
+        body: err instanceof Error ? err.message : 'Error guardando opción.',
+      });
+    }
   };
 
-  const canMutate = isAdmin && !activeMonth?.closed;
-  const activeFilterCount = filterEstamentos.length + filterVinculos.length + (plantillaQuickFilter ? 1 : 0);
+  const canMutate = isAdmin && Boolean(activeMonth) && !activeMonth?.closed;
+  const activeFilterCount =
+    filterEstamentos.length + filterVinculos.length + (plantillaQuickFilter ? 1 : 0);
 
   return (
     <div className={styles.page}>
@@ -261,16 +315,24 @@ export function PlantillaPage() {
             Plantilla y Nómina
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-            {activeMonth?.label ?? 'Sin mes'} · {activeMonth?.closed ? 'Mes cerrado (solo lectura)' : 'Mes abierto'} · Dinero exacto en centavos CUP
+            {activeMonth?.label ?? 'Sin meses'} ·{' '}
+            {activeMonth ? (activeMonth.closed ? 'Mes cerrado (solo lectura)' : 'Mes abierto') : 'Sin periodo activo'} ·
+            Dinero exacto en centavos CUP
           </Text>
         </div>
 
         <Dropdown
           size="small"
           aria-label="Mes activo"
-          value={activeMonth?.label ?? 'Seleccionar mes'}
-          selectedOptions={[currentMonthId]}
-          onOptionSelect={(_, d) => d.optionValue && setActiveMonthId(d.optionValue)}
+          value={activeMonth?.label ?? 'Sin mes disponible'}
+          selectedOptions={currentMonthId ? [currentMonthId] : []}
+          onOptionSelect={(_, d) => {
+            if (d.optionValue) {
+              setActiveMonthId(d.optionValue);
+              setPage(1);
+              setSelectedIds([]);
+            }
+          }}
           style={{ minWidth: '175px' }}
         >
           {months.map((m) => (
@@ -281,13 +343,26 @@ export function PlantillaPage() {
         </Dropdown>
       </div>
 
+      {workersError && (
+        <MessageBar intent="error">
+          <MessageBarBody>
+            {workersError instanceof Error ? workersError.message : 'No se pudieron cargar los trabajadores.'}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+
       <DataTable
         tableId="plantilla"
-        rows={visibleWorkers}
+        rows={workers}
         columns={columns}
         rowHeight={prefs.cargoMode === 'under-name' ? 44 : 35}
-        searchPlaceholder="Buscar por nombre, CI (11 dígitos), cargo o estamento…"
-        getSearchText={(w) => `${w.nombre} ${w.ci} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo}`}
+        searchPlaceholder="Buscar por nombre, CI (11 dígitos), plaza, cargo o estamento…"
+        searchValue={searchText}
+        onSearchChange={(val) => {
+          setSearchText(val);
+          setPage(1);
+        }}
+        disableClientSearchFilter
         groupByOptions={GROUP_BY_OPTIONS}
         groupBy={prefs.groupBy}
         onGroupByChange={(g) => updateTablePrefs('plantilla', { groupBy: g })}
@@ -333,7 +408,7 @@ export function PlantillaPage() {
           setModalOpen(true);
         }}
         onCopyRow={(w) => {
-          setEditingWorker({ ...w, id: '', ci: '', nombre: `${w.nombre} (Copia)` });
+          setEditingWorker({ ...w, id: '', ci: '', plaza: 'Plantilla', nombre: `${w.nombre} (Copia)` });
           setModalOpen(true);
         }}
         onDeleteRow={(w) => setDeleteTarget([w])}
@@ -343,16 +418,17 @@ export function PlantillaPage() {
             <Text weight="semibold" size={200}>
               Estamentos
             </Text>
-            {Array.from(new Set(workers.map((w) => w.estamento))).map((est) => (
+            {estamentoCatalogOpts.map((est) => (
               <Checkbox
                 key={est}
                 checked={filterEstamentos.includes(est)}
                 label={est}
-                onChange={() =>
+                onChange={() => {
+                  setPage(1);
                   setFilterEstamentos((prev) =>
                     prev.includes(est) ? prev.filter((x) => x !== est) : [...prev, est]
-                  )
-                }
+                  );
+                }}
               />
             ))}
             <Text weight="semibold" size={200} style={{ marginTop: '6px' }}>
@@ -363,17 +439,19 @@ export function PlantillaPage() {
                 key={vin}
                 checked={filterVinculos.includes(vin)}
                 label={vin}
-                onChange={() =>
+                onChange={() => {
+                  setPage(1);
                   setFilterVinculos((prev) =>
                     prev.includes(vin) ? prev.filter((x) => x !== vin) : [...prev, vin]
-                  )
-                }
+                  );
+                }}
               />
             ))}
             <Button
               size="small"
               appearance="subtle"
               onClick={() => {
+                setPage(1);
                 setFilterEstamentos([]);
                 setFilterVinculos([]);
                 setPlantillaQuickFilter(null);
@@ -390,7 +468,10 @@ export function PlantillaPage() {
               appearance="subtle"
               icon={<DismissRegular />}
               iconPosition="after"
-              onClick={() => setPlantillaQuickFilter(null)}
+              onClick={() => {
+                setPage(1);
+                setPlantillaQuickFilter(null);
+              }}
             >
               Filtro activo: {plantillaQuickFilter.label}
             </Button>
@@ -403,15 +484,19 @@ export function PlantillaPage() {
                 size="small"
                 appearance="outline"
                 icon={<DeleteRegular />}
-                onClick={() =>
-                  setDeleteTarget(workers.filter((w) => selectedIds.includes(w.id)))
-                }
+                onClick={() => setDeleteTarget(workers.filter((w) => selectedIds.includes(w.id)))}
               >
                 Eliminar ({selectedIds.length})
               </Button>
             )}
             {canExport && (
-              <Button size="small" appearance="outline" icon={<ArrowDownloadRegular />} onClick={handleExport}>
+              <Button
+                size="small"
+                appearance="outline"
+                icon={<ArrowDownloadRegular />}
+                disabled={!currentMonthId}
+                onClick={handleExport}
+              >
                 Exportar Excel
               </Button>
             )}
@@ -430,10 +515,48 @@ export function PlantillaPage() {
             )}
           </>
         }
-        footerTotalLabel="Nómina total (misma fuente que Dashboard)"
+        footerLeftExtra={
+          filteredCount > PAGE_SIZE || page > 1 ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+              <span>· Total mes SQLite: {formatIntegerLocale(totalCount)}</span>
+              <Button
+                size="small"
+                appearance="subtle"
+                icon={<ChevronLeftRegular />}
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                aria-label="Página anterior"
+              />
+              <span className="tabular-nums">
+                Pág. {page}/{totalPages}
+              </span>
+              <Button
+                size="small"
+                appearance="subtle"
+                icon={<ChevronRightRegular />}
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                aria-label="Página siguiente"
+              />
+            </span>
+          ) : totalCount !== workers.length ? (
+            <span>· Total mes SQLite: {formatIntegerLocale(totalCount)}</span>
+          ) : null
+        }
+        footerTotalLabel="Nómina filtrada (SQLite)"
         footerTotalValue={formatCubanCents(grandTotalCents, true)}
-        emptyTitle="Sin trabajadores registrados en este mes"
-        emptyDescription={canMutate ? 'Agregue un trabajador manualmente o importe una hoja Excel desde Administración.' : 'Seleccione otro mes o ajuste los filtros.'}
+        emptyTitle={
+          months.length === 0
+            ? 'No hay meses creados en SQLite'
+            : 'Sin trabajadores registrados en este mes'
+        }
+        emptyDescription={
+          months.length === 0
+            ? 'Cree un mes desde la pestaña Meses o importe un Excel desde Administración.'
+            : canMutate
+              ? 'Agregue un trabajador manualmente o importe una hoja Excel desde Administración.'
+              : 'Seleccione otro mes o ajuste los filtros.'
+        }
       />
 
       <WorkerModal
@@ -452,7 +575,7 @@ export function PlantillaPage() {
           pushBanner({
             intent: 'success',
             title: editingWorker?.id ? 'Trabajador actualizado' : 'Trabajador registrado',
-            body: `${w.nombre} (${w.ci}) · Total calculado: ${formatCubanCents(w.calculatedTotalCents, true)}.`,
+            body: `${w.nombre} (${w.ci} · ${w.plaza}) · Total calculado: ${formatCubanCents(w.calculatedTotalCents, true)}.`,
           });
         }}
       />
@@ -463,7 +586,7 @@ export function PlantillaPage() {
             <DialogTitle>Confirmar eliminación</DialogTitle>
             <DialogContent>
               {deleteTarget?.length === 1
-                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci}) del mes ${activeMonth?.label ?? ''}?`
+                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci} · ${deleteTarget[0].plaza}) del mes ${activeMonth?.label ?? ''}?`
                 : `¿Eliminar los ${deleteTarget?.length ?? 0} registros seleccionados del mes ${activeMonth?.label ?? ''}?`}
             </DialogContent>
             <DialogActions>
@@ -475,9 +598,17 @@ export function PlantillaPage() {
                 style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
                 onClick={async () => {
                   if (!deleteTarget) return;
-                  await deleteWorkers.mutateAsync(deleteTarget.map((w) => w.id));
-                  setSelectedIds([]);
-                  setDeleteTarget(null);
+                  try {
+                    await deleteWorkers.mutateAsync(deleteTarget.map((w) => w.id));
+                    setSelectedIds([]);
+                    setDeleteTarget(null);
+                  } catch (err) {
+                    pushBanner({
+                      intent: 'error',
+                      title: 'No se pudo eliminar',
+                      body: err instanceof Error ? err.message : 'Error eliminando registros.',
+                    });
+                  }
                 }}
               >
                 Eliminar definitivamente

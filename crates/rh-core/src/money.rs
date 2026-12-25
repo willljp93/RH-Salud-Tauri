@@ -157,8 +157,8 @@ impl MoneyCents {
         }
     }
 
-    /// Convierte de valor entero/numérico de celda Excel con redondeo explícito half-away-from-zero.
-    /// Solo se usa en el borde de lectura de `calamine`, nunca para aritmética interna.
+    /// Convierte de valor entero/numérico de celda Excel con redondeo explícito
+    /// half-away-from-zero. Solo se usa en el borde de lectura de `calamine`, nunca en cálculos.
     pub fn from_excel_f64_checked(value: f64) -> RhResult<Self> {
         if !value.is_finite() {
             return Err(RhError::Validation(

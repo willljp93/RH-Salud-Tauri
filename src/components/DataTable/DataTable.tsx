@@ -99,6 +99,10 @@ export interface DataTableProps<T extends { id: string }> {
   emptyDescription?: string;
   maxHeight?: string;
   rowHeight?: number;
+  searchValue?: string;
+  onSearchChange?: (val: string) => void;
+  disableClientSearchFilter?: boolean;
+  footerLeftExtra?: React.ReactNode;
 }
 
 const useStyles = makeStyles({
@@ -334,18 +338,26 @@ export function DataTable<T extends { id: string }>({
   emptyDescription = 'Ajuste los filtros o agregue un nuevo registro.',
   maxHeight,
   rowHeight = 36,
+  searchValue,
+  onSearchChange,
+  disableClientSearchFilter = false,
+  footerLeftExtra,
 }: DataTableProps<T>) {
   const styles = useStyles();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [sorting, setSorting] = useState<SortingState>([]);
-  const [search, setSearch] = useState('');
+  const [internalSearch, setInternalSearch] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
+  const search = searchValue ?? internalSearch;
+  const setSearch = onSearchChange ?? setInternalSearch;
+
   const filteredRows = useMemo(() => {
+    if (disableClientSearchFilter) return rows;
     const q = search.trim().toLowerCase();
     if (!q || !getSearchText) return rows;
     return rows.filter((r) => getSearchText(r).toLowerCase().includes(q));
-  }, [rows, search, getSearchText]);
+  }, [rows, search, getSearchText, disableClientSearchFilter]);
 
   const hiddenSet = useMemo(() => new Set(hiddenColumns), [hiddenColumns]);
 
@@ -787,10 +799,13 @@ export function DataTable<T extends { id: string }>({
 
         {/* Pie con conteo de filtrados y total */}
         <div className={styles.footer}>
-          <span style={{ color: tokens.colorNeutralForeground2 }}>
-            Mostrando <strong className="tabular-nums">{filteredRows.length}</strong> de{' '}
-            <span className="tabular-nums">{rows.length}</span> registros
-            {selectedIds.length > 0 && ` · ${selectedIds.length} seleccionados`}
+          <span style={{ color: tokens.colorNeutralForeground2, display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span>
+              Mostrando <strong className="tabular-nums">{filteredRows.length}</strong> de{' '}
+              <span className="tabular-nums">{rows.length}</span> registros
+              {selectedIds.length > 0 && ` · ${selectedIds.length} seleccionados`}
+            </span>
+            {footerLeftExtra}
           </span>
           {footerTotalValue && (
             <span>

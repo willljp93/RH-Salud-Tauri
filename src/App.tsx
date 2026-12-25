@@ -1,9 +1,17 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   Button,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
   Dropdown,
+  Field,
   FluentProvider,
+  Input,
   makeStyles,
   MessageBar,
   MessageBarActions,
@@ -24,6 +32,7 @@ import {
   CalendarMonthRegular,
   ColorRegular,
   DismissRegular,
+  KeyRegular,
   NavigationRegular,
   PeopleTeamRegular,
   ShieldCheckmarkRegular,
@@ -46,7 +55,8 @@ import {
   type ThemeMode,
 } from './theme/fluentTheme';
 import { useAppStore, type NavRoute } from './store/useAppStore';
-import { APP_BUILD, APP_VERSION } from './api/types';
+import { dataAdapter, IS_TAURI_RUNTIME } from './api/adapter';
+import { APP_BUILD, APP_VERSION, type SessionInfo } from './api/types';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -95,7 +105,7 @@ const useStyles = makeStyles({
   sidebarFooter: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '8px',
+    gap: '6px',
     paddingTop: '10px',
     borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
     fontSize: '12px',
@@ -145,7 +155,7 @@ function WorkspaceShell() {
   const styles = useStyles();
   const {
     sessionUser,
-    setSessionUser,
+    setSession,
     themeMode,
     setThemeMode,
     accentPreset,
@@ -158,9 +168,36 @@ function WorkspaceShell() {
     toggleSidebar,
     banners,
     dismissBanner,
+    pushBanner,
   } = useAppStore();
 
-  const effectiveMode = useMemo(() => resolveEffectiveMode(themeMode), [themeMode]);
+  const [prefersDark, setPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+
+  // Cambio de contraseña propia desde el menú de sesión
+  const [pwdDialogOpen, setPwdDialogOpen] = useState(false);
+  const [curPwd, setCurPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [pwdError, setPwdError] = useState<string | null>(null);
+  const [newRecovery, setNewRecovery] = useState<string | null>(null);
+  const [savingPwd, setSavingPwd] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setPrefersDark(e.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+
+  const effectiveMode = useMemo(
+    () => resolveEffectiveMode(themeMode, prefersDark),
+    [themeMode, prefersDark]
+  );
   const fluentTheme = useMemo(
     () => buildFluentTheme(effectiveMode, accentPreset),
     [effectiveMode, accentPreset]
@@ -172,6 +209,50 @@ function WorkspaceShell() {
       setActiveRoute('dashboard');
     }
   }, [sessionUser, activeRoute, setActiveRoute]);
+
+  const handleAuthenticated = (session: SessionInfo) => {
+    setSession(session);
+    queryClient.invalidateQueries();
+  };
+
+  const handleLogout = async () => {
+    try {
+      await dataAdapter.logout();
+    } catch {
+      setSession(null);
+    }
+    queryClient.clear();
+  };
+
+  const handleChangeOwnPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdError(null);
+    if (!curPwd || newPwd.length < 8) {
+      setPwdError('Ingrese la clave actual y una nueva de al menos 8 caracteres.');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setPwdError('Las contraseñas nuevas no coinciden.');
+      return;
+    }
+    setSavingPwd(true);
+    try {
+      const res = await dataAdapter.changePassword(curPwd, newPwd);
+      setNewRecovery(res.newRecoveryCode);
+      setCurPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      pushBanner({
+        intent: 'success',
+        title: 'Contraseña actualizada',
+        body: 'Se cerraron las demás sesiones activas y se generó un nuevo código de recuperación.',
+      });
+    } catch (err) {
+      setPwdError(err instanceof Error ? err.message : 'No se pudo cambiar la contraseña.');
+    } finally {
+      setSavingPwd(false);
+    }
+  };
 
   const shellClass = reduceTransparency
     ? effectiveMode === 'dark'
@@ -199,7 +280,7 @@ function WorkspaceShell() {
     <FluentProvider theme={fluentTheme} style={{ height: '100%' }}>
       <div className={shellClass} style={{ height: '100vh', width: '100vw' }}>
         {!sessionUser ? (
-          <AuthGate onAuthenticated={setSessionUser} />
+          <AuthGate onAuthenticated={handleAuthenticated} />
         ) : (
           <div className={styles.shell}>
             {/* Panel lateral Windows 11 */}
@@ -258,19 +339,42 @@ function WorkspaceShell() {
               <div className={styles.sidebarFooter}>
                 {!sidebarCollapsed && (
                   <div style={{ padding: '0 6px' }}>
-                    <Text size={200} weight="semibold" style={{ display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <Text
+                      size={200}
+                      weight="semibold"
+                      style={{ display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                    >
                       {sessionUser.displayName}
                     </Text>
                     <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                      {sessionUser.role === 'admin' ? 'Administrador' : sessionUser.canExport ? 'Lector (exportar sí)' : 'Lector (sin exportar)'}
+                      {sessionUser.role === 'admin'
+                        ? 'Administrador'
+                        : sessionUser.canExport
+                          ? 'Lector (exportar sí)'
+                          : 'Lector (sin exportar)'}
                     </Text>
                   </div>
+                )}
+                {IS_TAURI_RUNTIME && (
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    icon={<KeyRegular />}
+                    onClick={() => {
+                      setPwdError(null);
+                      setNewRecovery(null);
+                      setPwdDialogOpen(true);
+                    }}
+                    style={{ justifyContent: sidebarCollapsed ? 'center' : 'flex-start' }}
+                  >
+                    {!sidebarCollapsed && 'Cambiar clave'}
+                  </Button>
                 )}
                 <Button
                   size="small"
                   appearance="subtle"
                   icon={<SignOutRegular />}
-                  onClick={() => setSessionUser(null)}
+                  onClick={handleLogout}
                   style={{ justifyContent: sidebarCollapsed ? 'center' : 'flex-start' }}
                 >
                   {!sidebarCollapsed && 'Cerrar sesión'}
@@ -389,6 +493,68 @@ function WorkspaceShell() {
           </div>
         )}
       </div>
+
+      <Dialog open={pwdDialogOpen} onOpenChange={(_, d) => !d.open && setPwdDialogOpen(false)}>
+        <DialogSurface style={{ maxWidth: '420px' }}>
+          <form onSubmit={handleChangeOwnPassword}>
+            <DialogBody>
+              <DialogTitle>Cambiar contraseña</DialogTitle>
+              <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {pwdError && (
+                  <MessageBar intent="error">
+                    <MessageBarBody>{pwdError}</MessageBarBody>
+                  </MessageBar>
+                )}
+                {newRecovery ? (
+                  <MessageBar intent="success" layout="multiline">
+                    <MessageBarBody>
+                      <MessageBarTitle>Nuevo código de recuperación (única vista)</MessageBarTitle>
+                      Guarde este código: <strong className="mono-num">{newRecovery}</strong>
+                    </MessageBarBody>
+                  </MessageBar>
+                ) : (
+                  <>
+                    <Field label="Contraseña actual *">
+                      <Input
+                        type="password"
+                        value={curPwd}
+                        onChange={(_, d) => setCurPwd(d.value)}
+                        autoComplete="current-password"
+                      />
+                    </Field>
+                    <Field label="Nueva contraseña (mín. 8 caracteres) *">
+                      <Input
+                        type="password"
+                        value={newPwd}
+                        onChange={(_, d) => setNewPwd(d.value)}
+                        autoComplete="new-password"
+                      />
+                    </Field>
+                    <Field label="Confirmar nueva contraseña *">
+                      <Input
+                        type="password"
+                        value={confirmPwd}
+                        onChange={(_, d) => setConfirmPwd(d.value)}
+                        autoComplete="new-password"
+                      />
+                    </Field>
+                  </>
+                )}
+              </DialogContent>
+              <DialogActions>
+                <Button appearance="secondary" onClick={() => setPwdDialogOpen(false)}>
+                  {newRecovery ? 'Cerrar' : 'Cancelar'}
+                </Button>
+                {!newRecovery && (
+                  <Button type="submit" appearance="primary" disabled={savingPwd}>
+                    {savingPwd ? 'Guardando…' : 'Actualizar'}
+                  </Button>
+                )}
+              </DialogActions>
+            </DialogBody>
+          </form>
+        </DialogSurface>
+      </Dialog>
     </FluentProvider>
   );
 }
