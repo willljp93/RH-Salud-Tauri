@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4 — 2026-12-25
+
+### Corregido (CI run #4 — 3 diffs finales de `cargo fmt`)
+- `crates/rh-core/src/money.rs`: envuelto `return Err(RhError::Validation("Importe Excel fuera de rango i64.".into()));` en multilínea según `rustfmt`.
+- `crates/rh-core/src/tests.rs`: reducido a un solo espacio antes de `//` en `Data::Int(100), // O: SIUM (oculta, SÍ suma)`.
+- `crates/rh-core/src/tests.rs`: envueltas las dos llamadas `assert!(parsed.audit_items.iter().any(...));` (`total_mismatch` y `group_normalized`) como cadenas multilínea según `rustfmt`.
+
 ## 0.1.3 — 2026-12-25
 
 ### Corregido (CI run #3 — `cargo fmt --check`)

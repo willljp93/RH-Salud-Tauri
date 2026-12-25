@@ -88,7 +88,7 @@ fn separator_rows_never_become_workers() {
             Data::Empty,
             Data::Empty,
             Data::Empty,
-            Data::Int(100),  // O: SIUM (oculta, SÍ suma)
+            Data::Int(100), // O: SIUM (oculta, SÍ suma)
             Data::Empty,
             Data::Empty,
             Data::Empty,
@@ -108,8 +108,14 @@ fn separator_rows_never_become_workers() {
     assert_eq!(parsed.workers.len(), 1);
     assert_eq!(parsed.workers[0].estamento, "Médicos");
     assert_eq!(parsed.workers[0].calculated_total_cents.0, 550_000);
-    assert!(parsed.audit_items.iter().any(|a| a.kind == "total_mismatch"));
-    assert!(parsed.audit_items.iter().any(|a| a.kind == "group_normalized"));
+    assert!(parsed
+        .audit_items
+        .iter()
+        .any(|a| a.kind == "total_mismatch"));
+    assert!(parsed
+        .audit_items
+        .iter()
+        .any(|a| a.kind == "group_normalized"));
 }
 
 #[test]

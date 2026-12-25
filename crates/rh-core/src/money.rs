@@ -167,7 +167,9 @@ impl MoneyCents {
         }
         let cents = (value * 100.0).round();
         if cents < (i64::MIN as f64) || cents > (i64::MAX as f64) {
-            return Err(RhError::Validation("Importe Excel fuera de rango i64.".into()));
+            return Err(RhError::Validation(
+                "Importe Excel fuera de rango i64.".into(),
+            ));
         }
         Ok(Self(cents as i64))
     }
