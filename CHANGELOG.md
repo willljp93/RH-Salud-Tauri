@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5 — 2026-12-25
+
+### Corregido (CI run #5 — 3 diffs de `cargo fmt`)
+- `crates/rh-core/src/auth.rs`: envuelto `return Err(RhError::Auth("Esta cuenta se encuentra deshabilitada.".into()));` en multilínea según `rustfmt`.
+- `crates/rh-core/src/models.rs`: formateadas en multilínea las variantes struct de `ExportScope` (`SingleMonth`, `Range`, `FullYear`) con un campo por línea y comas finales.
+- `crates/rh-core/src/money.rs`: envuelto `return Err(RhError::Validation("Valor Excel no finito (NaN/Inf).".into()));` en multilínea según `rustfmt`.
+
 ## 0.1.4 — 2026-12-25
 
 ### Corregido (CI run #4 — 3 diffs finales de `cargo fmt`)

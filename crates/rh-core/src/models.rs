@@ -247,9 +247,16 @@ pub struct ImportSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportScope {
-    SingleMonth { month_id: String },
-    Range { from_period: String, to_period: String },
-    FullYear { year: i32 },
+    SingleMonth {
+        month_id: String,
+    },
+    Range {
+        from_period: String,
+        to_period: String,
+    },
+    FullYear {
+        year: i32,
+    },
     CleanTemplate,
 }
 

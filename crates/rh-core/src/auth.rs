@@ -124,7 +124,9 @@ pub fn login(conn: &Connection, username: &str, password: &str) -> RhResult<User
 
     let (user, hash) = row.map_err(|_| RhError::Auth("Credenciales inválidas.".into()))?;
     if !user.active {
-        return Err(RhError::Auth("Esta cuenta se encuentra deshabilitada.".into()));
+        return Err(RhError::Auth(
+            "Esta cuenta se encuentra deshabilitada.".into(),
+        ));
     }
     if !verify_secret(password, &hash) {
         return Err(RhError::Auth("Credenciales inválidas.".into()));
