@@ -64,6 +64,43 @@ fn cell_to_text(cell: &Data) -> String {
     }
 }
 
+fn fold_diacritic(c: char) -> char {
+    match c {
+        'á' | 'à' | 'ä' | 'â' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'ñ' => 'n',
+        other => other,
+    }
+}
+
+fn normalize_separator_text(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            normalized.push(fold_diacritic(lower));
+        }
+        prev_space = false;
+    }
+    normalized.trim_end().to_string()
+}
+
+fn is_edge_count_char(c: char) -> bool {
+    c.is_ascii_digit()
+        || c.is_whitespace()
+        || matches!(c, '(' | ')' | '[' | ']' | '-' | ':' | '.' | ',')
+}
+
 /// Detecta si una fila es separadora de estamento o subsección de vínculo (Pluriempleo / Contrato Determinado).
 /// Regla: sin Cat, sin CI, sin Cargo y sin Salario Escala, pero con texto en columna A.
 pub fn classify_separator(
@@ -85,24 +122,29 @@ pub fn classify_separator(
         return None;
     }
 
-    let lower = a.to_lowercase();
-    if lower.contains("pluriempleo") {
+    let norm = normalize_separator_text(a);
+    let cleaned = norm.trim_matches(is_edge_count_char);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.contains("pluriempleo") {
         return Some(SeparatorKind::Vinculo("Pluriempleo".to_string()));
     }
-    if lower.contains("contrato determinado") {
+    if cleaned.contains("contrato determinado") {
         return Some(SeparatorKind::Vinculo("Contrato Determinado".to_string()));
     }
-    if lower.contains("misión") || lower.contains("mision") {
+    if cleaned.contains("mision") {
         return Some(SeparatorKind::Vinculo("Misión".to_string()));
     }
+    // Filas de resumen ("TOTAL MÉDICOS") se ignoran sin alterar el estamento vigente.
+    if cleaned.contains("total") || cleaned.contains("resumen") || cleaned.contains("subtot") {
+        return Some(SeparatorKind::Ignore);
+    }
     for est in ESTAMENTOS {
-        if lower.contains(&est.to_lowercase()) {
+        let est_norm = normalize_separator_text(est);
+        if cleaned.contains(&est_norm) {
             return Some(SeparatorKind::Estamento((*est).to_string()));
         }
-    }
-    // Heurística adicional para encabezados de conteo como "MEDICOS (42)" o "ENFERMERÍA TÉCNICA 18"
-    if lower.contains("total") || lower.contains("resumen") || lower.contains("subtot") {
-        return Some(SeparatorKind::Ignore);
     }
     None
 }

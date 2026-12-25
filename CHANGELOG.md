@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 — 2026-12-25
+
+### Corregido (CI run #8 — `tests::separator_rows_never_become_workers`)
+- `crates/rh-core/src/excel.rs`: corregido `classify_separator` añadiendo normalización de diacríticos, mayúsculas, espacios/NBSP y recorte de conteos/signos al inicio y final (`"MEDICOS (42)"`, `"12\u{00a0}Médicos"`), manteniendo `Pluriempleo`, `Contrato Determinado` y `Misión` como vínculo e ignorando filas de resumen (`TOTAL`, `RESUMEN`, `SUBTOT`) antes de buscar estamentos.
+- `crates/rh-core/src/tests.rs`: conservadas intactas las aserciones existentes y añadidas regresiones para conteo delante con NBSP, `Contrato Determinado` con doble espacio y fila `TOTAL MÉDICOS`.
+
 ## 0.1.7 — 2026-12-25
 
 ### Corregido (CI run #7 — `clippy::collapsible_str_replace`)

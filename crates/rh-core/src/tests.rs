@@ -69,6 +69,16 @@ fn separator_rows_never_become_workers() {
     let sub = classify_separator("PLURIEMPLEO", "", "", "", "");
     assert_eq!(sub, Some(SeparatorKind::Vinculo("Pluriempleo".to_string())));
 
+    let lead = classify_separator("12\u{00a0}Médicos", "", "", "", "");
+    assert_eq!(lead, Some(SeparatorKind::Estamento("Médicos".to_string())));
+
+    let cd = classify_separator("3 Contrato  Determinado", "", "", "", "");
+    let expected_cd = SeparatorKind::Vinculo("Contrato Determinado".to_string());
+    assert_eq!(cd, Some(expected_cd));
+
+    let total = classify_separator("TOTAL MÉDICOS", "", "", "", "");
+    assert_eq!(total, Some(SeparatorKind::Ignore));
+
     let rows = vec![
         vec![Data::String("TITULO".into())],
         vec![Data::String("ENCABEZADO".into())],
