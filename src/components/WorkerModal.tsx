@@ -239,7 +239,7 @@ export function WorkerModal({
         continue;
       }
       const parsed = parseCubanMoneyToCents(raw);
-      if (!parsed.ok) {
+      if (parsed.ok === false) {
         nextMoneyErrors[col.key] = parsed.error;
       } else {
         nextFields[col.key] = parsed.cents;

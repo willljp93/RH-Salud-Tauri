@@ -338,7 +338,7 @@ export function AdminPage() {
                 appearance="subtle"
                 onClick={async () => {
                   const parsed = parseCubanMoneyToCents(draft);
-                  if (!parsed.ok) {
+                  if (parsed.ok === false) {
                     pushBanner({ intent: 'error', title: 'Importe inválido', body: parsed.error });
                     return;
                   }
