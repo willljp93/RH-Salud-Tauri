@@ -8,7 +8,7 @@ use rh_core::auth::{
 };
 use rh_core::db::{create_verified_backup, default_db_path, open_database};
 use rh_core::error::ErrorPayload;
-use rh_core::excel::{export_months_to_xlsx, parse_sheet_rows, preview_xlsx};
+use rh_core::excel::{export_months_to_xlsx, preview_xlsx, read_sheet_for_import};
 use rh_core::models::{
     BackupInfo, ImportSheetMapping, ImportSummary, MonthRecord, SheetPreview, UserAccount,
     WorkerRecord,
@@ -173,7 +173,14 @@ fn cmd_copy_month(
 ) -> Result<MonthRecord, ErrorPayload> {
     let user = require_session(&state)?;
     let mut conn = state.conn.lock().unwrap();
-    copy_month(&mut conn, &user, &source_month_id, &target_period, &target_label).map_err(map_err)
+    copy_month(
+        &mut conn,
+        &user,
+        &source_month_id,
+        &target_period,
+        &target_label,
+    )
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -203,30 +210,24 @@ fn cmd_import_excel(
     let user = require_session(&state)?;
     require_admin(&user).map_err(map_err)?;
 
-    let conn = state.conn.lock().unwrap();
+    let mut conn = state.conn.lock().unwrap();
     let backup = create_verified_backup(&conn, &state.db_path).map_err(map_err)?;
-
-    let mut wb = calamine::open_workbook_auto(&file_path).map_err(|e| ErrorPayload {
-        code: "EXCEL_READ_ERROR",
-        message: e.to_string(),
-    })?;
-    use calamine::Reader;
+    let excel_path = PathBuf::from(&file_path);
 
     let mut summaries = Vec::new();
     for map in mappings.into_iter().filter(|m| m.selected) {
-        let range = wb.worksheet_range(&map.sheet_name).map_err(|e| ErrorPayload {
-            code: "EXCEL_READ_ERROR",
-            message: format!("Hoja '{}': {e}", map.sheet_name),
-        })?;
-        let rows: Vec<Vec<calamine::Data>> = range.rows().map(|r| r.to_vec()).collect();
         let month_id = format!("m-{}", uuid::Uuid::new_v4());
-        let parsed = parse_sheet_rows(&month_id, &rows);
+        let parsed = read_sheet_for_import(&excel_path, &map.sheet_name, &month_id)
+            .map_err(map_err)?;
         let now = chrono::Utc::now().to_rfc3339();
 
-        let tx = conn.unchecked_transaction().map_err(|e| map_err(e.into()))?;
+        let tx = conn.transaction().map_err(|e| map_err(e.into()))?;
         if map.replace_existing {
-            tx.execute("DELETE FROM months WHERE period = ?1", params![map.target_period])
-                .map_err(|e| map_err(e.into()))?;
+            tx.execute(
+                "DELETE FROM months WHERE period = ?1",
+                params![map.target_period],
+            )
+            .map_err(|e| map_err(e.into()))?;
         }
         tx.execute(
             "INSERT INTO months (month_id, period, label, closed, source_note, created_at, updated_at)

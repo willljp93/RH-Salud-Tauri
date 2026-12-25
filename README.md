@@ -50,14 +50,14 @@ Aplicación de escritorio Windows profesional, no comercial y bajo licencia **MI
 ## Desarrollo y pruebas
 
 ```bash
-# Frontend / vista previa web
-npm install
-npm run dev
+# Frontend / vista previa web (el repositorio usa bun.lock)
+bun install --frozen-lockfile
+bun run dev
 
 # Núcleo Rust (en entorno con toolchain Rust instalado)
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-> Nota de lockfile Rust: antes de activar `--locked` en CI, ejecute `cargo generate-lockfile` localmente y haga commit de `Cargo.lock`.
+> Nota de lockfiles en CI (`.github/workflows/windows-ci.yml`): el frontend usa `bun.lock` con `oven-sh/setup-bun` (sin `cache: npm` en `setup-node`). Si `Cargo.lock` aún no está versionado, el workflow ejecuta `cargo generate-lockfile` antes de `clippy`/`test`/`build` y conserva `--locked` a continuación; se recomienda generar y hacer commit de `Cargo.lock` en una máquina con Rust instalado para fijar versiones de forma reproducible.

@@ -13,10 +13,7 @@ use crate::money::MoneyCents;
 /// - CI inválido o que no tiene 11 dígitos
 /// - Grupo escala normalizado (X1 / x)
 /// - CI duplicados dentro del mismo mes
-pub fn audit_month_workers(
-    month_id: &str,
-    workers: &[WorkerRecord],
-) -> Vec<AuditItem> {
+pub fn audit_month_workers(month_id: &str, workers: &[WorkerRecord]) -> Vec<AuditItem> {
     let mut items = Vec::new();
     let mut ci_counts: HashMap<String, usize> = HashMap::new();
     let now = Utc::now().to_rfc3339();

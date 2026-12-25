@@ -12,7 +12,9 @@ use crate::db::run_migrations;
 use crate::excel::{classify_separator, parse_sheet_rows, SeparatorKind};
 use crate::models::{Role, WorkerRecord};
 use crate::money::MoneyCents;
-use crate::service::{apply_salary_scales_to_open_months, compare_months, copy_month, create_empty_month};
+use crate::service::{
+    apply_salary_scales_to_open_months, compare_months, copy_month, create_empty_month,
+};
 
 #[test]
 fn cuban_money_parses_thousands_not_decimal() {

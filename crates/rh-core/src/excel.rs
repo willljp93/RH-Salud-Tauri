@@ -163,6 +163,20 @@ pub fn preview_xlsx(path: &Path) -> RhResult<Vec<SheetPreview>> {
     Ok(previews)
 }
 
+/// Lee y procesa una sola hoja `.xlsx` desde `rh-core` (evita dependencias `calamine` en la capa UI).
+pub fn read_sheet_for_import(
+    path: &Path,
+    sheet_name: &str,
+    month_id: &str,
+) -> RhResult<ParsedSheetResult> {
+    let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
+    let range = wb
+        .worksheet_range(sheet_name)
+        .map_err(|e| RhError::ExcelRead(format!("Hoja '{sheet_name}': {e}")))?;
+    let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
+    Ok(parse_sheet_rows(month_id, &rows))
+}
+
 pub fn detect_month_from_sheet_name(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
     let month = [
@@ -187,7 +201,7 @@ pub fn detect_month_from_sheet_name(name: &str) -> Option<String> {
     // Busca año 4 dígitos si aparece en el nombre de hoja; si no, None para pedir al usuario.
     let year = lower
         .split(|c: char| !c.is_ascii_digit())
-        .find(|s| s.len() == 4 && (s.starts_with("20")));
+        .find(|s| s.len() == 4 && s.starts_with("20"));
     year.map(|y| format!("{y}-{month}"))
 }
 
@@ -491,8 +505,9 @@ pub fn export_months_to_xlsx(
             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
 
         // Fila 1 combinada: título institucional
+        let title = format!("PLANTILLA Y NÓMINA — {}", month.label.to_uppercase());
         sheet
-            .merge_range(0, 0, 0, 25, &format!("PLANTILLA Y NÓMINA — {}", month.label.to_uppercase()), &header_fmt)
+            .merge_range(0, 0, 0, 25, &title, &header_fmt)
             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
 
         // Fila 2: encabezados de columna
@@ -501,9 +516,9 @@ pub fn export_months_to_xlsx(
                 .write_string_with_format(1, c as u16, *h, &header_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
         }
-        sheet.set_column_width(0, 32).ok();
-        sheet.set_column_width(3, 15).ok();
-        sheet.set_column_width(4, 28).ok();
+        sheet.set_column_width(0, 32.0).ok();
+        sheet.set_column_width(3, 15.0).ok();
+        sheet.set_column_width(4, 28.0).ok();
 
         let mut row_cursor: u32 = 2;
         let mut last_estamento = String::new();
@@ -511,7 +526,10 @@ pub fn export_months_to_xlsx(
         for w in workers {
             if w.estamento != last_estamento {
                 last_estamento = w.estamento.clone();
-                let count = workers.iter().filter(|x| x.estamento == last_estamento).count();
+                let count = workers
+                    .iter()
+                    .filter(|x| x.estamento == last_estamento)
+                    .count();
                 sheet
                     .merge_range(
                         row_cursor,
@@ -528,11 +546,19 @@ pub fn export_months_to_xlsx(
             sheet
                 .write_string_with_format(row_cursor, 0, &w.nombre, &text_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-            sheet.write_string_with_format(row_cursor, 1, &w.categoria, &text_fmt).ok();
-            sheet.write_string_with_format(row_cursor, 2, &w.grupo, &text_fmt).ok();
+            sheet
+                .write_string_with_format(row_cursor, 1, &w.categoria, &text_fmt)
+                .ok();
+            sheet
+                .write_string_with_format(row_cursor, 2, &w.grupo, &text_fmt)
+                .ok();
             // Guardar CI como texto de 11 dígitos para jamás perder ceros iniciales.
-            sheet.write_string_with_format(row_cursor, 3, &w.ci, &text_fmt).ok();
-            sheet.write_string_with_format(row_cursor, 4, &w.cargo, &text_fmt).ok();
+            sheet
+                .write_string_with_format(row_cursor, 3, &w.ci, &text_fmt)
+                .ok();
+            sheet
+                .write_string_with_format(row_cursor, 4, &w.cargo, &text_fmt)
+                .ok();
 
             for &(col_idx, key) in MONEY_COLUMN_MAP {
                 let cents = w

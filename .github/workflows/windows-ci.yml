@@ -11,23 +11,35 @@ permissions:
   contents: read
 
 jobs:
-  check-and-build-windows:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Node.js
+      - name: Setup Node.js (sin cache npm; el repo usa bun.lock)
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "22"
-          cache: npm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c018a4a4087 # v2.2.0
+        with:
+          bun-version: latest
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master (stable)
         with:
           toolchain: stable
           components: rustfmt, clippy
+
+      - name: Ensure Cargo.lock exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Cargo.lock)) {
+            Write-Host "Cargo.lock no encontrado en el repositorio; generándolo antes de clippy/test/build."
+            cargo generate-lockfile
+          }
 
       - name: Check formatting (cargo fmt)
         run: cargo fmt --all -- --check
@@ -38,14 +50,17 @@ jobs:
       - name: Run Rust unit tests (--locked)
         run: cargo test --workspace --locked
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install frontend dependencies (bun.lock)
+        run: bun install --frozen-lockfile
+
+      - name: Type-check frontend
+        run: bun run lint
 
       - name: Build frontend
-        run: npm run build
+        run: bun run build
 
       - name: Build Tauri 2 installer and portable executable
-        run: npx tauri build -- --locked
+        run: bunx @tauri-apps/cli@2 build -- --locked
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
