@@ -458,7 +458,10 @@ pub fn save_schema_column(
     let (ft_str, locked_base) = match existing {
         Some((old_ft, 1)) => (old_ft, 1_i64),
         Some((_, 0)) => (field_type_to_str(col.field_type).to_string(), 0_i64),
-        _ => (field_type_to_str(col.field_type).to_string(), col.locked_base as i64),
+        _ => (
+            field_type_to_str(col.field_type).to_string(),
+            col.locked_base as i64,
+        ),
     };
 
     let tx = conn.transaction()?;
@@ -574,7 +577,12 @@ pub fn save_catalog_item(
         item.id.trim().to_string()
     };
     let code = if item.code.trim().is_empty() {
-        item.label.trim().chars().take(4).collect::<String>().to_uppercase()
+        item.label
+            .trim()
+            .chars()
+            .take(4)
+            .collect::<String>()
+            .to_uppercase()
     } else {
         item.code.trim().to_string()
     };
@@ -646,7 +654,11 @@ pub fn save_salary_scale(
         let msg = "El salario escala no puede ser negativo.";
         return Err(RhError::Validation(msg.into()));
     }
-    if let Some(eff) = scale.effective_from.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(eff) = scale
+        .effective_from
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         validate_period(eff)?;
     }
 
@@ -847,11 +859,7 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
     let items = if start >= filtered_count {
         Vec::new()
     } else {
-        filtered
-            .into_iter()
-            .skip(start)
-            .take(page_size)
-            .collect()
+        filtered.into_iter().skip(start).take(page_size).collect()
     };
 
     Ok(WorkerPageResult {
@@ -1097,7 +1105,10 @@ fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) ->
     match widget.metric.as_str() {
         "count" => workers.len() as i64,
         "vacantes" => workers.iter().filter(|w| !w.plaza_ocupada).count() as i64,
-        "pluriempleo" => workers.iter().filter(|w| w.vinculo == "Pluriempleo").count() as i64,
+        "pluriempleo" => workers
+            .iter()
+            .filter(|w| w.vinculo == "Pluriempleo")
+            .count() as i64,
         "mision" => workers
             .iter()
             .filter(|w| w.en_mision || w.vinculo == "Misión")

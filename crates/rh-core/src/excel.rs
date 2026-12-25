@@ -418,9 +418,8 @@ pub fn parse_sheet_rows_with_overrides(
                 }
                 Err(err_msg) => {
                     let row_num = idx + 1;
-                    let msg = format!(
-                        "Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero."
-                    );
+                    let msg =
+                        format!("Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero.");
                     row_errors.push(msg.clone());
                     audit_items.push(AuditItem {
                         id: Uuid::new_v4().to_string(),
@@ -981,11 +980,8 @@ pub fn export_months_with_schema_to_xlsx(
                     }
                     _ => {
                         if col.field_type == FieldType::Money {
-                            let cents = w
-                                .fields
-                                .get(&col.key)
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
+                            let cents =
+                                w.fields.get(&col.key).and_then(|v| v.as_i64()).unwrap_or(0);
                             sheet
                                 .write_number_with_format(
                                     row_cursor,

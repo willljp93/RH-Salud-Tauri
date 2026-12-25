@@ -129,7 +129,7 @@ fn separator_rows_never_become_workers() {
             Data::Float(90010112345.0),
             Data::String("Médico Especialista".into()),
             Data::Int(5000), // F: Sal Escala
-            Data::Int(8), // G: Antig. años (oculta, no suma)
+            Data::Int(8),   // G: Antig. años (oculta, no suma)
             Data::Int(400), // H: Antigüedad
             Data::Empty,
             Data::Empty,
@@ -200,8 +200,8 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
 
     // Usar el código regenerado funciona una vez y devuelve uno nuevo
     let rec1 = &changed.new_recovery_code;
-    let reset1 = reset_password_with_recovery_code(&conn, "admin_test", rec1, "FinalClave2027!")
-        .unwrap();
+    let reset1 =
+        reset_password_with_recovery_code(&conn, "admin_test", rec1, "FinalClave2027!").unwrap();
     assert_ne!(reset1.new_recovery_code, changed.new_recovery_code);
 
     // Reutilizar el código anterior falla (un solo uso)
