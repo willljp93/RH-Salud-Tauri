@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 — 2026-12-25
+
+### Corregido (CI run #6 — incompatibilidad `calamine 0.26.1` + `zip 2.6.1`)
+- Actualizado `calamine` en `Cargo.toml` (workspace, heredado por `crates/rh-core/Cargo.toml`) de `"0.26"` a `"0.30"` (licencia MIT), eliminando la dependencia de `zip 2.x` que provocaba `error[E0107]` sobre `ZipArchive<R>` al resolverse `zip 2.6.1`.
+- Verificada la compatibilidad de la API usada en `crates/rh-core/src/excel.rs` y `tests.rs` (`open_workbook_auto`, `Data`, `Reader`, `sheet_names`, `worksheet_range`, `range.rows`). No se modificó ningún archivo `.rs` ya formateado.
+
 ## 0.1.5 — 2026-12-25
 
 ### Corregido (CI run #5 — 3 diffs de `cargo fmt`)
