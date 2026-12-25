@@ -636,9 +636,8 @@ pub fn save_salary_scale(
     require_admin(actor)?;
     let grupo = scale.grupo.trim().to_uppercase();
     if grupo.is_empty() {
-        return Err(RhError::Validation(
-            "El grupo escala es obligatorio.".into(),
-        ));
+        let msg = "El grupo escala es obligatorio.";
+        return Err(RhError::Validation(msg.into()));
     }
     if scale.salario_escala_cents.0 < 0 {
         return Err(RhError::Validation(

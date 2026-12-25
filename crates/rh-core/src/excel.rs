@@ -63,11 +63,7 @@ fn excel_col_to_index(col: &str) -> Option<usize> {
     idx.checked_sub(1)
 }
 
-fn resolve_col_index(
-    key: &str,
-    default_idx: usize,
-    overrides: &BTreeMap<String, String>,
-) -> usize {
+fn resolve_col_index(key: &str, default_idx: usize, overrides: &BTreeMap<String, String>) -> usize {
     overrides
         .get(key)
         .and_then(|s| excel_col_to_index(s))

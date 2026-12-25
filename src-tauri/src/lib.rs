@@ -101,8 +101,7 @@ fn cmd_bootstrap_admin(
     password: String,
 ) -> Result<BootstrapResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let res = bootstrap_admin(&conn, &username, &display_name, &password)
-        .map_err(map_err)?;
+    let res = bootstrap_admin(&conn, &username, &display_name, &password).map_err(map_err)?;
     if let Ok(mut guard) = state.active_token.lock() {
         *guard = Some(res.session.token.clone());
     }
@@ -198,8 +197,7 @@ fn cmd_admin_reset_user_password(
 ) -> Result<AdminUserSaveResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
-    admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password)
-        .map_err(map_err)
+    admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password).map_err(map_err)
 }
 
 #[tauri::command]

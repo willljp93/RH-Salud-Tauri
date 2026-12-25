@@ -417,9 +417,8 @@ pub fn change_password(
             false,
             "Contraseña actual incorrecta.",
         );
-        return Err(RhError::Auth(
-            "La contraseña actual es incorrecta.".into(),
-        ));
+        let msg = "La contraseña actual es incorrecta.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     let pw_hash = hash_secret(new_password)?;
@@ -524,9 +523,8 @@ pub fn reset_password_with_recovery_code(
             false,
             "Código de recuperación incorrecto.",
         );
-        return Err(RhError::Auth(
-            "Código de recuperación inválido.".into(),
-        ));
+        let msg = "Código de recuperación inválido.";
+        return Err(RhError::Auth(msg.into()));
     }
 
     let new_hash = hash_secret(new_password)?;
