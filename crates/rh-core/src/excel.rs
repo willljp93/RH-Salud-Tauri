@@ -604,7 +604,7 @@ fn enrich_detected_column_types(
     let type_by_key: HashMap<&str, FieldType> =
         schema.iter().map(|c| (c.key.as_str(), c.field_type)).collect();
     for col in cols.iter_mut() {
-        if let Some(ref k) = col.mapped_key {
+        if let Some(k) = &col.mapped_key {
             if let Some(&ft) = type_by_key.get(k.as_str()) {
                 col.inferred_type = Some(ft);
                 continue;
@@ -755,7 +755,7 @@ fn build_positional_detected_columns(
         }
     }
     for col in schema {
-        if let Some(ref letter) = col.excel_col {
+        if let Some(letter) = &col.excel_col {
             if let Some(idx) = excel_col_to_index(letter) {
                 reverse_map.entry(idx).or_insert_with(|| col.key.clone());
             }
@@ -1000,7 +1000,7 @@ pub fn analyze_xlsx_with_db(
             .and_then(|m| m.get(&name))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if let Some(ref p) = override_period {
+        if let Some(p) = &override_period {
             validate_period(p)?;
         }
         let diff_period = override_period.or_else(|| detected_period.clone());
@@ -1077,7 +1077,7 @@ pub fn analyze_xlsx_with_db(
             }
         }
 
-        let diff_vs_db = if let Some(ref period) = diff_period {
+        let diff_vs_db = if let Some(period) = &diff_period {
             let db_month = existing_months.iter().find(|m| &m.period == period);
             let mut new_workers_count = 0_usize;
             let mut updated_workers_count = 0_usize;
@@ -1095,25 +1095,16 @@ pub fn analyze_xlsx_with_db(
                     if !dw.ci.trim().is_empty() {
                         db_by_slot.insert((dw.ci.clone(), dw.plaza.clone()), dw);
                     } else if !dw.plaza_ocupada {
-                        db_vacant_queues
-                            .entry((
-                                dw.estamento.clone(),
-                                dw.cargo.clone(),
-                                dw.plaza.clone(),
-                            ))
-                            .or_default()
-                            .push_back(dw);
+                        let key = (dw.estamento.clone(), dw.cargo.clone(), dw.plaza.clone());
+                        db_vacant_queues.entry(key).or_default().push_back(dw);
                     }
                 }
                 let mut matched_ids = HashSet::new();
                 for pw in &parsed.workers {
                     if pw.ci.trim().is_empty() {
                         if !pw.plaza_ocupada {
-                            if let Some(q) = db_vacant_queues.get_mut(&(
-                                pw.estamento.clone(),
-                                pw.cargo.clone(),
-                                pw.plaza.clone(),
-                            )) {
+                            let key = (pw.estamento.clone(), pw.cargo.clone(), pw.plaza.clone());
+                            if let Some(q) = db_vacant_queues.get_mut(&key) {
                                 if let Some(dw) = q.pop_front() {
                                     matched_ids.insert(dw.id.as_str());
                                     unchanged_workers_count += 1;
@@ -1302,13 +1293,7 @@ pub fn read_sheet_for_import_with_areas(
         .worksheet_range(sheet_name)
         .map_err(|e| RhError::ExcelRead(format!("Hoja '{sheet_name}': {e}")))?;
     let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-    Ok(parse_sheet_rows_with_areas(
-        month_id,
-        &rows,
-        overrides,
-        schema,
-        known_areas,
-    ))
+    Ok(parse_sheet_rows_with_areas(month_id, &rows, overrides, schema, known_areas))
 }
 
 pub fn detect_month_from_sheet_name(name: &str) -> Option<String> {
@@ -2670,7 +2655,7 @@ pub fn import_workbook_with_options(
 
     let file_bytes = std::fs::read(excel_path)?;
     let actual_sha256 = sha256_hex(&file_bytes);
-    if let Some(ref expected) = options.expected_file_sha256 {
+    if let Some(expected) = &options.expected_file_sha256 {
         let trimmed = expected.trim();
         if !trimmed.is_empty() && trimmed != actual_sha256 {
             let msg = "El archivo Excel cambió desde el último análisis. \
@@ -2838,7 +2823,7 @@ pub fn import_workbook_with_options(
                 }
                 audit_count = combined_audit.len();
                 save_audit_items(&tx, &combined_audit)?;
-            } else if let Some(ref existing_mid) = existing_month_id {
+            } else if let Some(existing_mid) = &existing_month_id {
                 tx.execute(
                     "UPDATE months SET updated_at = ?1, source_note = ?2 WHERE month_id = ?3",
                     params![
@@ -2967,7 +2952,7 @@ pub fn import_workbook_with_options(
 
                 let mut filtered_audit = Vec::new();
                 for mut item in combined_audit {
-                    if let Some(ref wid) = item.worker_id {
+                    if let Some(wid) = &item.worker_id {
                         if let Some(mapped_id) = id_remap.get(wid) {
                             item.worker_id = Some(mapped_id.clone());
                         }

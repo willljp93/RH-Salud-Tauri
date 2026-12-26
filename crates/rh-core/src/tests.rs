@@ -698,10 +698,8 @@ fn must_change_password_blocks_protected_commands_and_revokes_others() {
         require_password_changed(&s1.user),
         Err(RhError::MustChangePassword(_))
     ));
-    assert!(matches!(
-        require_admin(&s1.user),
-        Err(RhError::MustChangePassword(_))
-    ));
+    let res = require_admin(&s1.user);
+    assert!(matches!(res, Err(RhError::MustChangePassword(_))));
 
     change_password(&mut conn, &s1.token, &temp_pwd, "NuevaClave2029!").unwrap();
     let refreshed = validate_session(&conn, &s1.token).unwrap();
@@ -1288,10 +1286,8 @@ fn login_profiles_avatar_and_settings_roundtrip() {
     )
     .unwrap();
     assert_eq!(saved_ui.institution_name, "Hospital Provincial Demo");
-    assert_eq!(
-        get_system_ui_settings(&conn).unwrap().institution_name,
-        "Hospital Provincial Demo"
-    );
+    let loaded_ui = get_system_ui_settings(&conn).unwrap();
+    assert_eq!(loaded_ui.institution_name, "Hospital Provincial Demo");
 
     let win_cfg = WindowStateConfig {
         width: 1440,
@@ -1323,8 +1319,7 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.set_name("FEBRERO 2026").unwrap();
 
     // Encabezado doble estilo FEBRERO A-AA (columnas I-L y R-S sin texto, G/O/T/W/X ocultas)
-    ws.write_string(0, 0, "PLANILLA FICTICIA INSTITUCIÓN DEMO")
-        .unwrap();
+    ws.write_string(0, 0, "PLANILLA FICTICIA INSTITUCIÓN DEMO").unwrap();
     let hdr_row1 = [
         (0_u16, "Nombre y Apellidos"),
         (1, "Cat."),
@@ -1357,12 +1352,10 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.write_string(r, 0, "CUADROS (2)").unwrap();
     r += 1;
     for i in 0..2_u32 {
-        ws.write_string(r, 0, format!("Dirigente Ficticio {i}"))
-            .unwrap();
+        ws.write_string(r, 0, format!("Dirigente Ficticio {i}")).unwrap();
         ws.write_string(r, 1, "C").unwrap();
         ws.write_string(r, 2, "XIX").unwrap();
-        ws.write_string(r, 3, format!("810101000{:02}", i))
-            .unwrap();
+        ws.write_string(r, 3, format!("810101000{:02}", i)).unwrap();
         ws.write_string(r, 4, "Director Ficticio").unwrap();
         ws.write_number(r, 5, 5000.0).unwrap();
         ws.write_number(r, 6, 12.0).unwrap(); // G oculta: años, no suma
@@ -1385,8 +1378,7 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.write_string(r, 0, "MÉDICOS (402)").unwrap();
     r += 1;
     for i in 0..402_u32 {
-        ws.write_string(r, 0, format!("Médico Ficticio {i}"))
-            .unwrap();
+        ws.write_string(r, 0, format!("Médico Ficticio {i}")).unwrap();
         ws.write_string(r, 1, "T").unwrap();
         ws.write_string(r, 2, "X").unwrap();
         ws.write_string(r, 3, format!("850202{:05}", i)).unwrap();
@@ -1641,31 +1633,18 @@ fn idempotent_double_merge_preserves_vacants_card_ids_and_audit() {
     )
     .unwrap();
     assert_eq!(p2.total_count, 4);
-    assert_eq!(
-        p2.items
-            .iter()
-            .find(|w| w.ci == "90010112345")
-            .unwrap()
-            .id_tarjeta,
-        cid_uno
-    );
+    let uno_card = p2
+        .items
+        .iter()
+        .find(|w| w.ci == "90010112345")
+        .unwrap()
+        .id_tarjeta;
+    assert_eq!(uno_card, cid_uno);
     let auds_after = crate::audit::list_audit_items(&conn, Some(&mid)).unwrap();
-    assert_eq!(
-        auds_after
-            .iter()
-            .find(|a| a.id == grp_aud)
-            .unwrap()
-            .status,
-        AuditStatus::Applied
-    );
-    assert_eq!(
-        auds_after
-            .iter()
-            .find(|a| a.id == mis_aud)
-            .unwrap()
-            .status,
-        AuditStatus::Ignored
-    );
+    let grp_status = auds_after.iter().find(|a| a.id == grp_aud).unwrap().status;
+    assert_eq!(grp_status, AuditStatus::Applied);
+    let mis_status = auds_after.iter().find(|a| a.id == mis_aud).unwrap().status;
+    assert_eq!(mis_status, AuditStatus::Ignored);
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
@@ -1695,12 +1674,10 @@ fn column_overrides_validation_and_mode_scale_diffs() {
     // 4 filas con 5200 (moda) y 1 outlier con 9900
     for i in 0..5_u32 {
         let sal = if i < 4 { 5200.0 } else { 9900.0 };
-        ws.write_string(3 + i, 0, format!("Doc Moda {i}"))
-            .unwrap();
+        ws.write_string(3 + i, 0, format!("Doc Moda {i}")).unwrap();
         ws.write_string(3 + i, 1, "T").unwrap();
         ws.write_string(3 + i, 2, "XV").unwrap();
-        ws.write_string(3 + i, 3, format!("880101{:05}", i))
-            .unwrap();
+        ws.write_string(3 + i, 3, format!("880101{:05}", i)).unwrap();
         ws.write_string(3 + i, 4, "Médico").unwrap();
         ws.write_number(3 + i, 5, sal).unwrap();
         ws.write_number(3 + i, 25, sal).unwrap();
@@ -1855,26 +1832,21 @@ fn closed_months_danger_confirmations_and_cross_year_card_isolation() {
     ));
 
     // Confirmaciones escritas obligatorias y bloqueo de mes cerrado en Zona Peligrosa
+    let jan_id = &m26_jan.month_id;
+    let feb_id = &m26_feb.month_id;
     assert!(matches!(
-        delete_month_with_backup(&mut conn, &db_path, &admin, &m26_feb.month_id, "borrar"),
+        delete_month_with_backup(&mut conn, &db_path, &admin, feb_id, "borrar"),
         Err(RhError::Validation(_))
     ));
     assert!(matches!(
-        delete_month_with_backup(
-            &mut conn,
-            &db_path,
-            &admin,
-            &m26_jan.month_id,
-            "ELIMINAR MES"
-        ),
+        delete_month_with_backup(&mut conn, &db_path, &admin, jan_id, "ELIMINAR MES"),
         Err(RhError::MonthClosed(_))
     ));
     assert!(matches!(
-        clear_month_with_backup(&mut conn, &db_path, &admin, &m26_jan.month_id, "VACIAR MES"),
+        clear_month_with_backup(&mut conn, &db_path, &admin, jan_id, "VACIAR MES"),
         Err(RhError::MonthClosed(_))
     ));
-    clear_month_with_backup(&mut conn, &db_path, &admin, &m26_feb.month_id, "VACIAR MES")
-        .unwrap();
+    clear_month_with_backup(&mut conn, &db_path, &admin, feb_id, "VACIAR MES").unwrap();
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
@@ -2016,13 +1988,8 @@ fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
         w.es_cuadro = true;
         save_worker(&mut conn, &admin, w).unwrap();
     }
-    let mut other_cargo = sample_worker(
-        "",
-        &m_may.month_id,
-        "84010133333",
-        "Plantilla",
-        "Plantilla",
-    );
+    let mid = &m_may.month_id;
+    let mut other_cargo = sample_worker("", mid, "84010133333", "Plantilla", "Plantilla");
     other_cargo.cargo = "Médico General".into();
     save_worker(&mut conn, &admin, other_cargo).unwrap();
     let mut vac = sample_worker("", &m_may.month_id, "", "Plantilla", "Plantilla");
@@ -2243,15 +2210,9 @@ fn export_experimental_area_hidden_col_and_formulas_roundtrip() {
     save_worker(&mut conn, &admin, w).unwrap();
 
     let out_xlsx = tmp_dir.join("experimental_formulas.xlsx");
-    let count = export_workbook_from_db(
-        &conn,
-        &admin,
-        &out_xlsx,
-        ExportScope::SingleMonth {
-            month_id: m.month_id,
-        },
-    )
-    .unwrap();
+    let month_id = m.month_id;
+    let scope = ExportScope::SingleMonth { month_id };
+    let count = export_workbook_from_db(&conn, &admin, &out_xlsx, scope).unwrap();
     assert_eq!(count, 1);
 
     let analysis = analyze_xlsx_with_db(&conn, &out_xlsx, None, None).unwrap();
@@ -2264,4 +2225,3 @@ fn export_experimental_area_hidden_col_and_formulas_roundtrip() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
-

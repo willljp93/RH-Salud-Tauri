@@ -779,13 +779,9 @@ fn cmd_restore_backup(
         });
     }
     let path = validate_file_path(&backup_path, true, &["sqlite", "db"])?;
-    let res = restore_verified_backup(
-        &mut conn,
-        &state.db_path,
-        &path,
-        expected_sha256.as_deref(),
-    )
-    .map_err(map_err)?;
+    let expected = expected_sha256.as_deref();
+    let res = restore_verified_backup(&mut conn, &state.db_path, &path, expected);
+    let res = res.map_err(map_err)?;
     let detail = format!(
         "Restaurado respaldo '{}' (previo: '{}', {} sesiones revocadas).",
         res.restored_from_path, res.safety_backup.path, res.revoked_sessions
@@ -846,8 +842,10 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let bounds_opt = {
                     let state = app.state::<AppState>();
-                    let guard = state.window_bounds.lock();
-                    guard.ok().map(|b| b.clone())
+                    match state.window_bounds.lock() {
+                        Ok(b) => Some(b.clone()),
+                        Err(_) => None,
+                    }
                 };
                 if let Some(bounds) = bounds_opt {
                     if bounds.maximized {

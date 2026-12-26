@@ -161,15 +161,11 @@ impl MoneyCents {
     /// half-away-from-zero. Solo se usa en el borde de lectura de `calamine`, nunca en cálculos.
     pub fn from_excel_f64_checked(value: f64) -> RhResult<Self> {
         if !value.is_finite() {
-            return Err(RhError::Validation(
-                "Valor Excel no finito (NaN/Inf).".into(),
-            ));
+            return Err(RhError::Validation("Valor Excel no finito (NaN/Inf).".into()));
         }
         let cents = (value * 100.0).round();
         if cents < (i64::MIN as f64) || cents > (i64::MAX as f64) {
-            return Err(RhError::Validation(
-                "Importe Excel fuera de rango i64.".into(),
-            ));
+            return Err(RhError::Validation("Importe Excel fuera de rango i64.".into()));
         }
         Ok(Self(cents as i64))
     }
