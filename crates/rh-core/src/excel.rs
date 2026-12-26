@@ -940,11 +940,11 @@ pub fn analyze_xlsx_with_db(
     let schema = get_schema(conn)?;
     let catalogs = get_catalogs(conn)?;
     let existing_months = list_months(conn)?;
-    let mut current_scales: HashMap<String, i64> = HashMap::new();
+    let mut current_scales: HashMap<String, MoneyCents> = HashMap::new();
     let mut s_stmt = conn.prepare("SELECT grupo, salario_escala_cents FROM salary_scales")?;
     for row in s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
         let (g, c) = row?;
-        current_scales.insert(g.trim().to_uppercase(), c);
+        current_scales.insert(g.trim().to_uppercase(), MoneyCents(c));
     }
     drop(s_stmt);
 
@@ -1015,7 +1015,7 @@ pub fn analyze_xlsx_with_db(
         let mut new_cargos = BTreeSet::new();
         let mut new_grupos = BTreeSet::new();
         let mut new_categorias = BTreeSet::new();
-        let mut scale_freq: BTreeMap<String, BTreeMap<i64, usize>> = BTreeMap::new();
+        let mut scale_freq: BTreeMap<String, BTreeMap<MoneyCents, usize>> = BTreeMap::new();
 
         for w in &parsed.workers {
             let area = w.estamento.trim();
@@ -1041,7 +1041,8 @@ pub fn analyze_xlsx_with_db(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 if sal > 0 {
-                    *scale_freq.entry(grp).or_default().entry(sal).or_insert(0) += 1;
+                    let entry = scale_freq.entry(grp).or_default();
+                    *entry.entry(MoneyCents(sal)).or_insert(0) += 1;
                 }
             }
             let cat = w.categoria.trim();
@@ -1053,12 +1054,12 @@ pub fn analyze_xlsx_with_db(
         let mut scale_diffs = Vec::new();
         for (grupo, freq_map) in scale_freq {
             let worker_count: usize = freq_map.values().sum();
-            let conflict_values_cents: Vec<i64> = freq_map.keys().copied().collect();
+            let conflict_values_cents: Vec<MoneyCents> = freq_map.keys().copied().collect();
             let detected_cents = freq_map
                 .iter()
                 .max_by_key(|(&val, &cnt)| (cnt, val))
                 .map(|(&val, _)| val)
-                .unwrap_or(0);
+                .unwrap_or(MoneyCents::ZERO);
             let current_cents = current_scales.get(&grupo).copied();
             if current_cents != Some(detected_cents) || conflict_values_cents.len() > 1 {
                 scale_diffs.push(ExcelScaleDiff {
