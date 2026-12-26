@@ -618,8 +618,12 @@ fn cmd_analyze_excel(
     let conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
     require_admin(&actor).map_err(map_err)?;
-    analyze_xlsx_with_db(&conn, &PathBuf::from(file_path), overrides_by_sheet.as_ref())
-        .map_err(map_err)
+    analyze_xlsx_with_db(
+        &conn,
+        &PathBuf::from(file_path),
+        overrides_by_sheet.as_ref(),
+    )
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -837,7 +841,10 @@ pub fn run() {
                         let _ = win.unmaximize();
                         let w = bounds.width.max(1024);
                         let h = bounds.height.max(640);
-                        let _ = win.set_size(Size::Physical(PhysicalSize { width: w, height: h }));
+                        let _ = win.set_size(Size::Physical(PhysicalSize {
+                            width: w,
+                            height: h,
+                        }));
                         if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
                             let _ = win.set_position(Position::Physical(PhysicalPosition { x, y }));
                         }
