@@ -1319,7 +1319,8 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.set_name("FEBRERO 2026").unwrap();
 
     // Encabezado doble estilo FEBRERO A-AA (columnas I-L y R-S sin texto, G/O/T/W/X ocultas)
-    ws.write_string(0, 0, "PLANILLA FICTICIA INSTITUCIÓN DEMO").unwrap();
+    ws.write_string(0, 0, "PLANILLA FICTICIA INSTITUCIÓN DEMO")
+        .unwrap();
     let hdr_row1 = [
         (0_u16, "Nombre y Apellidos"),
         (1, "Cat."),
@@ -1352,7 +1353,8 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.write_string(r, 0, "CUADROS (2)").unwrap();
     r += 1;
     for i in 0..2_u32 {
-        ws.write_string(r, 0, format!("Dirigente Ficticio {i}")).unwrap();
+        ws.write_string(r, 0, format!("Dirigente Ficticio {i}"))
+            .unwrap();
         ws.write_string(r, 1, "C").unwrap();
         ws.write_string(r, 2, "XIX").unwrap();
         ws.write_string(r, 3, format!("810101000{:02}", i)).unwrap();
@@ -1378,7 +1380,8 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     ws.write_string(r, 0, "MÉDICOS (402)").unwrap();
     r += 1;
     for i in 0..402_u32 {
-        ws.write_string(r, 0, format!("Médico Ficticio {i}")).unwrap();
+        ws.write_string(r, 0, format!("Médico Ficticio {i}"))
+            .unwrap();
         ws.write_string(r, 1, "T").unwrap();
         ws.write_string(r, 2, "X").unwrap();
         ws.write_string(r, 3, format!("850202{:05}", i)).unwrap();
@@ -1678,7 +1681,8 @@ fn column_overrides_validation_and_mode_scale_diffs() {
         ws.write_string(3 + i, 0, format!("Doc Moda {i}")).unwrap();
         ws.write_string(3 + i, 1, "T").unwrap();
         ws.write_string(3 + i, 2, "XV").unwrap();
-        ws.write_string(3 + i, 3, format!("880101{:05}", i)).unwrap();
+        ws.write_string(3 + i, 3, format!("880101{:05}", i))
+            .unwrap();
         ws.write_string(3 + i, 4, "Médico").unwrap();
         ws.write_number(3 + i, 5, sal).unwrap();
         ws.write_number(3 + i, 25, sal).unwrap();
@@ -1797,8 +1801,7 @@ fn closed_months_danger_confirmations_and_cross_year_card_isolation() {
     assert_eq!(ig_closed.ignored_count, 0);
 
     // Copiar 2025-12 hacia 2026-02 no debe chocar con ID #1 de 2026-01 (re-asigna #2)
-    let m26_feb =
-        copy_month(&mut conn, &admin, &m25.month_id, "2026-02", "Febrero 2026").unwrap();
+    let m26_feb = copy_month(&mut conn, &admin, &m25.month_id, "2026-02", "Febrero 2026").unwrap();
     let feb_rows = list_workers_paginated(
         &conn,
         WorkerQuery {
