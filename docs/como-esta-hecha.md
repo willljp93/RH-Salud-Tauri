@@ -41,6 +41,8 @@ La restauración guiada (`cmd_restore_backup` en Zona Peligrosa) valida existenc
 - Soporta modo claro, oscuro y seguimiento en vivo del sistema operativo (`prefers-color-scheme`), detección real de acento nativo (`AccentColor`), paletas seleccionables y preferencias visuales aisladas por usuario (`visualPrefsByUser`).
 - Incluye efecto **Mica/Acrylic** en barra lateral, cabecera, modales y notificaciones con interruptor para **Reducir transparencias**.
 - La tabla `DataTable` reutilizable usa `@tanstack/react-table` y virtualización real con `@tanstack/react-virtual`, conectada en Tauri a paginación, ordenación en servidor (`sortBy`/`sortDir`), selección multi-página (`filteredIds`), búsqueda completa y subtotales del mes en SQLite.
+- En CI, el job paralelo `ui-screenshots` ejecuta Playwright sobre la vista previa web con datos 100% ficticios (`mockData.ts`) para generar 20 capturas PNG (10 pantallas en oscuro y claro) y subirlas como artefacto `rh-salud-tauri-ui-screenshots` sin alterar comportamiento, seguridad ni datos reales.
+
 
 ## 6. Estrategia de despliegue futuro
 

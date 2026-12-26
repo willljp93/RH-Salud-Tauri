@@ -83,6 +83,7 @@ npm ci --no-audit --no-fund
 npm run lint
 npm run build
 npm run dev
+npm run screenshots # requiere Chromium instalado: npx playwright install chromium
 
 # Núcleo Rust y paquete Windows (en Windows / entorno con toolchain Rust)
 cargo fmt --all -- --check
@@ -91,4 +92,7 @@ cargo test --workspace --locked
 npx --yes @tauri-apps/cli@2 build -- --locked
 ```
 
+> Capturas automáticas de UI en CI: el job `ui-screenshots` (`ubuntu-latest`) en `.github/workflows/windows-ci.yml` levanta la vista previa web (`vite preview`) con datos 100% ficticios (`mockData.ts`), captura 10 pantallas en temas `dark` y `light` (20 PNG en `artifacts/screenshots/{dark,light}/`: login manual, login estilo Windows, dashboard, plantilla agrupada con tags, nómina, importador Excel, auditoría, comparativo, administración/catálogos y ajustes) y las sube como artefacto `rh-salud-tauri-ui-screenshots` sin modificar la app ni tocar la base SQLite real.
+
 > Nota sobre `Cargo.lock` en CI: `.github/workflows/windows-ci.yml` utiliza `actions/setup-node` con `cache: npm` (`package-lock.json` sincronizado y `bun.lock` eliminado) y ejecuta `cargo generate-lockfile` solo si `Cargo.lock` no está presente antes de correr `clippy`, `test --locked` y `tauri build -- --locked`. Se recomienda generar y versionar `Cargo.lock` desde una máquina con `cargo` disponible.
+

@@ -439,22 +439,23 @@ export function DataTable<T extends { id: string }>({
         zebraIdx: idx,
       }));
     }
-    const buckets = new Map<string, T[]>();
+    const buckets = new Map<string, typeof sortedRowModels>();
     for (const r of sortedRowModels) {
       const g = getGroupValue(r.original) || 'Sin clasificar';
       const arr = buckets.get(g) ?? [];
-      arr.push(r.original);
+      arr.push(r);
       buckets.set(g, arr);
     }
     const out: VirtualItem<T>[] = [];
-    for (const [key, items] of buckets.entries()) {
+    for (const [key, groupRows] of buckets.entries()) {
+      const items = groupRows.map((gr) => gr.original);
       const summary: DataTableGroupSummary = summarizeGroup
         ? summarizeGroup(key, items)
         : { groupKey: key, label: key, count: items.length, detailText: `${items.length} registros` };
       out.push({ kind: 'group', summary });
       if (!collapsedGroups[key]) {
-        items.forEach((item, idx) => {
-          out.push({ kind: 'row', rowId: item.id, data: item, zebraIdx: idx });
+        groupRows.forEach((gr, idx) => {
+          out.push({ kind: 'row', rowId: gr.id, data: gr.original, zebraIdx: idx });
         });
       }
     }

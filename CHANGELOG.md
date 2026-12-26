@@ -36,6 +36,15 @@
   - `get_approved_positions_overview` sin doble conteo entre cuotas específicas y generales por área; exclusión de vacantes en métricas de Dashboard/Comparativo y ordenación real en servidor (`sortBy`/`sortDir`) más selección completa multi-página (`filteredIds`).
   - Ventana de instancia única (`tauri-plugin-single-instance`), validación de rutas en comandos de archivo, lectura de acento real del sistema sin fuentes remotas y preferencias visuales aisladas por usuario (`visualPrefsByUser`).
 
+### Capturas automáticas de interfaz en CI (Playwright)
+- **Script `scripts/capture-screenshots.mjs` (`npm run screenshots`) y job `ui-screenshots` en `.github/workflows/windows-ci.yml`**:
+  - Levanta el build de vista previa web (`vite preview`) usando exclusivamente los datos 100% ficticios existentes (`mockData.ts`), sin tocar la base SQLite real ni cambiar comportamiento o seguridad.
+  - Navega y guarda 20 PNG (10 pantallas × 2 temas: `dark` y `light`): login manual, login estilo Windows, dashboard, plantilla agrupada con tags, nómina, importador Excel, auditoría, comparativo, administración/catálogos y ajustes.
+  - Publica `artifacts/screenshots/` como artefacto de GitHub Actions `rh-salud-tauri-ui-screenshots` (retención 14 días, fallo explícito si faltan archivos o hay errores de consola/página).
+- **Corrección detectada al inspeccionar capturas (`src/components/DataTable/DataTable.tsx`)**: en vista agrupada, las filas usaban `item.id` en lugar del `row.id` de TanStack Table para consultar `rowsById`, dejando las secciones sin filas visibles; se corrigió preservando `gr.id` junto a `gr.original`.
+
+
+
 ## 0.3.0 — 2026-12-25
 
 ### Paquete de correcciones previas a prueba (sin pantallas nuevas)
