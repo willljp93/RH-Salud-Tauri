@@ -109,9 +109,7 @@ pub fn validate_column_overrides(overrides: &BTreeMap<String, String>) -> RhResu
             return Err(RhError::Validation(msg));
         };
         if idx > 701 {
-            let msg = format!(
-                "Columna Excel fuera de rango '{trimmed}' para '{key}' (máximo ZZ)."
-            );
+            let msg = format!("Columna Excel fuera de rango '{trimmed}' para '{key}' (máximo ZZ).");
             return Err(RhError::Validation(msg));
         }
         if let Some(prev_key) = seen.insert(idx, key.clone()) {
@@ -451,21 +449,16 @@ fn match_header_alias(norm: &str) -> Option<&'static str> {
         }
         "sium" => Some("sium"),
         "maestria" => Some("maestria"),
-        "cat. docente" | "cat docente" | "categoria docente" | "cat_docente" => {
-            Some("cat_docente")
-        }
+        "cat. docente" | "cat docente" | "categoria docente" | "cat_docente" => Some("cat_docente"),
         "provisional r" | "prov r" | "prov_r" => Some("prov_r"),
         "provisional s" | "prov s" | "prov_s" => Some("prov_s"),
         "a.s. doc" | "as doc" | "a s doc" | "as_doc" => Some("as_doc"),
-        "pac. hospitalizados"
-        | "pac hospitalizados"
-        | "pacientes hospitalizados"
-        | "pac_hosp" => Some("pac_hosp"),
+        "pac. hospitalizados" | "pac hospitalizados" | "pacientes hospitalizados" | "pac_hosp" => {
+            Some("pac_hosp")
+        }
         "c. espc" | "c espc" | "c_espc" => Some("c_espc"),
         "g. elec" | "g elec" | "g_elec" => Some("g_elec"),
-        "ptes. hosp (x)" | "ptes hosp (x)" | "ptes hosp x" | "ptes_hosp_x" => {
-            Some("ptes_hosp_x")
-        }
+        "ptes. hosp (x)" | "ptes hosp (x)" | "ptes hosp x" | "ptes_hosp_x" => Some("ptes_hosp_x"),
         "guayabo" => Some("guayabo"),
         "total a cobrar" | "total cobrar" | "total calculado" | "total_calculado" | "total" => {
             Some("total_calculado")
@@ -601,8 +594,10 @@ fn enrich_detected_column_types(
     schema: &[SchemaColumn],
     cols: &mut [ExcelDetectedColumn],
 ) {
-    let type_by_key: HashMap<&str, FieldType> =
-        schema.iter().map(|c| (c.key.as_str(), c.field_type)).collect();
+    let type_by_key: HashMap<&str, FieldType> = schema
+        .iter()
+        .map(|c| (c.key.as_str(), c.field_type))
+        .collect();
     for col in cols.iter_mut() {
         if let Some(k) = &col.mapped_key {
             if let Some(&ft) = type_by_key.get(k.as_str()) {
@@ -671,9 +666,12 @@ fn detect_header_row_and_map(
             .keys()
             .filter(|k| money_keys.contains(k.as_str()))
             .count();
-        let missing_il_or_rs = (8..=11)
-            .chain(17..=18)
-            .any(|idx| row.get(idx).map(cell_to_text).unwrap_or_default().is_empty());
+        let missing_il_or_rs = (8..=11).chain(17..=18).any(|idx| {
+            row.get(idx)
+                .map(cell_to_text)
+                .unwrap_or_default()
+                .is_empty()
+        });
         let looks_like_febrero_positional = map.get("nombre") == Some(&0)
             && map.get("ci") == Some(&3)
             && map.get("sal_escala") == Some(&5)
@@ -762,7 +760,12 @@ fn build_positional_detected_columns(
         }
     }
     let max_row_len = rows.iter().take(12).map(|r| r.len()).max().unwrap_or(26);
-    let max_override = reverse_map.keys().copied().max().map(|m| m + 1).unwrap_or(0);
+    let max_override = reverse_map
+        .keys()
+        .copied()
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
     let max_len = header_row
         .map(|r| r.len())
         .unwrap_or(26)
@@ -988,13 +991,8 @@ pub fn analyze_xlsx_with_db(
         let sheet_ov = overrides_by_sheet
             .and_then(|m| m.get(&name))
             .unwrap_or(&empty_overrides);
-        let parsed = parse_sheet_rows_with_areas(
-            "preview",
-            &rows,
-            sheet_ov,
-            &schema,
-            &known_area_labels,
-        );
+        let parsed =
+            parse_sheet_rows_with_areas("preview", &rows, sheet_ov, &schema, &known_area_labels);
         let detected_period = detect_month_from_sheet_name(&name);
         let override_period = target_periods_by_sheet
             .and_then(|m| m.get(&name))
@@ -1043,11 +1041,7 @@ pub fn analyze_xlsx_with_db(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 if sal > 0 {
-                    *scale_freq
-                        .entry(grp)
-                        .or_default()
-                        .entry(sal)
-                        .or_insert(0) += 1;
+                    *scale_freq.entry(grp).or_default().entry(sal).or_insert(0) += 1;
                 }
             }
             let cat = w.categoria.trim();
@@ -1293,7 +1287,13 @@ pub fn read_sheet_for_import_with_areas(
         .worksheet_range(sheet_name)
         .map_err(|e| RhError::ExcelRead(format!("Hoja '{sheet_name}': {e}")))?;
     let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-    Ok(parse_sheet_rows_with_areas(month_id, &rows, overrides, schema, known_areas))
+    Ok(parse_sheet_rows_with_areas(
+        month_id,
+        &rows,
+        overrides,
+        schema,
+        known_areas,
+    ))
 }
 
 pub fn detect_month_from_sheet_name(name: &str) -> Option<String> {
@@ -1732,9 +1732,8 @@ fn parse_sheet_rows_by_headers(
                 Ok(v) => Some(v),
                 Err(err_msg) => {
                     let row_num = idx + 1;
-                    let msg = format!(
-                        "Fila {row_num}: monto inválido en 'total_calculado' ({err_msg})."
-                    );
+                    let msg =
+                        format!("Fila {row_num}: monto inválido en 'total_calculado' ({err_msg}).");
                     row_errors.push(msg.clone());
                     audit_items.push(AuditItem {
                         id: Uuid::new_v4().to_string(),
