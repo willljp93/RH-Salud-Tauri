@@ -836,8 +836,12 @@ pub fn run() {
         })
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                let state = app.state::<AppState>();
-                if let Ok(bounds) = state.window_bounds.lock() {
+                let bounds_opt = {
+                    let state = app.state::<AppState>();
+                    let guard = state.window_bounds.lock();
+                    guard.ok().map(|b| b.clone())
+                };
+                if let Some(bounds) = bounds_opt {
                     if bounds.maximized {
                         let _ = win.maximize();
                     } else {
