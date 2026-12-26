@@ -5,9 +5,8 @@ use crate::money::MoneyCents;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Estamentos oficiales en orden de plantilla hospitalaria.
+/// Áreas oficiales en orden de plantilla hospitalaria (Cuadro es un marcador aparte).
 pub const ESTAMENTOS: &[&str] = &[
-    "Cuadros",
     "Médicos",
     "Estomatólogos",
     "Enfermería Superior",
@@ -37,6 +36,36 @@ pub struct UserAccount {
     pub must_change_password: bool,
     pub active: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub avatar_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginUserProfile {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub avatar_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUiSettings {
+    pub login_picker_enabled: bool,
+    pub show_avatars_in_login: bool,
+    pub institution_name: String,
+}
+
+impl Default for SystemUiSettings {
+    fn default() -> Self {
+        Self {
+            login_picker_enabled: true,
+            show_avatars_in_login: true,
+            institution_name: "Plantilla Hospitalaria".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +99,8 @@ pub struct AdminUserSaveInput {
     pub can_export: bool,
     pub active: bool,
     pub initial_password: Option<String>,
+    #[serde(default)]
+    pub avatar_data: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +141,8 @@ pub struct WorkerRecord {
     pub id: String,
     pub month_id: String,
     pub row_order: i64,
+    #[serde(default)]
+    pub id_tarjeta: Option<i64>,
     pub estamento: String,
     pub nombre: String,
     pub categoria: String,
@@ -120,6 +153,12 @@ pub struct WorkerRecord {
     pub vinculo: String, // Plantilla | Pluriempleo | Contrato Determinado | Misión
     pub plaza_ocupada: bool,
     pub en_mision: bool,
+    #[serde(default)]
+    pub es_cuadro: bool,
+    #[serde(default)]
+    pub certificado_medico: bool,
+    #[serde(default)]
+    pub licencia_maternidad: bool,
     pub excel_total_cents: Option<MoneyCents>,
     /// Valores de columnas dinámicas/base indexados por `key` de esquema.
     /// Las columnas de tipo Dinero se serializan como `i64` en centavos.
@@ -139,6 +178,8 @@ pub struct WorkerQuery {
     pub cargos: Option<Vec<String>>,
     pub plazas: Option<Vec<String>>,
     pub plaza_ocupada: Option<bool>,
+    pub include_vacantes: Option<bool>,
+    pub solo_cuadros: Option<bool>,
     pub group_by: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
@@ -154,6 +195,7 @@ pub struct GroupSummary {
     pub vacant_count: usize,
     pub mision_count: usize,
     pub pluriempleo_count: usize,
+    pub cuadro_count: usize,
     pub total_cents: MoneyCents,
 }
 
@@ -211,11 +253,50 @@ pub struct SchemaColumn {
 #[serde(rename_all = "camelCase")]
 pub struct CatalogItem {
     pub id: String,
-    pub catalog_key: String, // estamentos | categorias | vinculos | cargos
+    pub catalog_key: String, // estamentos | categorias | vinculos | cargos | grupos
     pub code: String,
     pub label: String,
     pub sort_order: i64,
     pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedPosition {
+    pub id: String,
+    pub year: i32,
+    pub area_label: String,
+    pub cargo_label: String,
+    pub approved_count: i64,
+    pub note: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedPositionSummaryRow {
+    pub id: Option<String>,
+    pub year: i32,
+    pub area_label: String,
+    pub cargo_label: String,
+    pub approved_count: i64,
+    pub occupied_count: i64,
+    pub vacant_count: i64,
+    pub missing_count: i64,
+    pub registered_gap: i64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedPositionsOverview {
+    pub year: i32,
+    pub month_id: Option<String>,
+    pub total_approved: i64,
+    pub total_occupied: i64,
+    pub total_vacant_registered: i64,
+    pub total_missing: i64,
+    pub rows: Vec<ApprovedPositionSummaryRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,8 +333,8 @@ pub struct AuditItem {
     pub worker_id: Option<String>,
     pub worker_name: String,
     pub ci: String,
-    /// Tipo de hallazgo: total_mismatch | invalid_ci | group_normalized |
-    /// invalid_money | duplicate_ci | unknown_catalog
+    /// Tipo de hallazgo: total_mismatch | invalid_ci | missing_ci | group_normalized |
+    /// invalid_money | duplicate_ci | duplicate_card_id | unknown_catalog
     pub kind: String,
     pub severity: AuditSeverity,
     pub message: String,
@@ -399,6 +480,101 @@ pub struct SheetPreview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExcelDetectedColumn {
+    pub index: usize,
+    pub letter: String,
+    pub header_text: String,
+    pub mapped_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelDiffSummary {
+    pub period: String,
+    pub existing_month_id: Option<String>,
+    pub existing_month_label: Option<String>,
+    pub existing_closed: bool,
+    pub new_workers_count: usize,
+    pub updated_workers_count: usize,
+    pub unchanged_workers_count: usize,
+    pub removed_workers_count: usize,
+    pub vacant_count: usize,
+    pub cuadros_count: usize,
+    pub legacy_cuadro_rows: usize,
+    pub new_areas: Vec<String>,
+    pub new_cargos: Vec<String>,
+    pub new_grupos: Vec<String>,
+    pub new_categorias: Vec<String>,
+    pub sample_diffs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelPreviewWorker {
+    pub row_number: usize,
+    pub id_tarjeta: Option<i64>,
+    pub estamento: String,
+    pub nombre: String,
+    pub ci: String,
+    pub plaza: String,
+    pub cargo: String,
+    pub vinculo: String,
+    pub es_cuadro: bool,
+    pub plaza_ocupada: bool,
+    pub en_mision: bool,
+    pub certificado_medico: bool,
+    pub licencia_maternidad: bool,
+    pub calculated_total_cents: MoneyCents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelSheetAnalysis {
+    pub sheet_name: String,
+    pub detected_period: Option<String>,
+    pub estimated_workers: usize,
+    pub vacant_count: usize,
+    pub cuadros_count: usize,
+    pub legacy_cuadro_rows: usize,
+    pub separators_skipped: usize,
+    pub detected_separators: Vec<String>,
+    pub detected_columns: Vec<ExcelDetectedColumn>,
+    pub total_calculated_cents: MoneyCents,
+    pub total_excel_cents: MoneyCents,
+    pub reconciliation_diff_cents: MoneyCents,
+    pub audit_warnings: usize,
+    pub row_errors: Vec<String>,
+    pub diff_vs_db: Option<ExcelDiffSummary>,
+    pub preview_workers: Vec<ExcelPreviewWorker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportExecutionOptions {
+    pub import_month: bool,
+    pub import_catalogs: bool,
+    pub import_scales: bool,
+    pub import_schema: bool,
+    pub strategy: String, // "merge" | "replace"
+    #[serde(default)]
+    pub legacy_cuadro_area: Option<String>,
+}
+
+impl Default for ImportExecutionOptions {
+    fn default() -> Self {
+        Self {
+            import_month: true,
+            import_catalogs: false,
+            import_scales: false,
+            import_schema: false,
+            strategy: "replace".to_string(),
+            legacy_cuadro_area: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSheetMapping {
     pub sheet_name: String,
     pub target_period: String, // YYYY-MM
@@ -413,6 +589,9 @@ pub struct ImportSummary {
     pub month_id: String,
     pub period: String,
     pub imported_workers: usize,
+    pub catalogs_added: usize,
+    pub scales_updated: usize,
+    pub schema_added: usize,
     pub separators_skipped: usize,
     pub audit_items_created: usize,
     pub backup_path: Option<String>,
@@ -458,4 +637,14 @@ pub struct RestoreBackupResult {
     pub safety_backup: BackupInfo,
     pub verified_tables: String,
     pub revoked_sessions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStateConfig {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub maximized: bool,
 }

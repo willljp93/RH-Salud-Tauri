@@ -55,6 +55,11 @@ Aplicación de escritorio Windows profesional, no comercial y bajo licencia **MI
 7. **Respaldos verificados, restauración y Zona de Peligro**:
    - Respaldo mediante `VACUUM INTO`, verificación `PRAGMA integrity_check`, conteos exactos por tabla, SHA-256 y bitácora en `backups_log`.
    - Restauración verificada desde Zona de Peligro (`cmd_restore_backup`): valida existencia, SHA-256 opcional, integridad SQLite y tablas base; crea respaldo previo automático; realiza intercambio seguro con reversión ante fallos; revoca todas las sesiones y audita el evento.
+8. **Experiencia 0.4.0 (asistente Excel, Áreas, Ajustes, Mica y login visual)**:
+   - Asistente Excel de 5 pasos (`cmd_analyze_excel`, `cmd_import_excel_with_options`) con selección independiente de bloques (Mes, Catálogos, Escalas, Esquema) y estrategia Fusionar/Reemplazar.
+   - Migración `v4`: `approved_positions` (plazas aprobadas por área y cargo con vigencia anual), `users.avatar_data` (avatares circulares ≤256×256) e índice único parcial para admitir vacantes sin CI (`cmd_resequence_card_ids`, `id_tarjeta`).
+   - Sección **Ajustes** para todos los roles (perfil/avatar/clave y preferencias locales: tema, acento global, paleta de gráficos, filas cebra, cierre automático de notificaciones y transparencias Mica/Acrylic); ajustes institucionales y del selector de inicio reservados al Administrador.
+   - Login visual estilo Windows con tarjetas de usuario, avatar circular y despliegue suave únicamente de la contraseña de la aplicación (no usa Windows Hello ni clave de Windows), además de ventana maximizada con memoria de tamaño y posición.
 
 ## Pendiente documentado
 

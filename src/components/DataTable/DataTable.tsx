@@ -9,8 +9,6 @@ import {
   useLegacyTable,
   type LegacyColumnDef,
 } from '@tanstack/react-table/legacy';
-
-export type DataColumnDef<T extends { id: string }> = LegacyColumnDef<T, unknown>;
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Button,
@@ -44,7 +42,9 @@ import {
   TextAlignLeftRegular,
   TextAlignRightRegular,
 } from '@fluentui/react-icons';
-import type { CargoDisplayMode, ColumnAlign } from '../../store/useAppStore';
+import { useAppStore, type CargoDisplayMode, type ColumnAlign } from '../../store/useAppStore';
+
+export type DataColumnDef<T extends { id: string }> = LegacyColumnDef<T, unknown>;
 
 export interface DataTableGroupSummary {
   groupKey: string;
@@ -86,6 +86,9 @@ export interface DataTableProps<T extends { id: string }> {
   onResizeColumn?: (columnId: string, width: number) => void;
   cargoMode?: CargoDisplayMode;
   onCargoModeChange?: (mode: CargoDisplayMode) => void;
+  settingsPopoverExtra?: React.ReactNode;
+  isRowMuted?: (row: T) => boolean;
+  zebraRows?: boolean;
   enableSelection?: boolean;
   selectedIds?: string[];
   onSelectionChange?: (ids: string[]) => void;
@@ -159,9 +162,11 @@ const useStyles = makeStyles({
     display: 'flex',
     position: 'sticky',
     top: 0,
-    zIndex: 4,
+    zIndex: 5,
     backgroundColor: tokens.colorNeutralBackground3,
-    borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: tokens.colorNeutralStroke2,
     minWidth: '100%',
   },
   headerCell: {
@@ -175,14 +180,16 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground2,
     userSelect: 'none',
     flexShrink: 0,
-    borderRight: `1px solid ${tokens.colorNeutralStroke3}`,
+    borderRightWidth: '1px',
+    borderRightStyle: 'solid',
+    borderRightColor: tokens.colorNeutralStroke3,
     boxSizing: 'border-box',
   },
   headerBtn: {
     display: 'flex',
     alignItems: 'center',
     gap: '4px',
-    background: 'transparent',
+    backgroundColor: 'transparent',
     border: 'none',
     color: 'inherit',
     fontWeight: 'inherit',
@@ -210,18 +217,25 @@ const useStyles = makeStyles({
     gap: '12px',
     padding: '0 12px',
     backgroundColor: tokens.colorSubtleBackgroundSelected,
-    borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: tokens.colorNeutralStroke2,
     cursor: 'pointer',
     fontSize: '12px',
     fontWeight: 600,
     color: tokens.colorBrandForeground1,
     minWidth: '100%',
     boxSizing: 'border-box',
+    ':hover': {
+      backgroundColor: tokens.colorSubtleBackgroundHover,
+    },
   },
   dataRow: {
     display: 'flex',
     alignItems: 'center',
-    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: tokens.colorNeutralStroke3,
     backgroundColor: tokens.colorNeutralBackground1,
     fontSize: '12.5px',
     minWidth: '100%',
@@ -229,6 +243,13 @@ const useStyles = makeStyles({
     ':hover': {
       backgroundColor: tokens.colorNeutralBackground1Hover,
     },
+  },
+  zebraRow: {
+    backgroundColor: tokens.colorNeutralBackground2,
+  },
+  mutedRow: {
+    backgroundColor: tokens.colorNeutralBackground3,
+    color: tokens.colorNeutralForeground3,
   },
   cell: {
     display: 'flex',
@@ -240,28 +261,35 @@ const useStyles = makeStyles({
     textOverflow: 'ellipsis',
     flexShrink: 0,
     boxSizing: 'border-box',
-    borderRight: `1px solid ${tokens.colorNeutralStroke3}`,
+    borderRightWidth: '1px',
+    borderRightStyle: 'solid',
+    borderRightColor: tokens.colorNeutralStroke3,
   },
   actionsSticky: {
     position: 'sticky',
     right: 0,
     marginLeft: 'auto',
-    backgroundColor: 'inherit',
+    backgroundColor: tokens.colorNeutralBackground1,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: '2px',
     padding: '0 6px',
     flexShrink: 0,
-    borderLeft: `1px solid ${tokens.colorNeutralStroke2}`,
+    borderLeftWidth: '1px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: tokens.colorNeutralStroke2,
     height: '100%',
+    zIndex: 2,
   },
   footer: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     padding: '7px 12px',
-    borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: tokens.colorNeutralStroke2,
     backgroundColor: tokens.colorNeutralBackground2,
     fontSize: '12.5px',
     gap: '12px',
@@ -280,9 +308,9 @@ const useStyles = makeStyles({
     display: 'flex',
     flexDirection: 'column',
     gap: '10px',
-    minWidth: '280px',
-    maxWidth: '340px',
-    maxHeight: '420px',
+    minWidth: '300px',
+    maxWidth: '380px',
+    maxHeight: '470px',
     overflowY: 'auto',
   },
   colPrefRow: {
@@ -301,7 +329,7 @@ const useStyles = makeStyles({
 
 type VirtualItem<T> =
   | { kind: 'group'; summary: DataTableGroupSummary }
-  | { kind: 'row'; rowId: string; data: T };
+  | { kind: 'row'; rowId: string; data: T; zebraIdx: number };
 
 export function DataTable<T extends { id: string }>({
   rows,
@@ -325,6 +353,9 @@ export function DataTable<T extends { id: string }>({
   onResizeColumn,
   cargoMode,
   onCargoModeChange,
+  settingsPopoverExtra,
+  isRowMuted,
+  zebraRows: zebraRowsProp,
   enableSelection = false,
   selectedIds = [],
   onSelectionChange,
@@ -345,6 +376,9 @@ export function DataTable<T extends { id: string }>({
 }: DataTableProps<T>) {
   const styles = useStyles();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const storeZebraRows = useAppStore((s) => s.zebraRows);
+  const zebraRows = zebraRowsProp ?? storeZebraRows;
+
   const [sorting, setSorting] = useState<SortingState>([]);
   const [internalSearch, setInternalSearch] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -383,7 +417,12 @@ export function DataTable<T extends { id: string }>({
 
   const flatItems = useMemo<VirtualItem<T>[]>(() => {
     if (!groupBy || groupBy === 'none' || !getGroupValue) {
-      return sortedRowModels.map((r) => ({ kind: 'row', rowId: r.id, data: r.original }));
+      return sortedRowModels.map((r, idx) => ({
+        kind: 'row',
+        rowId: r.id,
+        data: r.original,
+        zebraIdx: idx,
+      }));
     }
     const buckets = new Map<string, T[]>();
     for (const r of sortedRowModels) {
@@ -399,9 +438,9 @@ export function DataTable<T extends { id: string }>({
         : { groupKey: key, label: key, count: items.length, detailText: `${items.length} registros` };
       out.push({ kind: 'group', summary });
       if (!collapsedGroups[key]) {
-        for (const item of items) {
-          out.push({ kind: 'row', rowId: item.id, data: item });
-        }
+        items.forEach((item, idx) => {
+          out.push({ kind: 'row', rowId: item.id, data: item, zebraIdx: idx });
+        });
       }
     }
     return out;
@@ -450,6 +489,20 @@ export function DataTable<T extends { id: string }>({
 
   const getColWidth = (colId: string, defaultWidth = 130) => columnWidths[colId] ?? defaultWidth;
 
+  const totalContentWidth = useMemo(() => {
+    let sum = enableSelection ? 38 : 0;
+    for (const col of visibleColumns) {
+      const colId = col.id ?? ('accessorKey' in col ? String(col.accessorKey) : '');
+      const meta = col.meta as DataTableColumnMeta | undefined;
+      sum += getColWidth(colId, meta?.defaultWidth ?? 130);
+    }
+    if (hasActionsColumn) sum += 102;
+    return sum;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleColumns, columnWidths, enableSelection, hasActionsColumn]);
+
+  const showSettingsGear = Boolean(onToggleColumn || settingsPopoverExtra);
+
   return (
     <div className={styles.root}>
       {/* Barra superior: agrupación/filtros izquierda, acciones + tuerquita alineada derecha */}
@@ -462,7 +515,7 @@ export function DataTable<T extends { id: string }>({
               value={groupByOptions.find((o) => o.value === groupBy)?.label ?? 'Sin agrupar'}
               selectedOptions={[groupBy]}
               onOptionSelect={(_, d) => d.optionValue && onGroupByChange(d.optionValue)}
-              style={{ minWidth: '170px' }}
+              style={{ minWidth: '175px' }}
             >
               {groupByOptions.map((opt) => (
                 <Option key={opt.value} value={opt.value}>
@@ -488,21 +541,19 @@ export function DataTable<T extends { id: string }>({
 
         <div className={styles.rightControls}>
           {topActions}
-          {onToggleColumn && (
+          {showSettingsGear && (
             <Popover withArrow positioning="below-end">
               <PopoverTrigger disableButtonEnhancement>
-                <Tooltip content="Configurar columnas, alineación y visualización de Cargo" relationship="label">
-                  <Button size="small" appearance="subtle" icon={<SettingsRegular />} aria-label="Columnas" />
+                <Tooltip content="Configurar vista de tabla, vacantes, indicadores y columnas" relationship="label">
+                  <Button size="small" appearance="subtle" icon={<SettingsRegular />} aria-label="Configuración de tabla" />
                 </Tooltip>
               </PopoverTrigger>
               <PopoverSurface>
                 <div className={styles.popoverContent}>
-                  <Text weight="semibold" size={300}>
-                    Columnas y alineación
-                  </Text>
+                  {settingsPopoverExtra}
                   {cargoMode && onCargoModeChange && (
                     <>
-                      <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                      <Text weight="semibold" size={200} style={{ color: tokens.colorNeutralForeground3 }}>
                         Visualización del campo Cargo
                       </Text>
                       <RadioGroup
@@ -516,47 +567,54 @@ export function DataTable<T extends { id: string }>({
                       <Divider />
                     </>
                   )}
-                  {columns.map((col) => {
-                    const colId = col.id ?? ('accessorKey' in col ? String(col.accessorKey) : '');
-                    const meta = col.meta as DataTableColumnMeta | undefined;
-                    const label = meta?.label ?? colId;
-                    const visible = !hiddenSet.has(colId);
-                    const align = columnAligns[colId] ?? meta?.align ?? 'left';
-                    return (
-                      <div key={colId} className={styles.colPrefRow}>
-                        <Checkbox
-                          checked={visible}
-                          label={label}
-                          onChange={() => onToggleColumn(colId)}
-                        />
-                        {onChangeColumnAlign && (
-                          <div className={styles.alignBtns}>
-                            <Button
-                              size="small"
-                              appearance={align === 'left' ? 'secondary' : 'subtle'}
-                              icon={<TextAlignLeftRegular />}
-                              onClick={() => onChangeColumnAlign(colId, 'left')}
-                              aria-label="Alinear izquierda"
+                  {onToggleColumn && (
+                    <>
+                      <Text weight="semibold" size={300}>
+                        Columnas y alineación
+                      </Text>
+                      {columns.map((col) => {
+                        const colId = col.id ?? ('accessorKey' in col ? String(col.accessorKey) : '');
+                        const meta = col.meta as DataTableColumnMeta | undefined;
+                        const label = meta?.label ?? colId;
+                        const visible = !hiddenSet.has(colId);
+                        const align = columnAligns[colId] ?? meta?.align ?? 'left';
+                        return (
+                          <div key={colId} className={styles.colPrefRow}>
+                            <Checkbox
+                              checked={visible}
+                              label={label}
+                              onChange={() => onToggleColumn(colId)}
                             />
-                            <Button
-                              size="small"
-                              appearance={align === 'center' ? 'secondary' : 'subtle'}
-                              icon={<TextAlignCenterRegular />}
-                              onClick={() => onChangeColumnAlign(colId, 'center')}
-                              aria-label="Centrar"
-                            />
-                            <Button
-                              size="small"
-                              appearance={align === 'right' ? 'secondary' : 'subtle'}
-                              icon={<TextAlignRightRegular />}
-                              onClick={() => onChangeColumnAlign(colId, 'right')}
-                              aria-label="Alinear derecha"
-                            />
+                            {onChangeColumnAlign && (
+                              <div className={styles.alignBtns}>
+                                <Button
+                                  size="small"
+                                  appearance={align === 'left' ? 'secondary' : 'subtle'}
+                                  icon={<TextAlignLeftRegular />}
+                                  onClick={() => onChangeColumnAlign(colId, 'left')}
+                                  aria-label="Alinear izquierda"
+                                />
+                                <Button
+                                  size="small"
+                                  appearance={align === 'center' ? 'secondary' : 'subtle'}
+                                  icon={<TextAlignCenterRegular />}
+                                  onClick={() => onChangeColumnAlign(colId, 'center')}
+                                  aria-label="Centrar"
+                                />
+                                <Button
+                                  size="small"
+                                  appearance={align === 'right' ? 'secondary' : 'subtle'}
+                                  icon={<TextAlignRightRegular />}
+                                  onClick={() => onChangeColumnAlign(colId, 'right')}
+                                  aria-label="Alinear derecha"
+                                />
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </>
+                  )}
                 </div>
               </PopoverSurface>
             </Popover>
@@ -585,10 +643,13 @@ export function DataTable<T extends { id: string }>({
         </div>
       )}
 
-      {/* Contenedor virtualizado */}
+      {/* Contenedor virtualizado con ancho completo para scroll horizontal limpio */}
       <div className={styles.tableShell} style={maxHeight ? { maxHeight } : undefined}>
         <div ref={scrollRef} className={styles.scrollArea}>
-          <div className={styles.headerRow}>
+          <div
+            className={styles.headerRow}
+            style={{ minWidth: '100%', width: `${totalContentWidth}px` }}
+          >
             {enableSelection && (
               <div className={styles.headerCell} style={{ width: 38, justifyContent: 'center' }}>
                 <Checkbox checked={allSelected} onChange={toggleAllSelection} aria-label="Seleccionar todo" />
@@ -642,9 +703,12 @@ export function DataTable<T extends { id: string }>({
                   right: 0,
                   marginLeft: 'auto',
                   backgroundColor: tokens.colorNeutralBackground3,
-                  borderLeft: `1px solid ${tokens.colorNeutralStroke2}`,
-                  borderRight: 'none',
+                  borderLeftWidth: '1px',
+                  borderLeftStyle: 'solid',
+                  borderLeftColor: tokens.colorNeutralStroke2,
+                  borderRightWidth: 0,
                   justifyContent: 'flex-end',
+                  zIndex: 6,
                 }}
               >
                 Acciones
@@ -663,7 +727,8 @@ export function DataTable<T extends { id: string }>({
             <div
               style={{
                 height: `${virtualizer.getTotalSize()}px`,
-                width: '100%',
+                minWidth: '100%',
+                width: `${totalContentWidth}px`,
                 position: 'relative',
               }}
             >
@@ -692,7 +757,16 @@ export function DataTable<T extends { id: string }>({
                         }))
                       }
                     >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span
+                        style={{
+                          position: 'sticky',
+                          left: 12,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {collapsed ? <ChevronRightRegular /> : <ChevronDownRegular />}
                         <span>{entry.summary.label}</span>
                         <span style={{ color: tokens.colorNeutralForeground3, fontWeight: 400 }}>
@@ -700,7 +774,12 @@ export function DataTable<T extends { id: string }>({
                         </span>
                       </span>
                       {entry.summary.totalText && (
-                        <span className="tabular-nums">{entry.summary.totalText}</span>
+                        <span
+                          className="tabular-nums"
+                          style={{ position: 'sticky', right: 12, whiteSpace: 'nowrap' }}
+                        >
+                          {entry.summary.totalText}
+                        </span>
                       )}
                     </div>
                   );
@@ -709,11 +788,29 @@ export function DataTable<T extends { id: string }>({
                 const rowObj = table.getRowModel().rowsById[entry.rowId];
                 if (!rowObj) return null;
                 const isSelected = selectedSet.has(entry.data.id);
+                const muted = Boolean(isRowMuted?.(entry.data));
+                const zebra = zebraRows && !muted && !isSelected && entry.zebraIdx % 2 === 1;
+
+                const rowClasses = [
+                  styles.dataRow,
+                  zebra ? styles.zebraRow : '',
+                  muted ? styles.mutedRow : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+
+                const actionsBg = isSelected
+                  ? tokens.colorBrandBackground2
+                  : muted
+                    ? tokens.colorNeutralBackground3
+                    : zebra
+                      ? tokens.colorNeutralBackground2
+                      : tokens.colorNeutralBackground1;
 
                 return (
                   <div
                     key={entry.data.id}
-                    className={styles.dataRow}
+                    className={rowClasses}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -754,7 +851,10 @@ export function DataTable<T extends { id: string }>({
                       );
                     })}
                     {hasActionsColumn && (
-                      <div className={styles.actionsSticky} style={{ width: 102 }}>
+                      <div
+                        className={styles.actionsSticky}
+                        style={{ width: 102, backgroundColor: actionsBg }}
+                      >
                         {onEditRow && canEdit && (
                           <Tooltip content="Editar" relationship="label">
                             <Button

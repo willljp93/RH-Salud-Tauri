@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Badge,
   Button,
   Checkbox,
   Dialog,
@@ -8,11 +9,13 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
+  Divider,
   Dropdown,
   makeStyles,
   MessageBar,
   MessageBarBody,
   Option,
+  Switch,
   Text,
   tokens,
 } from '@fluentui/react-components';
@@ -28,6 +31,7 @@ import { DataTable, type DataColumnDef, type DataTableColumnMeta } from '../comp
 import { WorkerModal } from '../components/WorkerModal';
 import { dataAdapter } from '../api/adapter';
 import {
+  useAuditQuery,
   useCatalogsQuery,
   useDeleteWorkersMutation,
   useMonthsQuery,
@@ -37,8 +41,19 @@ import {
   useSchemaQuery,
   useWorkersPageQuery,
 } from '../api/hooks';
-import type { CatalogItem, WorkerQuery, WorkerRecord } from '../api/types';
-import { useAppStore } from '../store/useAppStore';
+import type {
+  CatalogItem,
+  IndicatorDisplayMode,
+  IndicatorKey,
+  WorkerQuery,
+  WorkerRecord,
+} from '../api/types';
+import {
+  DEFAULT_INDICATOR_DISPLAY,
+  DEFAULT_TABLE_PREFS,
+  INDICATOR_META,
+  useAppStore,
+} from '../store/useAppStore';
 import { formatCubanCents, formatIntegerLocale } from '../utils/format';
 
 const useStyles = makeStyles({
@@ -56,10 +71,22 @@ const useStyles = makeStyles({
     gap: '12px',
     flexWrap: 'wrap',
   },
+  indicatorRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '6px',
+    padding: '2px 0',
+  },
+  indicatorModeBtns: {
+    display: 'inline-flex',
+    gap: '2px',
+    flexShrink: 0,
+  },
 });
 
 const GROUP_BY_OPTIONS = [
-  { value: 'estamento', label: 'Agrupar: Estamento' },
+  { value: 'estamento', label: 'Agrupar: Área' },
   { value: 'categoria', label: 'Agrupar: Categoría' },
   { value: 'grupo', label: 'Agrupar: Grupo' },
   { value: 'cargo', label: 'Agrupar: Cargo' },
@@ -67,6 +94,56 @@ const GROUP_BY_OPTIONS = [
   { value: 'vinculo', label: 'Agrupar: Vínculo' },
   { value: 'none', label: 'Sin agrupar' },
 ];
+
+const INDICATOR_COLOR: Record<
+  IndicatorKey,
+  'brand' | 'informative' | 'warning' | 'danger' | 'important' | 'subtle' | 'severe'
+> = {
+  cuadro: 'brand',
+  mision: 'informative',
+  pluriempleo: 'important',
+  certificado_medico: 'warning',
+  licencia_maternidad: 'severe',
+  contrato_determinado: 'informative',
+  vacante: 'subtle',
+  sin_ci: 'danger',
+  auditoria: 'danger',
+};
+
+function isIndicatorActive(
+  key: IndicatorKey,
+  w: WorkerRecord,
+  openAuditWorkerIds: Set<string>
+): boolean {
+  switch (key) {
+    case 'cuadro':
+      return w.esCuadro;
+    case 'mision':
+      return w.enMision || w.vinculo === 'Misión';
+    case 'pluriempleo':
+      return w.vinculo === 'Pluriempleo';
+    case 'certificado_medico':
+      return w.certificadoMedico;
+    case 'licencia_maternidad':
+      return w.licenciaMaternidad;
+    case 'contrato_determinado':
+      return w.vinculo === 'Contrato Determinado';
+    case 'vacante':
+      return !w.plazaOcupada;
+    case 'sin_ci':
+      return w.plazaOcupada && !w.ci.trim();
+    case 'auditoria':
+      return openAuditWorkerIds.has(w.id);
+    default:
+      return false;
+  }
+}
+
+const INDICATOR_GOVERNED_SCHEMA_KEYS = new Set([
+  'es_cuadro',
+  'certificado_medico',
+  'licencia_maternidad',
+]);
 
 const PAGE_SIZE = 200;
 
@@ -78,6 +155,8 @@ export function PlantillaPage() {
     setActiveMonthId,
     tablePrefs,
     updateTablePrefs,
+    zebraRows,
+    setZebraRows,
     plantillaQuickFilter,
     setPlantillaQuickFilter,
     pushBanner,
@@ -85,13 +164,18 @@ export function PlantillaPage() {
 
   const isAdmin = sessionUser?.role === 'admin';
   const canExport = isAdmin || Boolean(sessionUser?.canExport);
-  const prefs = tablePrefs.plantilla ?? {
-    hiddenColumns: [],
-    columnWidths: {},
-    columnAligns: {},
-    groupBy: 'estamento',
-    cargoMode: 'column' as const,
-  };
+  const rawPrefs = tablePrefs.plantilla;
+  const prefs = useMemo(
+    () => ({
+      ...DEFAULT_TABLE_PREFS,
+      ...rawPrefs,
+      indicatorDisplay: {
+        ...DEFAULT_INDICATOR_DISPLAY,
+        ...(rawPrefs?.indicatorDisplay ?? {}),
+      },
+    }),
+    [rawPrefs]
+  );
 
   const { data: months = [] } = useMonthsQuery();
   const currentMonthId = months.some((m) => m.monthId === activeMonthId)
@@ -101,12 +185,18 @@ export function PlantillaPage() {
 
   const [searchText, setSearchText] = useState('');
   const [page, setPage] = useState(1);
-  const [filterEstamentos, setFilterEstamentos] = useState<string[]>([]);
+  const [filterAreas, setFilterAreas] = useState<string[]>([]);
   const [filterVinculos, setFilterVinculos] = useState<string[]>([]);
+  const [filterSoloCuadros, setFilterSoloCuadros] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingWorker, setEditingWorker] = useState<WorkerRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WorkerRecord[] | null>(null);
+
+  const effectiveGroupBy =
+    prefs.groupBy === 'estamento' && prefs.groupCuadrosAsArea
+      ? 'estamento_con_cuadros'
+      : prefs.groupBy;
 
   const queryParams = useMemo<WorkerQuery>(() => {
     const vinculos = [...filterVinculos];
@@ -116,14 +206,26 @@ export function PlantillaPage() {
     return {
       monthId: currentMonthId,
       search: searchText.trim() || undefined,
-      estamentos: filterEstamentos.length > 0 ? filterEstamentos : undefined,
+      estamentos: filterAreas.length > 0 ? filterAreas : undefined,
       vinculos: vinculos.length > 0 ? vinculos : undefined,
       plazaOcupada: plantillaQuickFilter?.key === 'plazaOcupada' ? false : undefined,
-      groupBy: prefs.groupBy,
+      includeVacantes: prefs.showVacantes,
+      soloCuadros: filterSoloCuadros || undefined,
+      groupBy: effectiveGroupBy,
       page,
       pageSize: PAGE_SIZE,
     };
-  }, [currentMonthId, searchText, filterEstamentos, filterVinculos, plantillaQuickFilter, prefs.groupBy, page]);
+  }, [
+    currentMonthId,
+    searchText,
+    filterAreas,
+    filterVinculos,
+    filterSoloCuadros,
+    plantillaQuickFilter,
+    prefs.showVacantes,
+    effectiveGroupBy,
+    page,
+  ]);
 
   const { data: pageResult, error: workersError } = useWorkersPageQuery(queryParams);
   const workers = pageResult?.items ?? [];
@@ -142,13 +244,25 @@ export function PlantillaPage() {
   const { data: schema = [] } = useSchemaQuery();
   const { data: catalogs = [] } = useCatalogsQuery();
   const { data: scales = [] } = useSalaryScalesQuery();
+  const { data: auditItems = [] } = useAuditQuery(currentMonthId || undefined);
+
+  const openAuditWorkerIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of auditItems) {
+      if (a.status === 'open' && a.workerId) set.add(a.workerId);
+    }
+    return set;
+  }, [auditItems]);
 
   const saveWorker = useSaveWorkerMutation(currentMonthId);
   const deleteWorkers = useDeleteWorkersMutation(currentMonthId);
   const saveCatalog = useSaveCatalogMutation();
 
-  const estamentoCatalogOpts = useMemo(
-    () => catalogs.filter((c) => c.catalogKey === 'estamentos' && c.active).map((c) => c.label),
+  const areaCatalogOpts = useMemo(
+    () =>
+      catalogs
+        .filter((c) => c.catalogKey === 'estamentos' && c.active && c.label.toLowerCase() !== 'cuadros')
+        .map((c) => c.label),
     [catalogs]
   );
 
@@ -157,7 +271,21 @@ export function PlantillaPage() {
     const sortedSchema = [...schema].sort((a, b) => a.sortOrder - b.sortOrder);
 
     for (const col of sortedSchema) {
-      if (col.key === 'nombre') {
+      if (INDICATOR_GOVERNED_SCHEMA_KEYS.has(col.key)) continue;
+
+      if (col.key === 'id_tarjeta') {
+        baseCols.push({
+          id: 'id_tarjeta',
+          accessorFn: (w) => w.idTarjeta ?? 999999999,
+          header: col.label || 'ID',
+          meta: { label: col.label || 'ID', defaultWidth: col.width || 72, align: 'center' } satisfies DataTableColumnMeta,
+          cell: ({ row }) => (
+            <span className="mono-num">
+              {row.original.idTarjeta != null ? row.original.idTarjeta : '—'}
+            </span>
+          ),
+        });
+      } else if (col.key === 'nombre') {
         baseCols.push({
           id: 'nombre',
           accessorKey: 'nombre',
@@ -165,10 +293,36 @@ export function PlantillaPage() {
           meta: { label: col.label, defaultWidth: col.width, isName: true } satisfies DataTableColumnMeta,
           cell: ({ row }) => {
             const w = row.original;
+            const activeTags = INDICATOR_META.filter(
+              (m) =>
+                prefs.indicatorDisplay[m.key] === 'tag' &&
+                isIndicatorActive(m.key, w, openAuditWorkerIds)
+            );
             return (
-              <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', lineHeight: 1.2 }}>
-                <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {w.nombre}
+              <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', lineHeight: 1.2, width: '100%' }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '5px', overflow: 'hidden' }}>
+                  <span
+                    style={{
+                      fontWeight: w.plazaOcupada ? 500 : 400,
+                      fontStyle: w.plazaOcupada ? 'normal' : 'italic',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {w.plazaOcupada ? w.nombre : 'Vacante'}
+                  </span>
+                  {activeTags.map((tag) => (
+                    <Badge
+                      key={tag.key}
+                      size="small"
+                      appearance="tint"
+                      color={INDICATOR_COLOR[tag.key]}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {tag.shortLabel}
+                    </Badge>
+                  ))}
                 </span>
                 {prefs.cargoMode === 'under-name' && (
                   <span
@@ -199,7 +353,20 @@ export function PlantillaPage() {
           accessorKey: 'ci',
           header: col.label,
           meta: { label: col.label, defaultWidth: col.width, align: 'center' } satisfies DataTableColumnMeta,
-          cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span>,
+          cell: ({ row }) => {
+            const w = row.original;
+            if (!w.plazaOcupada) {
+              return <span style={{ color: tokens.colorNeutralForeground4 }}>—</span>;
+            }
+            if (!w.ci.trim()) {
+              return (
+                <Badge size="small" appearance="tint" color="danger">
+                  Sin CI
+                </Badge>
+              );
+            }
+            return <span className="mono-num">{w.ci}</span>;
+          },
         });
       } else if (
         col.key === 'plaza' ||
@@ -208,12 +375,13 @@ export function PlantillaPage() {
         col.key === 'estamento' ||
         col.key === 'vinculo'
       ) {
+        const displayLabel = col.key === 'estamento' ? 'Área' : col.label;
         baseCols.push({
           id: col.key,
           accessorKey: col.key,
-          header: col.label,
+          header: displayLabel,
           meta: {
-            label: col.label,
+            label: displayLabel,
             defaultWidth: col.width,
             align: col.key === 'categoria' || col.key === 'grupo' ? 'center' : 'left',
           } satisfies DataTableColumnMeta,
@@ -255,11 +423,39 @@ export function PlantillaPage() {
         });
       }
     }
+
+    // Columnas dinámicas para indicadores configurados como 'column'
+    for (const ind of INDICATOR_META) {
+      if (prefs.indicatorDisplay[ind.key] !== 'column') continue;
+      baseCols.push({
+        id: `ind_${ind.key}`,
+        accessorFn: (w) => (isIndicatorActive(ind.key, w, openAuditWorkerIds) ? 1 : 0),
+        header: ind.shortLabel,
+        meta: {
+          label: `Indicador: ${ind.label}`,
+          defaultWidth: 105,
+          align: 'center',
+        } satisfies DataTableColumnMeta,
+        cell: ({ row }) => {
+          const active = isIndicatorActive(ind.key, row.original, openAuditWorkerIds);
+          return active ? (
+            <Badge size="small" appearance="tint" color={INDICATOR_COLOR[ind.key]}>
+              Sí
+            </Badge>
+          ) : (
+            <span style={{ color: tokens.colorNeutralForeground4 }}>—</span>
+          );
+        },
+      });
+    }
+
     return baseCols;
-  }, [schema, prefs.cargoMode]);
+  }, [schema, prefs.cargoMode, prefs.indicatorDisplay, openAuditWorkerIds]);
 
   const effectiveHiddenColumns = useMemo(() => {
-    const schemaDefaultHidden = schema.filter((c) => !c.visible).map((c) => c.key);
+    const schemaDefaultHidden = schema
+      .filter((c) => !c.visible && !INDICATOR_GOVERNED_SCHEMA_KEYS.has(c.key))
+      .map((c) => c.key);
     if (prefs.hiddenColumns.length === 0) return schemaDefaultHidden;
     return prefs.hiddenColumns;
   }, [schema, prefs.hiddenColumns]);
@@ -269,6 +465,15 @@ export function PlantillaPage() {
     if (current.has(colId)) current.delete(colId);
     else current.add(colId);
     updateTablePrefs('plantilla', { hiddenColumns: Array.from(current) });
+  };
+
+  const setIndicatorMode = (key: IndicatorKey, mode: IndicatorDisplayMode) => {
+    updateTablePrefs('plantilla', {
+      indicatorDisplay: {
+        ...prefs.indicatorDisplay,
+        [key]: mode,
+      },
+    });
   };
 
   const handleExport = async () => {
@@ -282,7 +487,7 @@ export function PlantillaPage() {
       pushBanner({
         intent: 'success',
         title: 'Exportación Excel (.xlsx) completada',
-        body: `Libro guardado con ${res.exportedCount} registros y encabezados de estamento.`,
+        body: `Libro guardado con ${res.exportedCount} registros y encabezados por Área.`,
       });
     } catch (err) {
       pushBanner({
@@ -314,7 +519,10 @@ export function PlantillaPage() {
 
   const canMutate = isAdmin && Boolean(activeMonth) && !activeMonth?.closed;
   const activeFilterCount =
-    filterEstamentos.length + filterVinculos.length + (plantillaQuickFilter ? 1 : 0);
+    filterAreas.length +
+    filterVinculos.length +
+    (filterSoloCuadros ? 1 : 0) +
+    (plantillaQuickFilter ? 1 : 0);
 
   return (
     <div className={styles.page}>
@@ -365,18 +573,23 @@ export function PlantillaPage() {
         rows={workers}
         columns={columns}
         rowHeight={prefs.cargoMode === 'under-name' ? 44 : 35}
-        searchPlaceholder="Buscar por nombre, CI, cargo, plaza o campo visible…"
+        isRowMuted={(w) => !w.plazaOcupada}
+        zebraRows={zebraRows}
+        searchPlaceholder="Buscar por ID tarjeta, nombre, CI, cargo, plaza o campo…"
         searchValue={searchText}
         onSearchChange={(val) => {
           setSearchText(val);
           setPage(1);
         }}
-        getSearchText={(w) => `${w.nombre} ${w.ci} ${w.cargo} ${w.plaza}`}
+        getSearchText={(w) => `${w.idTarjeta ?? ''} ${w.nombre} ${w.ci} ${w.cargo} ${w.plaza}`}
         disableClientSearchFilter
         groupByOptions={GROUP_BY_OPTIONS}
         groupBy={prefs.groupBy}
         onGroupByChange={(g) => updateTablePrefs('plantilla', { groupBy: g })}
         getGroupValue={(w) => {
+          if (effectiveGroupBy === 'estamento_con_cuadros') {
+            return w.esCuadro ? 'Cuadros' : w.estamento;
+          }
           if (prefs.groupBy === 'categoria') return w.categoria;
           if (prefs.groupBy === 'grupo') return w.grupo;
           if (prefs.groupBy === 'cargo') return w.cargo;
@@ -388,24 +601,24 @@ export function PlantillaPage() {
           const serverSum = groupSummaryMap.get(groupKey);
           if (serverSum) {
             const pageNote = serverSum.count > items.length ? ` (mostrando ${items.length})` : '';
+            const cuadrosNote = serverSum.cuadroCount ? ` · ${serverSum.cuadroCount} cuadros` : '';
             return {
               groupKey,
               label: groupKey,
               count: serverSum.count,
-              detailText: `${serverSum.count} plazas${pageNote} · ${serverSum.occupiedCount} cubiertas · ${serverSum.vacantCount} vacantes · ${serverSum.misionCount} misión · ${serverSum.pluriempleoCount} pluriempleo`,
+              detailText: `${serverSum.count} plazas${pageNote} · ${serverSum.occupiedCount} cubiertas · ${serverSum.vacantCount} vacantes${cuadrosNote}`,
               totalText: formatCubanCents(serverSum.totalCents, true),
             };
           }
           const cubiertas = items.filter((i) => i.plazaOcupada).length;
           const vacantes = items.length - cubiertas;
-          const mision = items.filter((i) => i.enMision || i.vinculo === 'Misión').length;
-          const pluri = items.filter((i) => i.vinculo === 'Pluriempleo').length;
+          const cuadros = items.filter((i) => i.esCuadro).length;
           const sum = items.reduce((a, i) => a + i.calculatedTotalCents, 0);
           return {
             groupKey,
             label: groupKey,
             count: items.length,
-            detailText: `${items.length} plazas · ${cubiertas} cubiertas · ${vacantes} vacantes · ${mision} misión · ${pluri} pluriempleo`,
+            detailText: `${items.length} plazas · ${cubiertas} cubiertas · ${vacantes} vacantes${cuadros ? ` · ${cuadros} cuadros` : ''}`,
             totalText: formatCubanCents(sum, true),
           };
         }}
@@ -421,6 +634,72 @@ export function PlantillaPage() {
         }
         cargoMode={prefs.cargoMode}
         onCargoModeChange={(mode) => updateTablePrefs('plantilla', { cargoMode: mode })}
+        settingsPopoverExtra={
+          <>
+            <Text weight="semibold" size={300}>
+              Opciones de Plantilla
+            </Text>
+            <Switch
+              checked={prefs.showVacantes}
+              label="Mostrar plazas vacantes (gris)"
+              onChange={(_, d) => {
+                setPage(1);
+                updateTablePrefs('plantilla', { showVacantes: d.checked });
+              }}
+            />
+            <Switch
+              checked={prefs.groupCuadrosAsArea}
+              label="Agrupar Cuadros como Área"
+              onChange={(_, d) => {
+                setPage(1);
+                updateTablePrefs('plantilla', { groupCuadrosAsArea: d.checked });
+              }}
+            />
+            <Switch
+              checked={zebraRows}
+              label="Filas alternadas (cebra)"
+              onChange={(_, d) => setZebraRows(d.checked)}
+            />
+            <Divider />
+            <Text weight="semibold" size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+              Indicadores (Etiqueta · Columna · Oculto)
+            </Text>
+            {INDICATOR_META.map((ind) => {
+              const mode = prefs.indicatorDisplay[ind.key];
+              return (
+                <div key={ind.key} className={styles.indicatorRow}>
+                  <Text size={200} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {ind.shortLabel}
+                  </Text>
+                  <div className={styles.indicatorModeBtns}>
+                    <Button
+                      size="small"
+                      appearance={mode === 'tag' ? 'primary' : 'subtle'}
+                      onClick={() => setIndicatorMode(ind.key, 'tag')}
+                    >
+                      Tag
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance={mode === 'column' ? 'primary' : 'subtle'}
+                      onClick={() => setIndicatorMode(ind.key, 'column')}
+                    >
+                      Col
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance={mode === 'hidden' ? 'primary' : 'subtle'}
+                      onClick={() => setIndicatorMode(ind.key, 'hidden')}
+                    >
+                      Oculto
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+            <Divider />
+          </>
+        }
         enableSelection={canMutate}
         selectedIds={selectedIds}
         onSelectionChange={setSelectedIds}
@@ -430,24 +709,39 @@ export function PlantillaPage() {
           setModalOpen(true);
         }}
         onCopyRow={(w) => {
-          setEditingWorker({ ...w, id: '', ci: '', plaza: 'Plantilla', nombre: `${w.nombre} (Copia)` });
+          setEditingWorker({
+            ...w,
+            id: '',
+            idTarjeta: null,
+            ci: '',
+            plaza: 'Plantilla',
+            nombre: `${w.nombre} (Copia)`,
+          });
           setModalOpen(true);
         }}
         onDeleteRow={(w) => setDeleteTarget([w])}
         activeFilterCount={activeFilterCount}
         filterPopoverContent={
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <Checkbox
+              checked={filterSoloCuadros}
+              label="Solo Cuadros (Dirigentes)"
+              onChange={(_, d) => {
+                setPage(1);
+                setFilterSoloCuadros(Boolean(d.checked));
+              }}
+            />
             <Text weight="semibold" size={200}>
-              Estamentos
+              Áreas
             </Text>
-            {estamentoCatalogOpts.map((est) => (
+            {areaCatalogOpts.map((est) => (
               <Checkbox
                 key={est}
-                checked={filterEstamentos.includes(est)}
+                checked={filterAreas.includes(est)}
                 label={est}
                 onChange={() => {
                   setPage(1);
-                  setFilterEstamentos((prev) =>
+                  setFilterAreas((prev) =>
                     prev.includes(est) ? prev.filter((x) => x !== est) : [...prev, est]
                   );
                 }}
@@ -474,8 +768,9 @@ export function PlantillaPage() {
               appearance="subtle"
               onClick={() => {
                 setPage(1);
-                setFilterEstamentos([]);
+                setFilterAreas([]);
                 setFilterVinculos([]);
+                setFilterSoloCuadros(false);
                 setPlantillaQuickFilter(null);
               }}
             >
@@ -500,6 +795,20 @@ export function PlantillaPage() {
                   Filtro: {plantillaQuickFilter.label}
                 </Button>
               )}
+              {filterSoloCuadros && (
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  icon={<DismissRegular />}
+                  iconPosition="after"
+                  onClick={() => {
+                    setPage(1);
+                    setFilterSoloCuadros(false);
+                  }}
+                >
+                  Solo Cuadros
+                </Button>
+              )}
               {searchText.trim() && (
                 <Button
                   size="small"
@@ -520,8 +829,9 @@ export function PlantillaPage() {
                   appearance="subtle"
                   onClick={() => {
                     setSearchText('');
-                    setFilterEstamentos([]);
+                    setFilterAreas([]);
                     setFilterVinculos([]);
+                    setFilterSoloCuadros(false);
                     setPlantillaQuickFilter(null);
                     setPage(1);
                   }}
@@ -630,11 +940,13 @@ export function PlantillaPage() {
         onCreateCatalogOption={handleCreateCatalogOption}
         onClose={() => setModalOpen(false)}
         onSave={async (w) => {
-          await saveWorker.mutateAsync(w);
+          const saved = await saveWorker.mutateAsync(w);
           pushBanner({
             intent: 'success',
-            title: editingWorker?.id ? 'Trabajador actualizado' : 'Trabajador registrado',
-            body: `${w.nombre} (${w.ci} · ${w.plaza}) · Total calculado: ${formatCubanCents(w.calculatedTotalCents, true)}.`,
+            title: editingWorker?.id ? 'Registro actualizado' : 'Registro guardado',
+            body: `${saved.plazaOcupada ? saved.nombre : 'Vacante'} · Tarjeta ${
+              saved.idTarjeta != null ? `#${saved.idTarjeta}` : '—'
+            } · Total: ${formatCubanCents(saved.calculatedTotalCents, true)}.`,
           });
         }}
       />
@@ -645,7 +957,7 @@ export function PlantillaPage() {
             <DialogTitle>Confirmar eliminación</DialogTitle>
             <DialogContent>
               {deleteTarget?.length === 1
-                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci} · ${deleteTarget[0].plaza}) del mes ${activeMonth?.label ?? ''}?`
+                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci || 'Sin CI'} · ${deleteTarget[0].plaza}) del mes ${activeMonth?.label ?? ''}?`
                 : `¿Eliminar los ${deleteTarget?.length ?? 0} registros seleccionados del mes ${activeMonth?.label ?? ''}?`}
             </DialogContent>
             <DialogActions>

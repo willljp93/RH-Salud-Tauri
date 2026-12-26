@@ -11,7 +11,6 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
-  Field,
   Input,
   makeStyles,
   MessageBar,
@@ -27,29 +26,59 @@ import type { CatalogItem, SalaryScale, SchemaColumn, WorkerRecord } from '../ap
 import { formatCubanCents, isValidCi11, normalizeCi11, parseCubanMoneyToCents } from '../utils/format';
 
 const useStyles = makeStyles({
-  gridIdentity: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
-    gap: '10px',
-    marginBottom: '14px',
+  sectionTitle: {
+    display: 'block',
+    marginBottom: '6px',
+    marginTop: '6px',
+    color: tokens.colorNeutralForeground2,
   },
-  gridWide: {
+  twoColCompact: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))',
-    gap: '10px',
-    marginBottom: '14px',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))',
+    gap: '8px 16px',
+    marginBottom: '10px',
+  },
+  hRow: {
+    display: 'grid',
+    gridTemplateColumns: '122px minmax(0, 1fr)',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  hLabel: {
+    fontSize: '12px',
+    fontWeight: 500,
+    color: tokens.colorNeutralForeground2,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  fieldErr: {
+    gridColumn: '2 / 3',
+    fontSize: '11px',
+    color: tokens.colorPaletteRedForeground1,
+    marginTop: '-4px',
+  },
+  switchesBar: {
+    display: 'flex',
+    gap: '14px',
+    flexWrap: 'wrap',
+    padding: '8px 10px',
+    borderRadius: '6px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    marginBottom: '10px',
   },
   gridMoney: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))',
-    gap: '10px',
-    marginBottom: '14px',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(235px, 1fr))',
+    gap: '8px 14px',
+    marginBottom: '10px',
   },
   totalStrip: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: '10px 14px',
+    padding: '9px 14px',
     borderRadius: '6px',
     backgroundColor: tokens.colorSubtleBackgroundSelected,
     border: `1px solid ${tokens.colorBrandStroke2}`,
@@ -57,20 +86,42 @@ const useStyles = makeStyles({
   },
 });
 
-const workerSchema = z.object({
-  nombre: z.string().trim().min(3, 'Ingrese nombre y apellidos.'),
-  ci: z
-    .string()
-    .refine((v) => isValidCi11(v), 'El CI debe contener exactamente 11 dígitos.'),
-  plaza: z.string().trim().min(1, 'Indique la plaza (ej. Plantilla o Pluriempleo).'),
-  categoria: z.string().min(1, 'Seleccione categoría.'),
-  grupo: z.string().min(1, 'Seleccione grupo.'),
-  estamento: z.string().min(1, 'Seleccione estamento.'),
-  vinculo: z.enum(['Plantilla', 'Pluriempleo', 'Contrato Determinado', 'Misión']),
-  cargo: z.string().min(2, 'Seleccione o escriba cargo.'),
-  plazaOcupada: z.boolean(),
-  enMision: z.boolean(),
-});
+const workerSchema = z
+  .object({
+    nombre: z.string().trim(),
+    idTarjetaText: z.string().trim(),
+    ci: z
+      .string()
+      .trim()
+      .refine((v) => v.length === 0 || isValidCi11(v), 'Si indica CI debe contener exactamente 11 dígitos.'),
+    plaza: z.string().trim().min(1, 'Indique la plaza (ej. Plantilla o Pluriempleo).'),
+    categoria: z.string().min(1, 'Seleccione categoría.'),
+    grupo: z.string().min(1, 'Seleccione grupo.'),
+    estamento: z.string().min(1, 'Seleccione Área.'),
+    vinculo: z.enum(['Plantilla', 'Pluriempleo', 'Contrato Determinado', 'Misión']),
+    cargo: z.string().min(2, 'Seleccione o escriba cargo.'),
+    plazaOcupada: z.boolean(),
+    enMision: z.boolean(),
+    esCuadro: z.boolean(),
+    certificadoMedico: z.boolean(),
+    licenciaMaternidad: z.boolean(),
+  })
+  .superRefine((vals, ctx) => {
+    if (vals.plazaOcupada && vals.nombre.trim().length < 3) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['nombre'],
+        message: 'Ingrese nombre y apellidos (mín. 3 caracteres).',
+      });
+    }
+    if (vals.idTarjetaText && !/^\d+$/.test(vals.idTarjetaText)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['idTarjetaText'],
+        message: 'El ID de tarjeta debe ser un entero positivo.',
+      });
+    }
+  });
 
 type WorkerFormValues = z.infer<typeof workerSchema>;
 
@@ -89,6 +140,7 @@ interface WorkerModalProps {
 }
 
 const BASE_KEYS = new Set([
+  'id_tarjeta',
   'nombre',
   'categoria',
   'grupo',
@@ -97,6 +149,9 @@ const BASE_KEYS = new Set([
   'estamento',
   'vinculo',
   'plaza',
+  'es_cuadro',
+  'certificado_medico',
+  'licencia_maternidad',
   'total_calculado',
 ]);
 
@@ -148,6 +203,7 @@ export function WorkerModal({
     resolver: zodResolver(workerSchema),
     defaultValues: {
       nombre: '',
+      idTarjetaText: '',
       ci: '',
       plaza: 'Plantilla',
       categoria: '',
@@ -157,6 +213,9 @@ export function WorkerModal({
       cargo: '',
       plazaOcupada: true,
       enMision: false,
+      esCuadro: false,
+      certificadoMedico: false,
+      licenciaMaternidad: false,
     },
   });
 
@@ -168,15 +227,21 @@ export function WorkerModal({
     if (initialWorker) {
       reset({
         nombre: initialWorker.nombre,
+        idTarjetaText: initialWorker.idTarjeta != null ? String(initialWorker.idTarjeta) : '',
         ci: initialWorker.ci,
-        plaza: initialWorker.plaza || (initialWorker.vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla'),
+        plaza:
+          initialWorker.plaza ||
+          (initialWorker.vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla'),
         categoria: initialWorker.categoria,
         grupo: initialWorker.grupo,
-        estamento: initialWorker.estamento,
+        estamento: initialWorker.estamento === 'Cuadros' ? '' : initialWorker.estamento,
         vinculo: initialWorker.vinculo,
         cargo: initialWorker.cargo,
         plazaOcupada: initialWorker.plazaOcupada,
         enMision: initialWorker.enMision,
+        esCuadro: initialWorker.esCuadro,
+        certificadoMedico: initialWorker.certificadoMedico,
+        licenciaMaternidad: initialWorker.licenciaMaternidad,
       });
       const initialMoney: Record<string, string> = {};
       for (const col of moneyColumns) {
@@ -190,16 +255,14 @@ export function WorkerModal({
       const initialDyn: Record<string, string | boolean> = {};
       for (const col of extraColumns) {
         const v = initialWorker.fields[col.key];
-        if (col.fieldType === 'boolean') {
-          initialDyn[col.key] = Boolean(v);
-        } else {
-          initialDyn[col.key] = v === null || v === undefined ? '' : String(v);
-        }
+        initialDyn[col.key] =
+          col.fieldType === 'boolean' ? Boolean(v) : v === null || v === undefined ? '' : String(v);
       }
       setDynamicInputs(initialDyn);
     } else {
       reset({
         nombre: '',
+        idTarjetaText: '',
         ci: '',
         plaza: 'Plantilla',
         categoria: '',
@@ -209,15 +272,17 @@ export function WorkerModal({
         cargo: '',
         plazaOcupada: true,
         enMision: false,
+        esCuadro: false,
+        certificadoMedico: false,
+        licenciaMaternidad: false,
       });
       setMoneyInputs({});
       const defaults: Record<string, string | boolean> = {};
       for (const col of extraColumns) {
-        if (col.fieldType === 'boolean') {
-          defaults[col.key] = col.defaultValue === 'true' || col.defaultValue === '1';
-        } else {
-          defaults[col.key] = col.defaultValue ?? '';
-        }
+        defaults[col.key] =
+          col.fieldType === 'boolean'
+            ? col.defaultValue === 'true' || col.defaultValue === '1'
+            : col.defaultValue ?? '';
       }
       setDynamicInputs(defaults);
     }
@@ -236,6 +301,7 @@ export function WorkerModal({
   }, [moneyInputs, moneyColumns]);
 
   const selectedGrupo = watch('grupo');
+  const plazaOcupada = watch('plazaOcupada');
   useEffect(() => {
     if (!open || !selectedGrupo) return;
     const scale = scales.find((s) => s.grupo === selectedGrupo);
@@ -247,27 +313,34 @@ export function WorkerModal({
     }
   }, [selectedGrupo, scales, open, moneyInputs.sal_escala]);
 
-  const estamentoOpts = catalogs.filter((c) => c.catalogKey === 'estamentos' && c.active);
+  const areaOpts = catalogs.filter(
+    (c) => c.catalogKey === 'estamentos' && c.active && c.label.toLowerCase() !== 'cuadros'
+  );
   const categoriaOpts = catalogs.filter((c) => c.catalogKey === 'categorias' && c.active);
   const cargoOpts = catalogs.filter((c) => c.catalogKey === 'cargos' && c.active);
 
   const onSubmit = async (vals: WorkerFormValues) => {
     setFormError(null);
-    const cleanCi = normalizeCi11(vals.ci);
+    const cleanCi = vals.plazaOcupada && vals.ci.trim() ? normalizeCi11(vals.ci) : '';
     const cleanPlaza = vals.plaza.trim();
+    const parsedCardId =
+      vals.plazaOcupada && vals.idTarjetaText.trim()
+        ? Number.parseInt(vals.idTarjetaText.trim(), 10)
+        : null;
 
-    // Pluriempleo: el mismo CI puede existir en plazas distintas, pero nunca duplicado en la misma plaza.
-    const dup = existingWorkers.find(
-      (w) =>
-        w.ci === cleanCi &&
-        (w.plaza || 'Plantilla').trim().toLowerCase() === cleanPlaza.toLowerCase() &&
-        w.id !== initialWorker?.id
-    );
-    if (dup) {
-      setFormError(
-        `Ya existe el CI ${cleanCi} en la plaza "${cleanPlaza}" (${dup.nombre}). Para pluriempleo cambie el nombre de plaza (ej. "Pluriempleo Guardia").`
+    if (cleanCi) {
+      const dup = existingWorkers.find(
+        (w) =>
+          w.ci === cleanCi &&
+          (w.plaza || 'Plantilla').trim().toLowerCase() === cleanPlaza.toLowerCase() &&
+          w.id !== initialWorker?.id
       );
-      return;
+      if (dup) {
+        setFormError(
+          `Ya existe el CI ${cleanCi} en la plaza "${cleanPlaza}" (${dup.nombre}). Para pluriempleo cambie el nombre de plaza.`
+        );
+        return;
+      }
     }
 
     const nextFields: Record<string, number | string | boolean | null> = {
@@ -282,11 +355,8 @@ export function WorkerModal({
         continue;
       }
       const parsed = parseCubanMoneyToCents(raw);
-      if (parsed.ok === false) {
-        nextMoneyErrors[col.key] = parsed.error;
-      } else {
-        nextFields[col.key] = parsed.cents;
-      }
+      if (parsed.ok === false) nextMoneyErrors[col.key] = parsed.error;
+      else nextFields[col.key] = parsed.cents;
     }
 
     const nextDynErrors: Record<string, string> = {};
@@ -298,41 +368,29 @@ export function WorkerModal({
       }
       const raw = String(dynamicInputs[col.key] ?? '').trim();
       if (!raw) {
-        if (col.required) {
-          nextDynErrors[col.key] = `El campo '${col.label}' es obligatorio.`;
-        } else {
-          // Al editar, solo borramos si el campo ya estaba vacío o el usuario lo vació explícitamente
-          if (initialWorker && col.key in initialWorker.fields && initialWorker.fields[col.key] !== null) {
-            nextFields[col.key] = null;
-          }
+        if (col.required) nextDynErrors[col.key] = `El campo '${col.label}' es obligatorio.`;
+        else if (
+          initialWorker &&
+          col.key in initialWorker.fields &&
+          initialWorker.fields[col.key] !== null
+        ) {
+          nextFields[col.key] = null;
         }
         continue;
       }
       if (col.fieldType === 'integer') {
-        if (!/^-?\d+$/.test(raw)) {
-          nextDynErrors[col.key] = 'Ingrese un número entero.';
-        } else {
-          nextFields[col.key] = Number.parseInt(raw, 10);
-        }
+        if (!/^-?\d+$/.test(raw)) nextDynErrors[col.key] = 'Ingrese un número entero.';
+        else nextFields[col.key] = Number.parseInt(raw, 10);
       } else if (col.fieldType === 'decimal_percent') {
         const num = Number(raw.replace(',', '.'));
-        if (!Number.isFinite(num)) {
-          nextDynErrors[col.key] = 'Ingrese un número decimal válido.';
-        } else {
-          nextFields[col.key] = num;
-        }
+        if (!Number.isFinite(num)) nextDynErrors[col.key] = 'Ingrese un número decimal válido.';
+        else nextFields[col.key] = num;
       } else if (col.fieldType === 'date') {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-          nextDynErrors[col.key] = 'Use el formato AAAA-MM-DD.';
-        } else {
-          nextFields[col.key] = raw;
-        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) nextDynErrors[col.key] = 'Use el formato AAAA-MM-DD.';
+        else nextFields[col.key] = raw;
       } else if (col.fieldType === 'ci11') {
-        if (!isValidCi11(raw)) {
-          nextDynErrors[col.key] = 'Debe contener exactamente 11 dígitos.';
-        } else {
-          nextFields[col.key] = normalizeCi11(raw);
-        }
+        if (!isValidCi11(raw)) nextDynErrors[col.key] = 'Debe contener exactamente 11 dígitos.';
+        else nextFields[col.key] = normalizeCi11(raw);
       } else {
         nextFields[col.key] = raw;
       }
@@ -341,9 +399,7 @@ export function WorkerModal({
     if (Object.keys(nextMoneyErrors).length > 0 || Object.keys(nextDynErrors).length > 0) {
       setMoneyErrors(nextMoneyErrors);
       setDynamicErrors(nextDynErrors);
-      setFormError(
-        'Corrija los campos inválidos antes de guardar (importes en formato cubano, fechas AAAA-MM-DD, enteros/decimales).'
-      );
+      setFormError('Corrija los campos inválidos antes de guardar.');
       return;
     }
 
@@ -353,7 +409,8 @@ export function WorkerModal({
         id: initialWorker?.id ?? '',
         monthId,
         rowOrder: initialWorker?.rowOrder ?? existingWorkers.length + 1,
-        nombre: vals.nombre.trim(),
+        idTarjeta: parsedCardId,
+        nombre: vals.plazaOcupada ? vals.nombre.trim() : vals.nombre.trim() || 'Vacante',
         ci: cleanCi,
         plaza: cleanPlaza,
         categoria: vals.categoria,
@@ -363,6 +420,9 @@ export function WorkerModal({
         cargo: vals.cargo,
         plazaOcupada: vals.plazaOcupada,
         enMision: vals.enMision || vals.vinculo === 'Misión',
+        esCuadro: vals.esCuadro,
+        certificadoMedico: vals.certificadoMedico,
+        licenciaMaternidad: vals.licenciaMaternidad,
         excelTotalCents: initialWorker?.excelTotalCents ?? null,
         fields: nextFields,
         calculatedTotalCents: liveTotalCents,
@@ -378,163 +438,213 @@ export function WorkerModal({
 
   return (
     <Dialog open={open} onOpenChange={(_, d) => !d.open && onClose()}>
-      <DialogSurface style={{ maxWidth: '820px', width: '94vw' }}>
+      <DialogSurface style={{ maxWidth: '880px', width: '94vw' }}>
         <form onSubmit={handleSubmit(onSubmit)}>
           <DialogBody>
-            <DialogTitle>{initialWorker ? 'Editar trabajador' : 'Nuevo trabajador'}</DialogTitle>
-            <DialogContent style={{ overflowX: 'hidden', maxHeight: '72vh' }}>
+            <DialogTitle>{initialWorker ? 'Editar plaza / trabajador' : 'Nueva plaza / trabajador'}</DialogTitle>
+            <DialogContent style={{ overflowX: 'hidden', maxHeight: '76vh' }}>
               {formError && (
-                <MessageBar intent="error" style={{ marginBottom: '12px' }}>
+                <MessageBar intent="error" style={{ marginBottom: '10px' }}>
                   <MessageBarBody>{formError}</MessageBarBody>
                 </MessageBar>
               )}
 
-              <div className={styles.gridWide}>
+              <div className={styles.switchesBar}>
                 <Controller
-                  name="nombre"
+                  name="plazaOcupada"
                   control={control}
                   render={({ field }) => (
-                    <Field label="Nombre y apellidos *" validationMessage={errors.nombre?.message}>
-                      <Input {...field} placeholder="Nombre completo" />
-                    </Field>
+                    <Switch
+                      checked={field.value}
+                      onChange={(_, d) => {
+                        field.onChange(d.checked);
+                        if (!d.checked) {
+                          setValue('ci', '');
+                          setValue('idTarjetaText', '');
+                          if (!watch('nombre').trim()) setValue('nombre', 'Vacante');
+                        } else if (watch('nombre') === 'Vacante') {
+                          setValue('nombre', '');
+                        }
+                      }}
+                      label="Plaza cubierta"
+                    />
                   )}
                 />
                 <Controller
-                  name="cargo"
+                  name="esCuadro"
                   control={control}
                   render={({ field }) => (
-                    <Field label="Cargo actual *" validationMessage={errors.cargo?.message}>
-                      <Combobox
-                        freeform
-                        value={field.value}
-                        onOptionSelect={(_, d) => d.optionValue && field.onChange(d.optionValue)}
-                        onInput={(e) => field.onChange((e.target as HTMLInputElement).value)}
-                        placeholder="Buscar o crear cargo"
-                      >
-                        {cargoOpts.map((opt) => (
-                          <Option key={opt.id} value={opt.label}>
-                            {opt.label}
-                          </Option>
-                        ))}
-                      </Combobox>
-                      {isAdmin &&
-                        field.value.trim().length > 2 &&
-                        !cargoOpts.some((c) => c.label === field.value.trim()) && (
-                          <Button
-                            size="small"
-                            appearance="subtle"
-                            icon={<AddRegular />}
-                            onClick={() => onCreateCatalogOption('cargos', field.value.trim())}
-                            style={{ marginTop: '4px', width: 'fit-content' }}
-                          >
-                            Agregar "{field.value.trim()}" al catálogo
-                          </Button>
-                        )}
-                    </Field>
+                    <Switch
+                      checked={field.value}
+                      onChange={(_, d) => field.onChange(d.checked)}
+                      label="Cuadro (Dirigente)"
+                    />
+                  )}
+                />
+                <Controller
+                  name="enMision"
+                  control={control}
+                  render={({ field }) => (
+                    <Switch
+                      checked={field.value}
+                      onChange={(_, d) => field.onChange(d.checked)}
+                      label="En misión"
+                    />
+                  )}
+                />
+                <Controller
+                  name="certificadoMedico"
+                  control={control}
+                  render={({ field }) => (
+                    <Switch
+                      checked={field.value}
+                      onChange={(_, d) => field.onChange(d.checked)}
+                      label="Cert. médico"
+                    />
+                  )}
+                />
+                <Controller
+                  name="licenciaMaternidad"
+                  control={control}
+                  render={({ field }) => (
+                    <Switch
+                      checked={field.value}
+                      onChange={(_, d) => field.onChange(d.checked)}
+                      label="Lic. maternidad"
+                    />
                   )}
                 />
               </div>
 
-              <div className={styles.gridIdentity}>
+              <div className={styles.twoColCompact}>
+                <Controller
+                  name="nombre"
+                  control={control}
+                  render={({ field }) => (
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>{plazaOcupada ? 'Nombre *' : 'Etiqueta plaza'}</span>
+                      <Input
+                        size="small"
+                        {...field}
+                        placeholder={plazaOcupada ? 'Nombre y apellidos' : 'Vacante'}
+                      />
+                      {errors.nombre && <span className={styles.fieldErr}>{errors.nombre.message}</span>}
+                    </div>
+                  )}
+                />
+
+                <Controller
+                  name="idTarjetaText"
+                  control={control}
+                  render={({ field }) => (
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>ID Tarjeta RRHH</span>
+                      <Input
+                        size="small"
+                        className="mono-num"
+                        disabled={!plazaOcupada}
+                        {...field}
+                        placeholder={plazaOcupada ? 'Auto consecutivo del año' : 'N/A en vacante'}
+                      />
+                      {errors.idTarjetaText && (
+                        <span className={styles.fieldErr}>{errors.idTarjetaText.message}</span>
+                      )}
+                    </div>
+                  )}
+                />
+
                 <Controller
                   name="ci"
                   control={control}
                   render={({ field }) => (
-                    <Field label="CI (11 dígitos) *" validationMessage={errors.ci?.message}>
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Carnet (CI 11)</span>
                       <Input
-                        {...field}
+                        size="small"
                         maxLength={11}
-                        placeholder="00120545678"
                         className="mono-num"
-                      />
-                    </Field>
-                  )}
-                />
-                <Controller
-                  name="plaza"
-                  control={control}
-                  render={({ field }) => (
-                    <Field label="Plaza / Contrato *" validationMessage={errors.plaza?.message}>
-                      <Input
+                        disabled={!plazaOcupada}
                         {...field}
-                        placeholder="Plantilla o Pluriempleo"
+                        placeholder={plazaOcupada ? 'Vacío = Sin CI (aviso)' : 'Vacante sin CI'}
                       />
-                    </Field>
+                      {errors.ci && <span className={styles.fieldErr}>{errors.ci.message}</span>}
+                    </div>
                   )}
                 />
+
                 <Controller
-                  name="categoria"
+                  name="cargo"
                   control={control}
                   render={({ field }) => (
-                    <Field label="Categoría *" validationMessage={errors.categoria?.message}>
-                      <Combobox
-                        value={field.value}
-                        onOptionSelect={(_, d) => d.optionValue && field.onChange(d.optionValue)}
-                        placeholder="C / T / S / O / A"
-                      >
-                        {categoriaOpts.map((c) => (
-                          <Option key={c.id} value={c.code}>
-                            {c.label}
-                          </Option>
-                        ))}
-                      </Combobox>
-                    </Field>
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Cargo actual *</span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <Combobox
+                          size="small"
+                          freeform
+                          value={field.value}
+                          onOptionSelect={(_, d) => d.optionValue && field.onChange(d.optionValue)}
+                          onInput={(e) => field.onChange((e.target as HTMLInputElement).value)}
+                          placeholder="Buscar o crear cargo"
+                        >
+                          {cargoOpts.map((opt) => (
+                            <Option key={opt.id} value={opt.label}>
+                              {opt.label}
+                            </Option>
+                          ))}
+                        </Combobox>
+                        {isAdmin &&
+                          field.value.trim().length > 2 &&
+                          !cargoOpts.some((c) => c.label === field.value.trim()) && (
+                            <Button
+                              size="small"
+                              appearance="subtle"
+                              icon={<AddRegular />}
+                              onClick={() => onCreateCatalogOption('cargos', field.value.trim())}
+                              style={{ width: 'fit-content' }}
+                            >
+                              Agregar "{field.value.trim()}" al catálogo
+                            </Button>
+                          )}
+                      </div>
+                      {errors.cargo && <span className={styles.fieldErr}>{errors.cargo.message}</span>}
+                    </div>
                   )}
                 />
-                <Controller
-                  name="grupo"
-                  control={control}
-                  render={({ field }) => (
-                    <Field label="Grupo (Escala) *" validationMessage={errors.grupo?.message}>
-                      <Combobox
-                        value={field.value}
-                        onOptionSelect={(_, d) => {
-                          if (!d.optionValue) return;
-                          field.onChange(d.optionValue);
-                          const sc = scales.find((s) => s.grupo === d.optionValue);
-                          if (sc) {
-                            setMoneyInputs((prev) => ({
-                              ...prev,
-                              sal_escala: formatCubanCents(sc.salarioEscalaCents),
-                            }));
-                          }
-                        }}
-                        placeholder="IV–XXV"
-                      >
-                        {scales.map((s) => (
-                          <Option key={s.grupo} value={s.grupo} text={s.grupo}>
-                            {s.grupo} · {formatCubanCents(s.salarioEscalaCents, true)}
-                          </Option>
-                        ))}
-                      </Combobox>
-                    </Field>
-                  )}
-                />
+
                 <Controller
                   name="estamento"
                   control={control}
                   render={({ field }) => (
-                    <Field label="Estamento *" validationMessage={errors.estamento?.message}>
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Área *</span>
                       <Combobox
+                        size="small"
                         value={field.value}
                         onOptionSelect={(_, d) => d.optionValue && field.onChange(d.optionValue)}
-                        placeholder="Seleccionar"
+                        placeholder="Seleccionar Área real"
                       >
-                        {estamentoOpts.map((e) => (
+                        {areaOpts.map((e) => (
                           <Option key={e.id} value={e.label}>
                             {e.label}
                           </Option>
                         ))}
                       </Combobox>
-                    </Field>
+                      {errors.estamento && (
+                        <span className={styles.fieldErr}>{errors.estamento.message}</span>
+                      )}
+                    </div>
                   )}
                 />
+
                 <Controller
                   name="vinculo"
                   control={control}
                   render={({ field }) => (
-                    <Field label="Vínculo *">
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Vínculo *</span>
                       <Combobox
+                        size="small"
                         value={field.value}
                         onOptionSelect={(_, d) => {
                           if (d.optionValue) {
@@ -556,47 +666,93 @@ export function WorkerModal({
                         <Option value="Contrato Determinado">Contrato Determinado</Option>
                         <Option value="Misión">Misión</Option>
                       </Combobox>
-                    </Field>
+                    </div>
+                  )}
+                />
+
+                <Controller
+                  name="categoria"
+                  control={control}
+                  render={({ field }) => (
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Categoría *</span>
+                      <Combobox
+                        size="small"
+                        value={field.value}
+                        onOptionSelect={(_, d) => d.optionValue && field.onChange(d.optionValue)}
+                        placeholder="C / T / S / O / A"
+                      >
+                        {categoriaOpts.map((c) => (
+                          <Option key={c.id} value={c.code}>
+                            {c.label}
+                          </Option>
+                        ))}
+                      </Combobox>
+                      {errors.categoria && (
+                        <span className={styles.fieldErr}>{errors.categoria.message}</span>
+                      )}
+                    </div>
+                  )}
+                />
+
+                <Controller
+                  name="grupo"
+                  control={control}
+                  render={({ field }) => (
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Grupo Escala *</span>
+                      <Combobox
+                        size="small"
+                        value={field.value}
+                        onOptionSelect={(_, d) => {
+                          if (!d.optionValue) return;
+                          field.onChange(d.optionValue);
+                          const sc = scales.find((s) => s.grupo === d.optionValue);
+                          if (sc) {
+                            setMoneyInputs((prev) => ({
+                              ...prev,
+                              sal_escala: formatCubanCents(sc.salarioEscalaCents),
+                            }));
+                          }
+                        }}
+                        placeholder="IV–XXV"
+                      >
+                        {scales.map((s) => (
+                          <Option key={s.grupo} value={s.grupo} text={s.grupo}>
+                            {s.grupo} · {formatCubanCents(s.salarioEscalaCents, true)}
+                          </Option>
+                        ))}
+                      </Combobox>
+                      {errors.grupo && <span className={styles.fieldErr}>{errors.grupo.message}</span>}
+                    </div>
+                  )}
+                />
+
+                <Controller
+                  name="plaza"
+                  control={control}
+                  render={({ field }) => (
+                    <div className={styles.hRow}>
+                      <span className={styles.hLabel}>Plaza / Slot *</span>
+                      <Input size="small" {...field} placeholder="Plantilla o Pluriempleo" />
+                      {errors.plaza && <span className={styles.fieldErr}>{errors.plaza.message}</span>}
+                    </div>
                   )}
                 />
               </div>
 
-              <div style={{ display: 'flex', gap: '20px', marginBottom: '12px', flexWrap: 'wrap' }}>
-                <Controller
-                  name="plazaOcupada"
-                  control={control}
-                  render={({ field }) => (
-                    <Switch
-                      checked={field.value}
-                      onChange={(_, d) => field.onChange(d.checked)}
-                      label="Plaza cubierta"
-                    />
-                  )}
-                />
-                <Controller
-                  name="enMision"
-                  control={control}
-                  render={({ field }) => (
-                    <Switch
-                      checked={field.value}
-                      onChange={(_, d) => field.onChange(d.checked)}
-                      label="En misión"
-                    />
-                  )}
-                />
-              </div>
-
-              <Text size={300} weight="semibold" style={{ display: 'block', marginBottom: '8px' }}>
+              <Text size={200} weight="semibold" className={styles.sectionTitle}>
                 Conceptos salariales (CUP · formato cubano: 4.500 = cuatro mil quinientos)
               </Text>
               <div className={styles.gridMoney}>
                 {moneyColumns.map((col) => (
-                  <Field
-                    key={col.key}
-                    label={`${col.label}${!col.visible ? ' (oculta)' : ''}`}
-                    validationMessage={moneyErrors[col.key]}
-                  >
+                  <div key={col.key} className={styles.hRow}>
+                    <span className={styles.hLabel} title={col.label}>
+                      {col.label}
+                      {!col.visible ? ' (oc.)' : ''}
+                    </span>
                     <Input
+                      size="small"
                       value={moneyInputs[col.key] ?? ''}
                       onChange={(_, d) => {
                         setMoneyInputs((prev) => ({ ...prev, [col.key]: d.value }));
@@ -609,44 +765,47 @@ export function WorkerModal({
                       placeholder="0,00"
                       className="mono-num"
                       contentAfter={
-                        <span style={{ fontSize: '11px', color: tokens.colorNeutralForeground3 }}>
+                        <span style={{ fontSize: '10.5px', color: tokens.colorNeutralForeground3 }}>
                           CUP
                         </span>
                       }
                     />
-                  </Field>
+                    {moneyErrors[col.key] && (
+                      <span className={styles.fieldErr}>{moneyErrors[col.key]}</span>
+                    )}
+                  </div>
                 ))}
               </div>
 
               {extraColumns.length > 0 && (
                 <>
-                  <Text size={300} weight="semibold" style={{ display: 'block', marginBottom: '8px' }}>
+                  <Text size={200} weight="semibold" className={styles.sectionTitle}>
                     Campos adicionales del esquema
                   </Text>
-                  <div className={styles.gridMoney}>
+                  <div className={styles.twoColCompact}>
                     {extraColumns.map((col) => {
                       if (col.fieldType === 'boolean') {
                         return (
-                          <div key={col.key} style={{ display: 'flex', alignItems: 'center', minHeight: '36px' }}>
+                          <div key={col.key} className={styles.hRow}>
+                            <span className={styles.hLabel}>{col.label}</span>
                             <Switch
                               checked={Boolean(dynamicInputs[col.key])}
                               onChange={(_, d) =>
                                 setDynamicInputs((prev) => ({ ...prev, [col.key]: d.checked }))
                               }
-                              label={`${col.label}${col.required ? ' *' : ''}`}
                             />
                           </div>
                         );
                       }
                       if (col.fieldType === 'long_text') {
                         return (
-                          <Field
-                            key={col.key}
-                            label={`${col.label}${col.required ? ' *' : ''}`}
-                            validationMessage={dynamicErrors[col.key]}
-                            style={{ gridColumn: '1 / -1' }}
-                          >
+                          <div key={col.key} className={styles.hRow} style={{ gridColumn: '1 / -1' }}>
+                            <span className={styles.hLabel}>
+                              {col.label}
+                              {col.required ? ' *' : ''}
+                            </span>
                             <Textarea
+                              size="small"
                               value={String(dynamicInputs[col.key] ?? '')}
                               onChange={(_, d) => {
                                 setDynamicInputs((prev) => ({ ...prev, [col.key]: d.value }));
@@ -658,7 +817,10 @@ export function WorkerModal({
                               }}
                               rows={2}
                             />
-                          </Field>
+                            {dynamicErrors[col.key] && (
+                              <span className={styles.fieldErr}>{dynamicErrors[col.key]}</span>
+                            )}
+                          </div>
                         );
                       }
                       if (col.fieldType === 'catalog') {
@@ -666,17 +828,21 @@ export function WorkerModal({
                           (c) => c.catalogKey === col.catalogKey && c.active
                         );
                         return (
-                          <Field
-                            key={col.key}
-                            label={`${col.label}${col.required ? ' *' : ''}`}
-                            validationMessage={dynamicErrors[col.key]}
-                          >
+                          <div key={col.key} className={styles.hRow}>
+                            <span className={styles.hLabel}>
+                              {col.label}
+                              {col.required ? ' *' : ''}
+                            </span>
                             <Combobox
+                              size="small"
                               freeform
                               value={String(dynamicInputs[col.key] ?? '')}
                               onOptionSelect={(_, d) =>
                                 d.optionValue &&
-                                setDynamicInputs((prev) => ({ ...prev, [col.key]: d.optionValue ?? '' }))
+                                setDynamicInputs((prev) => ({
+                                  ...prev,
+                                  [col.key]: d.optionValue ?? '',
+                                }))
                               }
                               onInput={(e) =>
                                 setDynamicInputs((prev) => ({
@@ -691,36 +857,30 @@ export function WorkerModal({
                                 </Option>
                               ))}
                             </Combobox>
-                          </Field>
+                            {dynamicErrors[col.key] && (
+                              <span className={styles.fieldErr}>{dynamicErrors[col.key]}</span>
+                            )}
+                          </div>
                         );
                       }
                       if (col.fieldType === 'calculated') {
                         return (
-                          <Field key={col.key} label={`${col.label} (calculado)`}>
-                            <Input readOnly value={String(dynamicInputs[col.key] ?? '')} />
-                          </Field>
+                          <div key={col.key} className={styles.hRow}>
+                            <span className={styles.hLabel}>{col.label}</span>
+                            <Input size="small" readOnly value={String(dynamicInputs[col.key] ?? '')} />
+                          </div>
                         );
                       }
-                      const inputType =
-                        col.fieldType === 'date' ? 'date' : 'text';
-                      const placeholder =
-                        col.fieldType === 'integer'
-                          ? '0'
-                          : col.fieldType === 'decimal_percent'
-                            ? '0.00'
-                            : col.fieldType === 'ci11'
-                              ? '00120545678'
-                              : '';
                       return (
-                        <Field
-                          key={col.key}
-                          label={`${col.label}${col.required ? ' *' : ''}${!col.visible ? ' (oculta)' : ''}`}
-                          validationMessage={dynamicErrors[col.key]}
-                        >
+                        <div key={col.key} className={styles.hRow}>
+                          <span className={styles.hLabel}>
+                            {col.label}
+                            {col.required ? ' *' : ''}
+                          </span>
                           <Input
-                            type={inputType}
+                            size="small"
+                            type={col.fieldType === 'date' ? 'date' : 'text'}
                             maxLength={col.fieldType === 'ci11' ? 11 : undefined}
-                            placeholder={placeholder}
                             className={
                               col.fieldType === 'integer' ||
                               col.fieldType === 'decimal_percent' ||
@@ -738,7 +898,10 @@ export function WorkerModal({
                               });
                             }}
                           />
-                        </Field>
+                          {dynamicErrors[col.key] && (
+                            <span className={styles.fieldErr}>{dynamicErrors[col.key]}</span>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -764,7 +927,7 @@ export function WorkerModal({
                 Cancelar
               </Button>
               <Button type="submit" appearance="primary" icon={<SaveRegular />} disabled={saving}>
-                {saving ? 'Guardando…' : 'Guardar trabajador'}
+                {saving ? 'Guardando…' : 'Guardar registro'}
               </Button>
             </DialogActions>
           </DialogBody>

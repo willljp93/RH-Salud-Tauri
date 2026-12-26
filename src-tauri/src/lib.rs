@@ -4,37 +4,47 @@ use std::sync::Mutex;
 use rh_core::audit::{list_audit_items, update_audit_status};
 use rh_core::auth::{
     admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin,
-    change_password, list_auth_audit_logs, list_users, login_session, logout_session,
-    needs_first_run_setup, record_auth_audit, require_admin, require_password_changed,
-    reset_password_with_recovery_code, validate_session,
+    change_password, get_system_ui_settings, list_auth_audit_logs, list_login_profiles, list_users,
+    login_session, logout_session, needs_first_run_setup, record_auth_audit, require_admin,
+    require_password_changed, reset_password_with_recovery_code, save_system_ui_settings,
+    update_own_avatar, validate_session,
 };
 use rh_core::db::{
     create_verified_backup, default_db_path, list_backups, open_database, restore_verified_backup,
 };
 use rh_core::error::{ErrorPayload, RhError};
-use rh_core::excel::{export_workbook_from_db, import_sheets_from_xlsx, preview_xlsx};
+use rh_core::excel::{
+    analyze_xlsx_with_db, export_workbook_from_db, import_sheets_from_xlsx,
+    import_workbook_with_options, preview_xlsx,
+};
 use rh_core::models::{
-    AdminUserSaveInput, AdminUserSaveResult, AuditBatchResult, AuditItem, AuditStatus,
-    AuthAuditEntry, BackupInfo, BootstrapResult, CatalogItem, ComparisonReport, DashboardFilter,
-    DashboardSummaryResponse, DashboardWidget, ExportScope, ImportSheetMapping, ImportSummary,
-    MonthRecord, PasswordResetResult, RestoreBackupResult, SalaryScale, SchemaColumn, SessionInfo,
-    SheetPreview, UserAccount, WorkerPageResult, WorkerQuery, WorkerRecord,
+    AdminUserSaveInput, AdminUserSaveResult, ApprovedPosition, ApprovedPositionsOverview,
+    AuditBatchResult, AuditItem, AuditStatus, AuthAuditEntry, BackupInfo, BootstrapResult,
+    CatalogItem, ComparisonReport, DashboardFilter, DashboardSummaryResponse, DashboardWidget,
+    ExcelSheetAnalysis, ExportScope, ImportExecutionOptions, ImportSheetMapping, ImportSummary,
+    LoginUserProfile, MonthRecord, PasswordResetResult, RestoreBackupResult, SalaryScale,
+    SchemaColumn, SessionInfo, SheetPreview, SystemUiSettings, UserAccount, WindowStateConfig,
+    WorkerPageResult, WorkerQuery, WorkerRecord,
 };
 use rh_core::service::{
     apply_salary_scales_to_open_months, clear_month_with_backup, compare_months_from_db,
-    compute_dashboard_summary, copy_month, create_empty_month, delete_catalog_item,
-    delete_month_with_backup, delete_schema_column, delete_workers, get_catalogs,
-    get_dashboard_widgets, get_salary_scales, get_schema, list_months, list_workers_paginated,
-    reset_database_with_backup, save_catalog_item, save_dashboard_widgets, save_salary_scale,
-    save_schema_column, save_worker, set_month_closed,
+    compute_dashboard_summary, copy_month, create_empty_month, delete_approved_position,
+    delete_catalog_item, delete_month_with_backup, delete_schema_column, delete_workers,
+    get_approved_positions_overview, get_catalogs, get_dashboard_widgets, get_salary_scales,
+    get_schema, get_window_state, list_approved_positions, list_months, list_workers_paginated,
+    resequence_card_ids_for_year, reset_database_with_backup, save_approved_position,
+    save_catalog_item, save_dashboard_widgets, save_salary_scale, save_schema_column, save_worker,
+    save_window_state, set_month_closed,
 };
 use rusqlite::Connection;
-use tauri::State;
+use std::collections::BTreeMap;
+use tauri::{Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WindowEvent};
 
 pub struct AppState {
     pub db_path: PathBuf,
     pub conn: Mutex<Connection>,
     pub active_token: Mutex<Option<String>>,
+    pub window_bounds: Mutex<WindowStateConfig>,
 }
 
 fn map_err(err: RhError) -> ErrorPayload {
@@ -224,6 +234,44 @@ fn cmd_delete_user(
     let conn = lock_conn(&state)?;
     let actor = require_session(&state, &conn, token)?;
     admin_delete_user(&conn, &actor, &user_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_login_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<LoginUserProfile>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    list_login_profiles(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_update_own_avatar(
+    state: State<'_, AppState>,
+    avatar_data: Option<String>,
+    token: Option<String>,
+) -> Result<UserAccount, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let tok = resolve_token(&state, token)?;
+    update_own_avatar(&conn, &tok, avatar_data).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_system_ui_settings(
+    state: State<'_, AppState>,
+) -> Result<SystemUiSettings, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    get_system_ui_settings(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_system_ui_settings(
+    state: State<'_, AppState>,
+    settings: SystemUiSettings,
+    token: Option<String>,
+) -> Result<SystemUiSettings, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_system_ui_settings(&conn, &actor, settings).map_err(map_err)
 }
 
 #[tauri::command]
@@ -561,6 +609,20 @@ fn cmd_preview_excel(
 }
 
 #[tauri::command]
+fn cmd_analyze_excel(
+    state: State<'_, AppState>,
+    file_path: String,
+    overrides_by_sheet: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    token: Option<String>,
+) -> Result<Vec<ExcelSheetAnalysis>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    require_admin(&actor).map_err(map_err)?;
+    analyze_xlsx_with_db(&conn, &PathBuf::from(file_path), overrides_by_sheet.as_ref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn cmd_import_excel(
     state: State<'_, AppState>,
     file_path: String,
@@ -577,6 +639,104 @@ fn cmd_import_excel(
         mappings,
     )
     .map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_import_excel_with_options(
+    state: State<'_, AppState>,
+    file_path: String,
+    mappings: Vec<ImportSheetMapping>,
+    options: ImportExecutionOptions,
+    token: Option<String>,
+) -> Result<Vec<ImportSummary>, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    import_workbook_with_options(
+        &mut conn,
+        &state.db_path,
+        &actor,
+        &PathBuf::from(file_path),
+        mappings,
+        options,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_resequence_card_ids(
+    state: State<'_, AppState>,
+    year: i32,
+    token: Option<String>,
+) -> Result<usize, ErrorPayload> {
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    resequence_card_ids_for_year(&mut conn, &actor, year).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_list_approved_positions(
+    state: State<'_, AppState>,
+    year: i32,
+    token: Option<String>,
+) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    list_approved_positions(&conn, year).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_approved_position(
+    state: State<'_, AppState>,
+    item: ApprovedPosition,
+    token: Option<String>,
+) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    save_approved_position(&conn, &actor, item).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_delete_approved_position(
+    state: State<'_, AppState>,
+    id: String,
+    year: i32,
+    token: Option<String>,
+) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let actor = require_session(&state, &conn, token)?;
+    delete_approved_position(&conn, &actor, &id, year).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_approved_positions_overview(
+    state: State<'_, AppState>,
+    year: i32,
+    month_id: Option<String>,
+    token: Option<String>,
+) -> Result<ApprovedPositionsOverview, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    let _actor = require_session(&state, &conn, token)?;
+    get_approved_positions_overview(&conn, year, month_id.as_deref()).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_get_window_state(
+    state: State<'_, AppState>,
+) -> Result<Option<WindowStateConfig>, ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    get_window_state(&conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn cmd_save_window_state(
+    state: State<'_, AppState>,
+    window_state: WindowStateConfig,
+) -> Result<(), ErrorPayload> {
+    let conn = lock_conn(&state)?;
+    if let Ok(mut guard) = state.window_bounds.lock() {
+        *guard = window_state.clone();
+    }
+    save_window_state(&conn, &window_state).map_err(map_err)
 }
 
 #[tauri::command]
@@ -651,6 +811,13 @@ fn cmd_danger_reset_database(
 pub fn run() {
     let db_path = default_db_path().expect("No se pudo inicializar ruta en %LOCALAPPDATA%");
     let conn = open_database(&db_path).expect("No se pudo abrir base SQLite");
+    let initial_bounds = get_window_state(&conn).ok().flatten().unwrap_or(WindowStateConfig {
+        width: 1366,
+        height: 768,
+        x: None,
+        y: None,
+        maximized: true,
+    });
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -658,6 +825,67 @@ pub fn run() {
             db_path,
             conn: Mutex::new(conn),
             active_token: Mutex::new(None),
+            window_bounds: Mutex::new(initial_bounds),
+        })
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
+                if let Ok(bounds) = state.window_bounds.lock() {
+                    if bounds.maximized {
+                        let _ = win.maximize();
+                    } else {
+                        let _ = win.unmaximize();
+                        let w = bounds.width.max(1024);
+                        let h = bounds.height.max(640);
+                        let _ = win.set_size(Size::Physical(PhysicalSize {
+                            width: w,
+                            height: h,
+                        }));
+                        if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+                            let _ = win.set_position(Position::Physical(PhysicalPosition { x, y }));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let state = window.state::<AppState>();
+            match event {
+                WindowEvent::Resized(size) => {
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    if let Ok(mut bounds) = state.window_bounds.lock() {
+                        bounds.maximized = is_max;
+                        if !is_max && size.width >= 600 && size.height >= 400 {
+                            bounds.width = size.width;
+                            bounds.height = size.height;
+                        }
+                    }
+                }
+                WindowEvent::Moved(pos) => {
+                    if window.is_maximized().unwrap_or(false) {
+                        return;
+                    }
+                    if let Ok(mut bounds) = state.window_bounds.lock() {
+                        bounds.x = Some(pos.x);
+                        bounds.y = Some(pos.y);
+                    }
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let snapshot = state.window_bounds.lock().ok().map(|mut b| {
+                        b.maximized = is_max;
+                        b.clone()
+                    });
+                    if let (Some(cfg), Ok(conn)) = (snapshot, state.conn.lock()) {
+                        let _ = save_window_state(&conn, &cfg);
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -672,6 +900,10 @@ pub fn run() {
             cmd_save_user,
             cmd_admin_reset_user_password,
             cmd_delete_user,
+            cmd_list_login_profiles,
+            cmd_update_own_avatar,
+            cmd_get_system_ui_settings,
+            cmd_save_system_ui_settings,
             cmd_list_auth_audit,
             cmd_list_months,
             cmd_create_month,
@@ -682,12 +914,17 @@ pub fn run() {
             cmd_list_workers,
             cmd_save_worker,
             cmd_delete_workers,
+            cmd_resequence_card_ids,
             cmd_get_schema,
             cmd_save_schema_column,
             cmd_delete_schema_column,
             cmd_get_catalogs,
             cmd_save_catalog_item,
             cmd_delete_catalog_item,
+            cmd_list_approved_positions,
+            cmd_save_approved_position,
+            cmd_delete_approved_position,
+            cmd_get_approved_positions_overview,
             cmd_get_salary_scales,
             cmd_save_salary_scale,
             cmd_recalculate_open_scales,
@@ -701,8 +938,12 @@ pub fn run() {
             cmd_create_backup,
             cmd_restore_backup,
             cmd_preview_excel,
+            cmd_analyze_excel,
             cmd_import_excel,
+            cmd_import_excel_with_options,
             cmd_export_excel,
+            cmd_get_window_state,
+            cmd_save_window_state,
             cmd_danger_reset_database
         ])
         .run(tauri::generate_context!())

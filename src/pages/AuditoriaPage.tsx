@@ -45,9 +45,11 @@ const useStyles = makeStyles({
 const KIND_LABELS: Record<string, string> = {
   total_mismatch: 'Total no cuadra (Z)',
   invalid_ci: 'CI inválido',
+  missing_ci: 'Sin CI',
   group_normalized: 'Grupo X1/x',
   invalid_money: 'Importe inválido',
   duplicate_ci: 'CI y plaza duplicados',
+  duplicate_card_id: 'ID de tarjeta duplicado',
   unknown_catalog: 'Valor fuera de catálogo',
 };
 
@@ -170,7 +172,7 @@ export function AuditoriaPage() {
             Auditoría
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-            Control de cuadre contra columna Z, CI de 11 dígitos, grupos X1/x e importes inválidos
+            Control de cuadre contra columna Z, plazas cubiertas sin CI, tarjetas duplicadas y grupos X1/x
           </Text>
         </div>
 

@@ -36,7 +36,8 @@ import {
   useSaveDashboardMutation,
 } from '../api/hooks';
 import type { DashboardFilter, DashboardWidget } from '../api/types';
-import { useAppStore } from '../store/useAppStore';
+import { useAppStore, type DashboardColorPreset } from '../store/useAppStore';
+import { resolveAccentRgb, resolveAccentSwatch } from '../theme/fluentTheme';
 import { formatCubanCents, formatCubanCentsCompact, formatIntegerLocale } from '../utils/format';
 
 const useStyles = makeStyles({
@@ -123,6 +124,9 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     setActiveMonthId,
     setActiveRoute,
     setPlantillaQuickFilter,
+    accentPreset,
+    dashboardColorPreset,
+    setDashboardColorPreset,
     pushBanner,
   } = useAppStore();
   const isAdmin = sessionUser?.role === 'admin';
@@ -160,7 +164,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
   );
   const activeFilterSummary = useMemo(() => {
     const parts: string[] = [];
-    if (filterEstamento) parts.push(`Estamento: ${filterEstamento}`);
+    if (filterEstamento) parts.push(`Área: ${filterEstamento}`);
     if (filterGrupo) parts.push(`Grupo: ${filterGrupo}`);
     if (filterCargo.trim()) parts.push(`Cargo: ${filterCargo.trim()}`);
     if (filterPlaza.trim()) parts.push(`Plaza: ${filterPlaza.trim()}`);
@@ -217,14 +221,33 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     setActiveRoute('plantilla');
   };
 
+  const accentHex = resolveAccentSwatch(accentPreset);
+  const accentRgb = resolveAccentRgb(accentPreset);
+  const chartPalette = useMemo(() => {
+    if (dashboardColorPreset === 'clinical') {
+      return ['#0f766e', '#0d9488', '#15803d', '#0284c7', '#4f46e5', '#64748b'];
+    }
+    if (dashboardColorPreset === 'ocean') {
+      return ['#0067c0', '#0284c7', '#0e7490', '#2563eb', '#38bdf8', '#475569'];
+    }
+    if (dashboardColorPreset === 'contrast') {
+      return effectiveMode === 'dark'
+        ? ['#38bdf8', '#fbbf24', '#4ade80', '#f472b6', '#c084fc', '#fb7185']
+        : ['#0f172a', '#b91c1c', '#15803d', '#1d4ed8', '#7e22ce', '#b45309'];
+    }
+    return [accentHex, '#0284c7', '#0f766e', '#6366f1', '#15803d', '#d97706'];
+  }, [accentHex, dashboardColorPreset, effectiveMode]);
+
   const buildChartOption = (w: DashboardWidget) => {
     const points = chartPointsMap.get(w.id) ?? [];
     const labels = points.map((p) => p.label);
     const values = points.map((p) => p.value);
     const isMoney = w.metric === 'sum' || w.metric === 'avg';
+    const primaryColor = chartPalette[0] ?? accentHex;
 
     if (w.chartType === 'pie') {
       return {
+        color: chartPalette,
         tooltip: { trigger: 'item' },
         legend: { bottom: 0, textStyle: { color: mutedColor, fontSize: 11 } },
         series: [
@@ -245,6 +268,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
     }
 
     return {
+      color: chartPalette,
       tooltip: {
         trigger: 'axis',
         valueFormatter: (val: unknown) =>
@@ -269,9 +293,17 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
           type: w.chartType === 'line' ? 'line' : 'bar',
           smooth: true,
           data: values,
-          itemStyle: { color: '#0e7490', borderRadius: w.chartType === 'line' ? 0 : [4, 4, 0, 0] },
-          lineStyle: { width: 2.5, color: '#0e7490' },
-          areaStyle: w.chartType === 'line' ? { color: 'rgba(14,116,144,0.16)' } : undefined,
+          itemStyle: { color: primaryColor, borderRadius: w.chartType === 'line' ? 0 : [4, 4, 0, 0] },
+          lineStyle: { width: 2.5, color: primaryColor },
+          areaStyle:
+            w.chartType === 'line'
+              ? {
+                  color:
+                    dashboardColorPreset === 'accent'
+                      ? `rgba(${accentRgb}, 0.16)`
+                      : `${primaryColor}28`,
+                }
+              : undefined,
         },
       ],
     };
@@ -378,15 +410,15 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
         >
           <Dropdown
             size="small"
-            placeholder="Estamento: Todos"
-            value={filterEstamento || 'Todos los estamentos'}
+            placeholder="Área: Todas"
+            value={filterEstamento || 'Todas las áreas'}
             selectedOptions={[filterEstamento || '__all']}
             onOptionSelect={(_, d) =>
               setFilterEstamento(d.optionValue === '__all' ? '' : String(d.optionValue ?? ''))
             }
             style={{ minWidth: '155px' }}
           >
-            <Option value="__all">Todos los estamentos</Option>
+            <Option value="__all">Todas las áreas</Option>
             {estamentoOpts.map((e) => (
               <Option key={e.id} value={e.label}>
                 {e.label}
@@ -499,6 +531,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => e.key === 'Enter' && handleKpiClick(kpi)}
+                  style={{ borderTop: `3px solid ${accentHex}` }}
                 >
                   <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
                     {kpi.title}
@@ -613,7 +646,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                           )
                         }
                       >
-                        <Option value="estamento">Estamento</Option>
+                        <Option value="estamento">Área</Option>
                         <Option value="categoria">Categoría</Option>
                         <Option value="grupo">Grupo</Option>
                         <Option value="vinculo">Vínculo</Option>
@@ -639,16 +672,43 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                 )}
               </div>
 
-              <Button
-                appearance="primary"
-                size="small"
-                icon={<AddRegular />}
-                onClick={handleAddWidget}
-                disabled={!draftTitle.trim()}
-                style={{ width: 'fit-content' }}
-              >
-                Añadir al dashboard
-              </Button>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'end' }}>
+                <Button
+                  appearance="primary"
+                  size="small"
+                  icon={<AddRegular />}
+                  onClick={handleAddWidget}
+                  disabled={!draftTitle.trim()}
+                  style={{ width: 'fit-content' }}
+                >
+                  Añadir al dashboard
+                </Button>
+                <Field label="Paleta de gráficos (local)">
+                  <Dropdown
+                    size="small"
+                    value={
+                      dashboardColorPreset === 'clinical'
+                        ? 'Clínico (Verde / Teal)'
+                        : dashboardColorPreset === 'ocean'
+                          ? 'Océano Windows'
+                          : dashboardColorPreset === 'contrast'
+                            ? 'Alto contraste'
+                            : 'Seguir color de acento'
+                    }
+                    selectedOptions={[dashboardColorPreset]}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue &&
+                      setDashboardColorPreset(d.optionValue as DashboardColorPreset)
+                    }
+                    style={{ minWidth: '190px' }}
+                  >
+                    <Option value="accent">Seguir color de acento</Option>
+                    <Option value="clinical">Clínico (Verde / Teal)</Option>
+                    <Option value="ocean">Océano Windows</Option>
+                    <Option value="contrast">Alto contraste</Option>
+                  </Dropdown>
+                </Field>
+              </div>
 
               <div
                 style={{

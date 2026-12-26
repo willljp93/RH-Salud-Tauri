@@ -12,12 +12,14 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "RH Salud Tauri",
         "width": 1366,
         "height": 768,
         "minWidth": 1024,
         "minHeight": 640,
         "resizable": true,
+        "maximized": true,
         "center": true
       }
     ],

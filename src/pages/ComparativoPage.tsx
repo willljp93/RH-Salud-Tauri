@@ -65,7 +65,7 @@ export function ComparativoPage() {
 
   const estCols = useMemo<DataColumnDef<ComparisonEstamentoRow & { id: string }>[]>(
     () => [
-      { id: 'estamento', accessorKey: 'estamento', header: 'Estamento', meta: { label: 'Estamento', defaultWidth: 190, isName: true } satisfies DataTableColumnMeta },
+      { id: 'estamento', accessorKey: 'estamento', header: 'Área', meta: { label: 'Área', defaultWidth: 190, isName: true } satisfies DataTableColumnMeta },
       { id: 'baseCount', accessorKey: 'baseCount', header: 'Plazas base', meta: { label: 'Plazas base', defaultWidth: 110, align: 'right' } satisfies DataTableColumnMeta },
       { id: 'targetCount', accessorKey: 'targetCount', header: 'Plazas comp.', meta: { label: 'Plazas comp.', defaultWidth: 110, align: 'right' } satisfies DataTableColumnMeta },
       {
@@ -157,7 +157,7 @@ export function ComparativoPage() {
       { id: 'nombre', accessorKey: 'nombre', header: 'Trabajador', meta: { label: 'Trabajador', defaultWidth: 205, isName: true } satisfies DataTableColumnMeta },
       { id: 'ci', accessorKey: 'ci', header: 'CI', meta: { label: 'CI', defaultWidth: 122, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => <span className="mono-num">{String(getValue())}</span> },
       { id: 'plaza', accessorKey: 'plaza', header: 'Plaza', meta: { label: 'Plaza', defaultWidth: 118 } satisfies DataTableColumnMeta },
-      { id: 'estamento', accessorKey: 'estamento', header: 'Estamento', meta: { label: 'Estamento', defaultWidth: 145 } satisfies DataTableColumnMeta },
+      { id: 'estamento', accessorKey: 'estamento', header: 'Área', meta: { label: 'Área', defaultWidth: 145 } satisfies DataTableColumnMeta },
       { id: 'detail', accessorKey: 'detail', header: 'Detalle', meta: { label: 'Detalle', defaultWidth: 220 } satisfies DataTableColumnMeta },
       {
         id: 'deltaCents',
@@ -192,7 +192,7 @@ export function ComparativoPage() {
             Comparativo mensual
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-            Comparación calculada en Rust/SQLite por estamento y plaza (incluye pluriempleo)
+            Comparación calculada en Rust/SQLite por Área y plaza (incluye pluriempleo y excluye vacantes sin CI de movimientos)
           </Text>
         </div>
 
@@ -265,7 +265,7 @@ export function ComparativoPage() {
       </div>
 
       <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as 'estamentos' | 'movimientos')}>
-        <Tab value="estamentos">Resumen por estamento</Tab>
+        <Tab value="estamentos">Resumen por Área</Tab>
         <Tab value="movimientos">Movimientos persona por persona ({report?.movements.length ?? 0})</Tab>
       </TabList>
 
@@ -275,7 +275,7 @@ export function ComparativoPage() {
           rows={estRows}
           columns={estCols}
           getSearchText={(r) => r.estamento}
-          searchPlaceholder="Filtrar estamento…"
+          searchPlaceholder="Filtrar Área…"
           footerTotalLabel="Diferencia total"
           footerTotalValue={`${deltaMoney > 0 ? '+' : ''}${formatCubanCents(deltaMoney, true)}`}
           emptyTitle={months.length === 0 ? 'No hay meses registrados' : 'Sin datos para comparar'}

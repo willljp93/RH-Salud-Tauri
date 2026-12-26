@@ -61,7 +61,19 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn has_table(conn: &Connection, table: &str) -> RhResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> RhResult<bool> {
+    if !has_table(conn, table)? {
+        return Ok(false);
+    }
     let sql = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&sql)?;
     let cols = stmt
@@ -446,6 +458,231 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
         tx.commit()?;
     }
 
+    if current < 4 {
+        let has_workers = has_table(conn, "workers")?;
+        let has_users = has_table(conn, "users")?;
+        let has_schema_cols = has_table(conn, "schema_columns")?;
+        let has_catalogs = has_table(conn, "catalogs")?;
+        let has_widgets = has_table(conn, "dashboard_widgets")?;
+
+        let add_card_id = has_workers && !has_column(conn, "workers", "id_tarjeta")?;
+        let add_es_cuadro = has_workers && !has_column(conn, "workers", "es_cuadro")?;
+        let add_cert_med = has_workers && !has_column(conn, "workers", "certificado_medico")?;
+        let add_lic_mat = has_workers && !has_column(conn, "workers", "licencia_maternidad")?;
+        let add_avatar = has_users && !has_column(conn, "users", "avatar_data")?;
+
+        let tx = conn.unchecked_transaction()?;
+
+        if add_card_id {
+            tx.execute("ALTER TABLE workers ADD COLUMN id_tarjeta INTEGER", [])?;
+        }
+        if add_es_cuadro {
+            tx.execute(
+                "ALTER TABLE workers ADD COLUMN es_cuadro INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if add_cert_med {
+            tx.execute(
+                "ALTER TABLE workers ADD COLUMN certificado_medico INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if add_lic_mat {
+            tx.execute(
+                "ALTER TABLE workers ADD COLUMN licencia_maternidad INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if add_avatar {
+            tx.execute("ALTER TABLE users ADD COLUMN avatar_data TEXT", [])?;
+        }
+
+        if has_workers {
+            tx.execute(
+                "UPDATE workers
+                 SET es_cuadro = 1, estamento = 'Sin clasificar'
+                 WHERE lower(trim(estamento)) = 'cuadros'",
+                [],
+            )?;
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_workers_month_ci_plaza;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_month_ci_plaza
+                 ON workers(month_id, ci, plaza) WHERE trim(ci) <> '';
+                 CREATE INDEX IF NOT EXISTS idx_workers_card_id
+                 ON workers(id_tarjeta);",
+            )?;
+        }
+
+        if has_catalogs {
+            tx.execute(
+                "DELETE FROM catalogs
+                 WHERE catalog_key = 'estamentos' AND lower(trim(label)) = 'cuadros'",
+                [],
+            )?;
+            if has_table(&tx, "salary_scales")? {
+                let mut g_stmt = tx.prepare(
+                    "SELECT grupo, sort_order FROM salary_scales ORDER BY sort_order ASC",
+                )?;
+                let g_rows = g_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(g_stmt);
+                for (grp, ord) in g_rows {
+                    let gid = format!("grp-{grp}");
+                    tx.execute(
+                        "INSERT OR IGNORE INTO catalogs (
+                            id, catalog_key, code, label, sort_order, active
+                         ) VALUES (?1, 'grupos', ?2, ?2, ?3, 1)",
+                        params![gid, grp, ord],
+                    )?;
+                }
+            }
+        }
+
+        if has_schema_cols {
+            tx.execute(
+                "UPDATE schema_columns
+                 SET label = 'Área'
+                 WHERE key = 'estamento' AND label = 'Estamento'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE schema_columns
+                 SET required = 0,
+                     note = 'Carnet de identidad (11 dígitos en ocupadas; vacío válido en vacantes)'
+                 WHERE key = 'ci'",
+                [],
+            )?;
+            seed_v4_schema_columns(&tx)?;
+        }
+
+        if has_widgets {
+            tx.execute(
+                "UPDATE dashboard_widgets
+                 SET title = 'Nómina por área'
+                 WHERE id = 'chart-est' AND title = 'Nómina por estamento'",
+                [],
+            )?;
+        }
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS approved_positions (
+                id TEXT PRIMARY KEY,
+                year INTEGER NOT NULL,
+                area_label TEXT NOT NULL,
+                cargo_label TEXT NOT NULL DEFAULT '',
+                approved_count INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                UNIQUE(year, area_label, cargo_label)
+            );",
+        )?;
+
+        let description =
+            "ID de tarjeta anual, vacantes sin colisión, Cuadro booleano, plazas aprobadas y avatares v4";
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            params![4_i64, description, applied_at],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+fn seed_v4_schema_columns(conn: &Connection) -> RhResult<()> {
+    let v4_cols = [
+        BaseColumnSeed {
+            key: "id_tarjeta",
+            label: "ID Tarjeta",
+            field_type: "integer",
+            note: "Consecutivo numérico anual de tarjeta RRHH",
+            sort_order: 5,
+            visible: 1,
+            sums_to_total: 0,
+            excel_col: None,
+            required: 0,
+            unique_in_month: 0,
+            catalog_key: None,
+            width: 95,
+            exportable: 1,
+            locked_base: 1,
+        },
+        BaseColumnSeed {
+            key: "es_cuadro",
+            label: "Cuadro",
+            field_type: "boolean",
+            note: "Marcador Sí/No de dirigente o cuadro",
+            sort_order: 56,
+            visible: 0,
+            sums_to_total: 0,
+            excel_col: None,
+            required: 0,
+            unique_in_month: 0,
+            catalog_key: None,
+            width: 85,
+            exportable: 1,
+            locked_base: 1,
+        },
+        BaseColumnSeed {
+            key: "certificado_medico",
+            label: "Cert. médico",
+            field_type: "boolean",
+            note: "Incidencia por certificado médico",
+            sort_order: 585,
+            visible: 0,
+            sums_to_total: 0,
+            excel_col: None,
+            required: 0,
+            unique_in_month: 0,
+            catalog_key: None,
+            width: 105,
+            exportable: 1,
+            locked_base: 1,
+        },
+        BaseColumnSeed {
+            key: "licencia_maternidad",
+            label: "Lic. maternidad",
+            field_type: "boolean",
+            note: "Incidencia por licencia de maternidad",
+            sort_order: 586,
+            visible: 0,
+            sums_to_total: 0,
+            excel_col: None,
+            required: 0,
+            unique_in_month: 0,
+            catalog_key: None,
+            width: 115,
+            exportable: 1,
+            locked_base: 1,
+        },
+    ];
+    for col in v4_cols {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_columns (
+                key, label, field_type, note, sort_order, visible, sums_to_total,
+                excel_col, required, unique_in_month, catalog_key, width, exportable, locked_base
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                col.key,
+                col.label,
+                col.field_type,
+                col.note,
+                col.sort_order,
+                col.visible,
+                col.sums_to_total,
+                col.excel_col,
+                col.required,
+                col.unique_in_month,
+                col.catalog_key,
+                col.width,
+                col.exportable,
+                col.locked_base
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -577,7 +814,7 @@ fn seed_v2_metadata(conn: &Connection) -> RhResult<()> {
             (
                 "chart-est",
                 "chart",
-                "Nómina por estamento",
+                "Nómina por área",
                 "Distribución en CUP calculada",
                 "sum",
                 "total_calculado",
@@ -714,7 +951,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
         },
         BaseColumnSeed {
             key: "estamento",
-            label: "Estamento",
+            label: "Área",
             field_type: "catalog",
             note: "Definido por separador de sección",
             sort_order: 55,

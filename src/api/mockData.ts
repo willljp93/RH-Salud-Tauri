@@ -4,24 +4,28 @@
  * La app de escritorio Tauri arranca con una base SQLite vacía en %LOCALAPPDATA% sin datos demo.
  */
 import type {
+  ApprovedPosition,
   AuditItem,
   CatalogItem,
   DashboardWidget,
   MonthRecord,
   SalaryScale,
   SchemaColumn,
+  SystemUiSettings,
   UserAccount,
   WorkerRecord,
 } from './types';
 
 export const DEFAULT_SCHEMA_COLUMNS: SchemaColumn[] = [
-  { key: 'nombre', label: 'Nombre y apellidos', fieldType: 'text', note: 'Columna A Excel', sortOrder: 10, visible: true, sumsToTotal: false, excelCol: 'A', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: null, format: null, width: 225, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'id_tarjeta', label: 'ID Tarjeta', fieldType: 'integer', note: 'Número consecutivo anual de tarjeta RRHH', sortOrder: 5, visible: true, sumsToTotal: false, excelCol: null, required: false, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: null, format: null, width: 88, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'nombre', label: 'Nombre y apellidos', fieldType: 'text', note: 'Columna A Excel', sortOrder: 10, visible: true, sumsToTotal: false, excelCol: 'A', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: null, format: null, width: 240, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'categoria', label: 'Cat.', fieldType: 'catalog', note: 'Categoría ocupacional (C, T, S, O, A)', sortOrder: 20, visible: true, sumsToTotal: false, excelCol: 'B', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: 'categorias', formula: null, format: null, width: 68, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'grupo', label: 'Grupo', fieldType: 'catalog', note: 'Grupo escala romana IV–XXV', sortOrder: 30, visible: true, sumsToTotal: false, excelCol: 'C', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: 'grupos', formula: null, format: null, width: 78, editableByRole: 'admin', exportable: true, lockedBase: true },
-  { key: 'ci', label: 'CI', fieldType: 'ci11', note: '11 dígitos texto (conserva ceros)', sortOrder: 40, visible: true, sumsToTotal: false, excelCol: 'D', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: null, format: '00000000000', width: 126, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'ci', label: 'CI', fieldType: 'ci11', note: '11 dígitos texto (vacío en vacantes)', sortOrder: 40, visible: true, sumsToTotal: false, excelCol: 'D', required: false, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: null, format: '00000000000', width: 126, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'plaza', label: 'Plaza', fieldType: 'text', note: 'Identificador de plaza (permite pluriempleo con mismo CI)', sortOrder: 45, visible: false, sumsToTotal: false, excelCol: null, required: true, uniqueInMonth: false, defaultValue: 'Plantilla', catalogKey: null, formula: null, format: null, width: 125, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'cargo', label: 'Cargo actual', fieldType: 'catalog', note: 'Columna E Excel', sortOrder: 50, visible: true, sumsToTotal: false, excelCol: 'E', required: true, uniqueInMonth: false, defaultValue: null, catalogKey: 'cargos', formula: null, format: null, width: 205, editableByRole: 'admin', exportable: true, lockedBase: true },
-  { key: 'estamento', label: 'Estamento', fieldType: 'catalog', note: 'Separador de sección', sortOrder: 55, visible: true, sumsToTotal: false, excelCol: null, required: true, uniqueInMonth: false, defaultValue: null, catalogKey: 'estamentos', formula: null, format: null, width: 155, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'estamento', label: 'Área', fieldType: 'catalog', note: 'Área / sección organizativa de plantilla', sortOrder: 55, visible: true, sumsToTotal: false, excelCol: null, required: true, uniqueInMonth: false, defaultValue: null, catalogKey: 'estamentos', formula: null, format: null, width: 155, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'es_cuadro', label: 'Cuadro', fieldType: 'boolean', note: 'Marcador Sí/No de dirigente (conserva su Área)', sortOrder: 56, visible: false, sumsToTotal: false, excelCol: null, required: false, uniqueInMonth: false, defaultValue: 'No', catalogKey: null, formula: null, format: null, width: 82, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'vinculo', label: 'Vínculo', fieldType: 'catalog', note: 'Subsección: Plantilla, Pluriempleo, Contrato Determinado, Misión', sortOrder: 58, visible: true, sumsToTotal: false, excelCol: null, required: true, uniqueInMonth: false, defaultValue: 'Plantilla', catalogKey: 'vinculos', formula: null, format: null, width: 145, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'sal_escala', label: 'Sal. Escala', fieldType: 'money', note: 'Columna F Excel (desde escala salarial)', sortOrder: 60, visible: true, sumsToTotal: true, excelCol: 'F', required: false, uniqueInMonth: false, defaultValue: '0', catalogKey: null, formula: null, format: 'CUP', width: 118, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'antig_anios', label: 'Antig. años', fieldType: 'integer', note: 'Columna G Excel (oculta por defecto, no suma)', sortOrder: 70, visible: false, sumsToTotal: false, excelCol: 'G', required: false, uniqueInMonth: false, defaultValue: '0', catalogKey: null, formula: null, format: 'años', width: 92, editableByRole: 'admin', exportable: true, lockedBase: false },
@@ -43,6 +47,8 @@ export const DEFAULT_SCHEMA_COLUMNS: SchemaColumn[] = [
   { key: 'g_elec', label: 'G. ELEC', fieldType: 'money', note: 'Columna W Excel (oculta, SÍ suma)', sortOrder: 230, visible: false, sumsToTotal: true, excelCol: 'W', required: false, uniqueInMonth: false, defaultValue: '0', catalogKey: null, formula: null, format: 'CUP', width: 102, editableByRole: 'admin', exportable: true, lockedBase: false },
   { key: 'ptes_hosp_x', label: 'Ptes. Hosp (X)', fieldType: 'money', note: 'Columna X Excel (oculta, SÍ suma)', sortOrder: 240, visible: false, sumsToTotal: true, excelCol: 'X', required: false, uniqueInMonth: false, defaultValue: '0', catalogKey: null, formula: null, format: 'CUP', width: 112, editableByRole: 'admin', exportable: true, lockedBase: false },
   { key: 'guayabo', label: 'Guayabo', fieldType: 'money', note: 'Columna Y Excel', sortOrder: 250, visible: true, sumsToTotal: true, excelCol: 'Y', required: false, uniqueInMonth: false, defaultValue: '0', catalogKey: null, formula: null, format: 'CUP', width: 102, editableByRole: 'admin', exportable: true, lockedBase: false },
+  { key: 'certificado_medico', label: 'Cert. médico', fieldType: 'boolean', note: 'Certificado médico vigente', sortOrder: 252, visible: false, sumsToTotal: false, excelCol: null, required: false, uniqueInMonth: false, defaultValue: 'No', catalogKey: null, formula: null, format: null, width: 104, editableByRole: 'admin', exportable: true, lockedBase: true },
+  { key: 'licencia_maternidad', label: 'Lic. maternidad', fieldType: 'boolean', note: 'Licencia de maternidad activa', sortOrder: 254, visible: false, sumsToTotal: false, excelCol: null, required: false, uniqueInMonth: false, defaultValue: 'No', catalogKey: null, formula: null, format: null, width: 114, editableByRole: 'admin', exportable: true, lockedBase: true },
   { key: 'total_calculado', label: 'Total a cobrar', fieldType: 'calculated', note: 'Suma de todas las columnas monetarias (incluye ocultas). Audita contra columna Z.', sortOrder: 260, visible: true, sumsToTotal: false, excelCol: 'Z', required: false, uniqueInMonth: false, defaultValue: null, catalogKey: null, formula: 'SUM(sumsToTotal)', format: 'CUP', width: 138, editableByRole: 'none', exportable: true, lockedBase: true },
 ];
 
@@ -62,16 +68,15 @@ export const DEFAULT_SALARY_SCALES: SalaryScale[] = [
 ];
 
 export const DEFAULT_CATALOGS: CatalogItem[] = [
-  { id: 'est-1', catalogKey: 'estamentos', code: 'E1', label: 'Cuadros', sortOrder: 10, active: true },
-  { id: 'est-2', catalogKey: 'estamentos', code: 'E2', label: 'Médicos', sortOrder: 20, active: true },
-  { id: 'est-3', catalogKey: 'estamentos', code: 'E3', label: 'Estomatólogos', sortOrder: 30, active: true },
-  { id: 'est-4', catalogKey: 'estamentos', code: 'E4', label: 'Enfermería Superior', sortOrder: 40, active: true },
-  { id: 'est-5', catalogKey: 'estamentos', code: 'E5', label: 'Enfermeras Técnicas', sortOrder: 50, active: true },
-  { id: 'est-6', catalogKey: 'estamentos', code: 'E6', label: 'Tecnólogos', sortOrder: 60, active: true },
-  { id: 'est-7', catalogKey: 'estamentos', code: 'E7', label: 'Técnicos', sortOrder: 70, active: true },
-  { id: 'est-8', catalogKey: 'estamentos', code: 'E8', label: 'Operarios', sortOrder: 80, active: true },
-  { id: 'est-9', catalogKey: 'estamentos', code: 'E9', label: 'Servicios', sortOrder: 90, active: true },
-  { id: 'est-10', catalogKey: 'estamentos', code: 'E10', label: 'Administrativos', sortOrder: 100, active: true },
+  { id: 'est-2', catalogKey: 'estamentos', code: 'A1', label: 'Médicos', sortOrder: 10, active: true },
+  { id: 'est-3', catalogKey: 'estamentos', code: 'A2', label: 'Estomatólogos', sortOrder: 20, active: true },
+  { id: 'est-4', catalogKey: 'estamentos', code: 'A3', label: 'Enfermería Superior', sortOrder: 30, active: true },
+  { id: 'est-5', catalogKey: 'estamentos', code: 'A4', label: 'Enfermeras Técnicas', sortOrder: 40, active: true },
+  { id: 'est-6', catalogKey: 'estamentos', code: 'A5', label: 'Tecnólogos', sortOrder: 50, active: true },
+  { id: 'est-7', catalogKey: 'estamentos', code: 'A6', label: 'Técnicos', sortOrder: 60, active: true },
+  { id: 'est-8', catalogKey: 'estamentos', code: 'A7', label: 'Operarios', sortOrder: 70, active: true },
+  { id: 'est-9', catalogKey: 'estamentos', code: 'A8', label: 'Servicios', sortOrder: 80, active: true },
+  { id: 'est-10', catalogKey: 'estamentos', code: 'A9', label: 'Administrativos', sortOrder: 90, active: true },
   { id: 'cat-C', catalogKey: 'categorias', code: 'C', label: 'C — Cuadros', sortOrder: 10, active: true },
   { id: 'cat-T', catalogKey: 'categorias', code: 'T', label: 'T — Técnicos', sortOrder: 20, active: true },
   { id: 'cat-S', catalogKey: 'categorias', code: 'S', label: 'S — Servicios', sortOrder: 30, active: true },
@@ -81,6 +86,18 @@ export const DEFAULT_CATALOGS: CatalogItem[] = [
   { id: 'vin-PM', catalogKey: 'vinculos', code: 'PM', label: 'Pluriempleo', sortOrder: 20, active: true },
   { id: 'vin-CD', catalogKey: 'vinculos', code: 'CD', label: 'Contrato Determinado', sortOrder: 30, active: true },
   { id: 'vin-MI', catalogKey: 'vinculos', code: 'MI', label: 'Misión', sortOrder: 40, active: true },
+  { id: 'grp-IV', catalogKey: 'grupos', code: 'IV', label: 'IV', sortOrder: 10, active: true },
+  { id: 'grp-VI', catalogKey: 'grupos', code: 'VI', label: 'VI', sortOrder: 20, active: true },
+  { id: 'grp-VIII', catalogKey: 'grupos', code: 'VIII', label: 'VIII', sortOrder: 30, active: true },
+  { id: 'grp-X', catalogKey: 'grupos', code: 'X', label: 'X', sortOrder: 40, active: true },
+  { id: 'grp-XI', catalogKey: 'grupos', code: 'XI', label: 'XI', sortOrder: 50, active: true },
+  { id: 'grp-XII', catalogKey: 'grupos', code: 'XII', label: 'XII', sortOrder: 60, active: true },
+  { id: 'grp-XIV', catalogKey: 'grupos', code: 'XIV', label: 'XIV', sortOrder: 70, active: true },
+  { id: 'grp-XV', catalogKey: 'grupos', code: 'XV', label: 'XV', sortOrder: 80, active: true },
+  { id: 'grp-XVII', catalogKey: 'grupos', code: 'XVII', label: 'XVII', sortOrder: 90, active: true },
+  { id: 'grp-XIX', catalogKey: 'grupos', code: 'XIX', label: 'XIX', sortOrder: 100, active: true },
+  { id: 'grp-XXI', catalogKey: 'grupos', code: 'XXI', label: 'XXI', sortOrder: 110, active: true },
+  { id: 'grp-XXV', catalogKey: 'grupos', code: 'XXV', label: 'XXV', sortOrder: 120, active: true },
   { id: 'crg-1', catalogKey: 'cargos', code: 'DIR', label: 'Director de Hospital', sortOrder: 10, active: true },
   { id: 'crg-2', catalogKey: 'cargos', code: 'JEF', label: 'Jefe de Servicio Clínico', sortOrder: 20, active: true },
   { id: 'crg-3', catalogKey: 'cargos', code: 'MED1', label: 'Médico Especialista I Grado', sortOrder: 30, active: true },
@@ -96,6 +113,25 @@ export const DEFAULT_CATALOGS: CatalogItem[] = [
   { id: 'crg-13', catalogKey: 'cargos', code: 'ECON', label: 'Especialista en Recursos Humanos', sortOrder: 130, active: true },
 ];
 
+export const DEFAULT_APPROVED_POSITIONS: ApprovedPosition[] = [
+  { id: 'apr-1', year: 2025, areaLabel: 'Médicos', cargoLabel: 'Director de Hospital', approvedCount: 2, note: 'Dirección médica', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-2', year: 2025, areaLabel: 'Médicos', cargoLabel: 'Médico Especialista II Grado', approvedCount: 95, note: 'Guardias y consultas externas', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-3', year: 2025, areaLabel: 'Estomatólogos', cargoLabel: 'Estomatólogo General Integral', approvedCount: 24, note: 'Clínica estomatológica', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-4', year: 2025, areaLabel: 'Enfermería Superior', cargoLabel: 'Licenciado en Enfermería', approvedCount: 84, note: 'Salas clínicas y UCI', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-5', year: 2025, areaLabel: 'Enfermeras Técnicas', cargoLabel: 'Enfermero Técnico', approvedCount: 102, note: 'Hospitalización', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-6', year: 2025, areaLabel: 'Tecnólogos', cargoLabel: 'Tecnólogo de Laboratorio', approvedCount: 52, note: 'Laboratorio e imagenología', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-7', year: 2025, areaLabel: 'Técnicos', cargoLabel: 'Técnico en Farmacia', approvedCount: 48, note: 'Farmacia y archivo', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-8', year: 2025, areaLabel: 'Operarios', cargoLabel: 'Operario de Mantenimiento', approvedCount: 38, note: 'Electromedicina y calderas', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-9', year: 2025, areaLabel: 'Servicios', cargoLabel: 'Auxiliar de Limpieza Hospitalaria', approvedCount: 56, note: 'Higiene y lavandería', updatedAt: '2025-01-01T08:00:00Z' },
+  { id: 'apr-10', year: 2025, areaLabel: 'Administrativos', cargoLabel: 'Especialista en Recursos Humanos', approvedCount: 32, note: 'Economía y RRHH', updatedAt: '2025-01-01T08:00:00Z' },
+];
+
+export const DEFAULT_SYSTEM_UI_SETTINGS: SystemUiSettings = {
+  loginPickerEnabled: true,
+  showAvatarsInLogin: true,
+  institutionName: 'Hospital Provincial Demo',
+};
+
 export const DEFAULT_PREVIEW_USERS: UserAccount[] = [
   {
     id: 'u-admin-preview',
@@ -106,6 +142,7 @@ export const DEFAULT_PREVIEW_USERS: UserAccount[] = [
     mustChangePassword: false,
     active: true,
     createdAt: '2025-01-02T08:00:00Z',
+    avatarData: null,
   },
   {
     id: 'u-lector-preview',
@@ -116,6 +153,7 @@ export const DEFAULT_PREVIEW_USERS: UserAccount[] = [
     mustChangePassword: false,
     active: true,
     createdAt: '2025-01-10T09:30:00Z',
+    avatarData: null,
   },
   {
     id: 'u-lector-sinexp',
@@ -126,6 +164,7 @@ export const DEFAULT_PREVIEW_USERS: UserAccount[] = [
     mustChangePassword: false,
     active: true,
     createdAt: '2025-02-01T10:15:00Z',
+    avatarData: null,
   },
 ];
 
@@ -135,7 +174,7 @@ export const DEFAULT_DASHBOARD_WIDGETS: DashboardWidget[] = [
   { id: 'kpi-mision', kind: 'kpi', title: 'En misión', subtitle: 'Personal en colaboración externa', metric: 'mision', columnKey: 'vinculo', sortOrder: 30, filterKey: 'vinculo', filterValue: 'Misión' },
   { id: 'kpi-pluri', kind: 'kpi', title: 'Pluriempleo', subtitle: 'Vínculo secundario activo', metric: 'pluriempleo', columnKey: 'vinculo', sortOrder: 40, filterKey: 'vinculo', filterValue: 'Pluriempleo' },
   { id: 'kpi-vac', kind: 'kpi', title: 'Plazas vacantes', subtitle: 'Sin ocupación registrada', metric: 'vacantes', columnKey: 'plazaOcupada', sortOrder: 50 },
-  { id: 'chart-est', kind: 'chart', title: 'Nómina por estamento', subtitle: 'Distribución en CUP calculada', metric: 'sum', columnKey: 'total_calculado', groupBy: 'estamento', chartType: 'bar', sortOrder: 60 },
+  { id: 'chart-est', kind: 'chart', title: 'Nómina por área', subtitle: 'Distribución en CUP calculada', metric: 'sum', columnKey: 'total_calculado', groupBy: 'estamento', chartType: 'bar', sortOrder: 60 },
   { id: 'chart-vin', kind: 'chart', title: 'Composición por vínculo', subtitle: 'Cantidad de trabajadores', metric: 'count', columnKey: 'ci', groupBy: 'vinculo', chartType: 'pie', sortOrder: 70 },
   { id: 'chart-grp', kind: 'chart', title: 'Masa salarial por grupo escala', subtitle: 'Grupos romanos IV–XXV', metric: 'sum', columnKey: 'total_calculado', groupBy: 'grupo', chartType: 'line', sortOrder: 80 },
 ];
@@ -170,7 +209,6 @@ export const DEFAULT_MONTHS: MonthRecord[] = [
   },
 ];
 
-// Listas estrictamente ficticias (sin personas reales)
 const FIRST_NAMES = [
   'Alejandra', 'Carlos', 'Daniela', 'Eduardo', 'Fernanda', 'Gabriel', 'Helena', 'Ignacio',
   'Jimena', 'Lucía', 'Mateo', 'Natalia', 'Óscar', 'Patricia', 'Raúl', 'Sofía', 'Tomás', 'Valeria',
@@ -181,7 +219,7 @@ const LAST_NAMES = [
   'Sierra', 'Valle', 'Costa', 'Soler', 'Vega', 'Ríos', 'Pardo', 'Núñez', 'Mora', 'Cano',
 ];
 
-const ESTAMENTO_CONFIG: Array<{
+const AREA_CONFIG: Array<{
   estamento: string;
   cat: string;
   grupo: string;
@@ -189,8 +227,7 @@ const ESTAMENTO_CONFIG: Array<{
   count: number;
   baseCents: number;
 }> = [
-  { estamento: 'Cuadros', cat: 'C', grupo: 'XXI', cargo: 'Director de Hospital', count: 6, baseCents: 581000 },
-  { estamento: 'Médicos', cat: 'T', grupo: 'XIX', cargo: 'Médico Especialista II Grado', count: 22, baseCents: 531000 },
+  { estamento: 'Médicos', cat: 'T', grupo: 'XIX', cargo: 'Médico Especialista II Grado', count: 24, baseCents: 531000 },
   { estamento: 'Estomatólogos', cat: 'T', grupo: 'XVII', cargo: 'Estomatólogo General Integral', count: 8, baseCents: 481000 },
   { estamento: 'Enfermería Superior', cat: 'T', grupo: 'XV', cargo: 'Licenciado en Enfermería', count: 18, baseCents: 441000 },
   { estamento: 'Enfermeras Técnicas', cat: 'T', grupo: 'XII', cargo: 'Enfermero Técnico', count: 20, baseCents: 381000 },
@@ -198,7 +235,7 @@ const ESTAMENTO_CONFIG: Array<{
   { estamento: 'Técnicos', cat: 'T', grupo: 'XI', cargo: 'Técnico en Farmacia', count: 14, baseCents: 361000 },
   { estamento: 'Operarios', cat: 'O', grupo: 'VIII', cargo: 'Operario de Mantenimiento', count: 10, baseCents: 311000 },
   { estamento: 'Servicios', cat: 'S', grupo: 'VI', cargo: 'Auxiliar de Limpieza Hospitalaria', count: 12, baseCents: 281000 },
-  { estamento: 'Administrativos', cat: 'A', grupo: 'XII', cargo: 'Especialista en Recursos Humanos', count: 10, baseCents: 381000 },
+  { estamento: 'Administrativos', cat: 'A', grupo: 'XII', cargo: 'Especialista en Recursos Humanos', count: 12, baseCents: 381000 },
 ];
 
 export function computeWorkerTotalCents(fields: Record<string, number | string | boolean | null>, schema: SchemaColumn[]): number {
@@ -217,15 +254,15 @@ export function computeWorkerTotalCents(fields: Record<string, number | string |
 function generateMonthWorkers(monthId: string, seedOffset: number, schema: SchemaColumn[]): WorkerRecord[] {
   const workers: WorkerRecord[] = [];
   let rowOrder = 1;
+  let cardSeq = 1;
 
-  for (const cfg of ESTAMENTO_CONFIG) {
+  for (const cfg of AREA_CONFIG) {
     for (let i = 0; i < cfg.count; i++) {
       const idx = rowOrder + seedOffset * 3;
       const fn = FIRST_NAMES[idx % FIRST_NAMES.length];
       const ln1 = LAST_NAMES[(idx * 7) % LAST_NAMES.length];
       const ln2 = LAST_NAMES[(idx * 13 + 3) % LAST_NAMES.length];
       const seq = String(rowOrder).padStart(3, '0');
-      // CI sintético de 11 dígitos que preserva ceros a la izquierda (prefijo ficticio 00/01)
       const ciPrefix = rowOrder % 5 === 0 ? '00' : '90';
       const ci = `${ciPrefix}0101${String(10000 + rowOrder * 17).slice(0, 5)}`;
 
@@ -234,17 +271,25 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       else if (rowOrder % 23 === 0) vinculo = 'Contrato Determinado';
       else if (rowOrder % 29 === 0) vinculo = 'Misión';
 
-      const plazaOcupada = !(rowOrder === 42 || rowOrder === 98);
+      const plazaOcupada = !(rowOrder === 42 || rowOrder === 98 || rowOrder === 121);
+      const isMissingCiDemo = monthId === 'm-2025-02' && rowOrder === 64;
       const enMision = vinculo === 'Misión';
+      const esCuadro =
+        (cfg.estamento === 'Médicos' && i < 2) ||
+        (cfg.estamento === 'Enfermería Superior' && i === 0) ||
+        (cfg.estamento === 'Administrativos' && i < 2);
+      const certificadoMedico = rowOrder === 27 || rowOrder === 79;
+      const licenciaMaternidad = rowOrder === 53;
+
       const antigAnios = (idx % 18) + 1;
-      const salEscala = cfg.baseCents;
+      const salEscala = esCuadro ? 581000 : cfg.baseCents;
       const antiguedad = antigAnios * 12000;
       const condLab = cfg.cat === 'T' ? 45000 : cfg.cat === 'S' ? 30000 : 20000;
       const condEsp = cfg.estamento === 'Médicos' || cfg.estamento === 'Enfermería Superior' ? 60000 : 0;
-      const sium = rowOrder % 11 === 0 ? 35000 : 0; // Oculta, suma igual!
+      const sium = rowOrder % 11 === 0 ? 35000 : 0;
       const maestria = cfg.estamento === 'Médicos' && i % 3 === 0 ? 44000 : 0;
       const catDocente = cfg.estamento === 'Médicos' && i % 4 === 0 ? 32000 : 0;
-      const asDoc = cfg.estamento === 'Enfermería Superior' && i % 5 === 0 ? 18000 : 0; // Oculta, suma igual!
+      const asDoc = cfg.estamento === 'Enfermería Superior' && i % 5 === 0 ? 18000 : 0;
       const pacHosp = cfg.estamento === 'Médicos' || cfg.estamento === 'Enfermeras Técnicas' ? 25000 : 0;
       const guayabo = cfg.estamento === 'Servicios' ? 15000 : 0;
 
@@ -272,31 +317,36 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       };
 
       const total = computeWorkerTotalCents(fields, schema);
-      // Introducir intencionalmente algunos casos de auditoría en Febrero 2025
-      let grupo = cfg.grupo;
+      let grupo = esCuadro ? 'XXI' : cfg.grupo;
       let excelTotal: number | null = total;
       if (monthId === 'm-2025-02') {
         if (rowOrder === 14) grupo = 'X1';
         if (rowOrder === 31) grupo = 'x';
-        if (rowOrder === 18) excelTotal = total - 35000; // no cuadra con Z por SIUM oculta
+        if (rowOrder === 18) excelTotal = total - 35000;
         if (rowOrder === 47) excelTotal = total - 18000;
         if (rowOrder === 73) excelTotal = total + 12000;
       }
+
+      const idTarjeta = plazaOcupada ? cardSeq++ : null;
 
       workers.push({
         id: `${monthId}-w-${seq}`,
         monthId,
         rowOrder,
+        idTarjeta,
         estamento: cfg.estamento,
-        nombre: plazaOcupada ? `${fn} ${ln1} ${ln2}` : `Plaza vacante #${seq}`,
-        categoria: cfg.cat,
+        nombre: plazaOcupada ? `${fn} ${ln1} ${ln2}` : 'Vacante',
+        categoria: esCuadro ? 'C' : cfg.cat,
         grupo,
-        ci: plazaOcupada ? ci : `00000000${seq}`,
+        ci: plazaOcupada ? (isMissingCiDemo ? '' : ci) : '',
         plaza: vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla',
-        cargo: cfg.cargo,
+        cargo: cfg.estamento === 'Médicos' && i === 0 ? 'Director de Hospital' : cfg.cargo,
         vinculo,
         plazaOcupada,
         enMision,
+        esCuadro,
+        certificadoMedico: plazaOcupada && certificadoMedico,
+        licenciaMaternidad: plazaOcupada && licenciaMaternidad,
         excelTotalCents: excelTotal,
         fields,
         calculatedTotalCents: total,
@@ -306,11 +356,10 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
     }
   }
 
-  // En marzo simulamos 2 altas y 1 baja y 1 cambio para el Comparativo
   if (monthId === 'm-2025-03') {
-    workers.splice(5, 1); // 1 baja
+    workers.splice(5, 1);
     if (workers[10]) {
-      workers[10].cargo = 'Médico Especialista II Grado (Jefe)';
+      workers[10].cargo = 'Jefe de Servicio Clínico';
       workers[10].fields.cond_especiales = 95000;
       workers[10].calculatedTotalCents = computeWorkerTotalCents(workers[10].fields, schema);
     }
@@ -318,6 +367,7 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       id: `${monthId}-w-alta-1`,
       monthId,
       rowOrder: 200,
+      idTarjeta: cardSeq++,
       estamento: 'Médicos',
       nombre: 'Dr. Nicolás Alta Simulada',
       categoria: 'T',
@@ -328,6 +378,9 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       vinculo: 'Plantilla',
       plazaOcupada: true,
       enMision: false,
+      esCuadro: false,
+      certificadoMedico: false,
+      licenciaMaternidad: false,
       excelTotalCents: null,
       fields: { sal_escala: 481000, antiguedad: 0, cond_laborables: 45000, cond_especiales: 60000 },
       calculatedTotalCents: 586000,
@@ -337,6 +390,7 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       id: `${monthId}-w-alta-2`,
       monthId,
       rowOrder: 201,
+      idTarjeta: cardSeq++,
       estamento: 'Enfermería Superior',
       nombre: 'Lic. Valeria Nueva Ficticia',
       categoria: 'T',
@@ -347,6 +401,9 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       vinculo: 'Contrato Determinado',
       plazaOcupada: true,
       enMision: false,
+      esCuadro: false,
+      certificadoMedico: false,
+      licenciaMaternidad: false,
       excelTotalCents: null,
       fields: { sal_escala: 441000, antiguedad: 12000, cond_laborables: 45000 },
       calculatedTotalCents: 498000,
@@ -371,6 +428,23 @@ export function buildInitialAuditItems(workersMap: Record<string, WorkerRecord[]
   const feb = workersMap['m-2025-02'] ?? [];
 
   for (const w of feb) {
+    if (w.plazaOcupada && !w.ci.trim()) {
+      items.push({
+        id: `aud-mci-${w.id}`,
+        monthId: 'm-2025-02',
+        workerId: w.id,
+        workerName: w.nombre,
+        ci: '',
+        kind: 'missing_ci',
+        severity: 'error',
+        message: 'Plaza cubierta sin Carnet de Identidad (Sin CI).',
+        fieldKey: 'ci',
+        currentValue: '',
+        suggestedValue: null,
+        status: 'open',
+        createdAt: now,
+      });
+    }
     if (w.grupo.toUpperCase() === 'X1' || w.grupo.toUpperCase() === 'X') {
       items.push({
         id: `aud-grp-${w.id}`,
@@ -407,7 +481,6 @@ export function buildInitialAuditItems(workersMap: Record<string, WorkerRecord[]
     }
   }
 
-  // Sembrar 1 ejemplo de importe inválido en Excel (nunca cero silencioso) y 1 CI corto
   const sample = feb[25];
   if (sample) {
     items.push({

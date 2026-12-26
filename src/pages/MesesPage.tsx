@@ -137,7 +137,7 @@ export function MesesPage() {
           </Text>
           <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
             {isAdmin
-              ? 'Cree un mes vacío con el botón superior o importe un libro Excel desde Administración.'
+              ? 'Cree un mes vacío con el botón superior o use el Asistente Excel desde Administración.'
               : 'Solicite a un administrador crear o importar un mes para consultar la nómina.'}
           </Text>
         </div>

@@ -10,16 +10,21 @@ import {
   buildInitialAuditItems,
   buildInitialWorkersMap,
   computeWorkerTotalCents,
+  DEFAULT_APPROVED_POSITIONS,
   DEFAULT_CATALOGS,
   DEFAULT_DASHBOARD_WIDGETS,
   DEFAULT_MONTHS,
   DEFAULT_PREVIEW_USERS,
   DEFAULT_SALARY_SCALES,
   DEFAULT_SCHEMA_COLUMNS,
+  DEFAULT_SYSTEM_UI_SETTINGS,
 } from './mockData';
 import type {
   AdminUserSaveInput,
   AdminUserSaveResult,
+  ApprovedPosition,
+  ApprovedPositionSummaryRow,
+  ApprovedPositionsOverview,
   AuditBatchOutcome,
   AuditBatchResult,
   AuditItem,
@@ -35,17 +40,21 @@ import type {
   DashboardFilter,
   DashboardSummaryResponse,
   DashboardWidget,
+  ExcelSheetAnalysis,
   ExportScope,
   GroupSummary,
+  ImportExecutionOptions,
   ImportSheetMapping,
   ImportSheetPreview,
   ImportSummary,
+  LoginUserProfile,
   MonthRecord,
   PasswordResetResult,
   RestoreBackupResult,
   SalaryScale,
   SchemaColumn,
   SessionInfo,
+  SystemUiSettings,
   UserAccount,
   WorkerPageResult,
   WorkerQuery,
@@ -58,7 +67,7 @@ import { useAppStore } from '../store/useAppStore';
 export const IS_TAURI_RUNTIME =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-const STORAGE_KEY = 'rh_salud_preview_state_v2';
+const STORAGE_KEY = 'rh_salud_preview_state_v3';
 
 interface PreviewDatabase {
   users: UserAccount[];
@@ -67,6 +76,8 @@ interface PreviewDatabase {
   schema: SchemaColumn[];
   catalogs: CatalogItem[];
   scales: SalaryScale[];
+  approvedPositions: ApprovedPosition[];
+  systemUiSettings: SystemUiSettings;
   auditItems: AuditItem[];
   dashboardWidgets: DashboardWidget[];
   backups: BackupInfo[];
@@ -131,6 +142,8 @@ function createFreshPreviewDb(): PreviewDatabase {
     schema,
     catalogs: structuredClone(DEFAULT_CATALOGS),
     scales: structuredClone(DEFAULT_SALARY_SCALES),
+    approvedPositions: structuredClone(DEFAULT_APPROVED_POSITIONS),
+    systemUiSettings: structuredClone(DEFAULT_SYSTEM_UI_SETTINGS),
     auditItems: buildInitialAuditItems(workersByMonth),
     dashboardWidgets: structuredClone(DEFAULT_DASHBOARD_WIDGETS),
     backups: [],
@@ -145,7 +158,11 @@ function loadPreviewDb(): PreviewDatabase {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
       return fresh;
     }
-    return JSON.parse(raw) as PreviewDatabase;
+    const parsed = JSON.parse(raw) as Partial<PreviewDatabase>;
+    return {
+      ...createFreshPreviewDb(),
+      ...parsed,
+    };
   } catch {
     return createFreshPreviewDb();
   }
@@ -203,6 +220,12 @@ function computePreviewMetric(widget: DashboardWidget, workers: WorkerRecord[]):
 
 function previewWorkerMatches(w: WorkerRecord, filter?: DashboardFilter | WorkerQuery): boolean {
   if (!filter) return true;
+  if ('includeVacantes' in filter && filter.includeVacantes === false && !w.plazaOcupada) {
+    return false;
+  }
+  if ('soloCuadros' in filter && filter.soloCuadros && !w.esCuadro) {
+    return false;
+  }
   if (filter.plazaOcupada !== undefined && w.plazaOcupada !== filter.plazaOcupada) return false;
   if (filter.estamentos && filter.estamentos.length > 0 && !filter.estamentos.includes(w.estamento)) return false;
   if (filter.vinculos && filter.vinculos.length > 0 && !filter.vinculos.includes(w.vinculo)) return false;
@@ -211,7 +234,7 @@ function previewWorkerMatches(w: WorkerRecord, filter?: DashboardFilter | Worker
   if (filter.plazas && filter.plazas.length > 0 && !filter.plazas.includes(w.plaza)) return false;
   const q = (filter.search ?? '').trim().toLowerCase();
   if (q) {
-    const base = `${w.nombre} ${w.ci} ${w.plaza} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo} ${w.categoria}`.toLowerCase();
+    const base = `${w.idTarjeta ?? ''} ${w.nombre} ${w.ci} ${w.plaza} ${w.cargo} ${w.estamento} ${w.grupo} ${w.vinculo} ${w.categoria}`.toLowerCase();
     if (base.includes(q)) return true;
     return Object.values(w.fields).some((val) => {
       if (val === null || val === undefined) return false;
@@ -222,23 +245,30 @@ function previewWorkerMatches(w: WorkerRecord, filter?: DashboardFilter | Worker
   return true;
 }
 
+function previewGroupKeyForWorker(w: WorkerRecord, groupBy: string): string {
+  if (groupBy === 'estamento_con_cuadros') {
+    return w.esCuadro ? 'Cuadros' : w.estamento?.trim() || 'Sin clasificar';
+  }
+  const rawKey =
+    groupBy === 'categoria'
+      ? w.categoria
+      : groupBy === 'grupo'
+        ? w.grupo
+        : groupBy === 'cargo'
+          ? w.cargo
+          : groupBy === 'vinculo'
+            ? w.vinculo
+            : groupBy === 'plaza'
+              ? w.plaza
+              : w.estamento;
+  return rawKey && rawKey.trim() ? rawKey : 'Sin clasificar';
+}
+
 function computePreviewGroupSummaries(workers: WorkerRecord[], groupBy: string): GroupSummary[] {
   if (groupBy === 'none') return [];
   const map = new Map<string, GroupSummary>();
   for (const w of workers) {
-    const rawKey =
-      groupBy === 'categoria'
-        ? w.categoria
-        : groupBy === 'grupo'
-          ? w.grupo
-          : groupBy === 'cargo'
-            ? w.cargo
-            : groupBy === 'vinculo'
-              ? w.vinculo
-              : groupBy === 'plaza'
-                ? w.plaza
-                : w.estamento;
-    const key = rawKey && rawKey.trim() ? rawKey : 'Sin clasificar';
+    const key = previewGroupKeyForWorker(w, groupBy);
     const cur = map.get(key) ?? {
       groupKey: key,
       label: key,
@@ -247,6 +277,7 @@ function computePreviewGroupSummaries(workers: WorkerRecord[], groupBy: string):
       vacantCount: 0,
       misionCount: 0,
       pluriempleoCount: 0,
+      cuadroCount: 0,
       totalCents: 0,
     };
     cur.count += 1;
@@ -254,21 +285,79 @@ function computePreviewGroupSummaries(workers: WorkerRecord[], groupBy: string):
     else cur.vacantCount += 1;
     if (w.enMision || w.vinculo === 'Misión') cur.misionCount += 1;
     if (w.vinculo === 'Pluriempleo') cur.pluriempleoCount += 1;
+    if (w.esCuadro) cur.cuadroCount = (cur.cuadroCount ?? 0) + 1;
     cur.totalCents += w.calculatedTotalCents;
     map.set(key, cur);
   }
-  return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'es'));
+  return Array.from(map.values()).sort((a, b) => {
+    if (groupBy === 'estamento_con_cuadros') {
+      if (a.groupKey === 'Cuadros') return -1;
+      if (b.groupKey === 'Cuadros') return 1;
+    }
+    return a.label.localeCompare(b.label, 'es');
+  });
 }
 
 export const dataAdapter = {
   isTauri: IS_TAURI_RUNTIME,
 
-  // --- Autenticación y Usuarios ---
+  // --- Autenticación, Perfiles y Ajustes Visuales ---
   async checkFirstRun(): Promise<boolean> {
     if (IS_TAURI_RUNTIME) {
       return tauriInvoke<boolean>('check_first_run', {}, false);
     }
     return false;
+  },
+
+  async listLoginProfiles(): Promise<LoginUserProfile[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<LoginUserProfile[]>('cmd_list_login_profiles', {}, false);
+    }
+    return loadPreviewDb()
+      .users.filter((u) => u.active)
+      .map((u) => ({
+        id: u.id,
+        username: u.username,
+        displayName: u.displayName,
+        role: u.role,
+        avatarData: u.avatarData ?? null,
+      }));
+  },
+
+  async updateOwnAvatar(avatarData: string | null): Promise<UserAccount> {
+    if (IS_TAURI_RUNTIME) {
+      const updated = await tauriInvoke<UserAccount>('cmd_update_own_avatar', { avatarData });
+      useAppStore.getState().setSessionUser(updated);
+      return updated;
+    }
+    const current = useAppStore.getState().sessionUser;
+    if (!current) throw new Error('Debe iniciar sesión primero.');
+    const db = loadPreviewDb();
+    const target = db.users.find((u) => u.id === current.id);
+    const updatedUser: UserAccount = { ...current, avatarData };
+    if (target) {
+      target.avatarData = avatarData;
+      savePreviewDb(db);
+    }
+    useAppStore.getState().setSessionUser(updatedUser);
+    return updatedUser;
+  },
+
+  async getSystemUiSettings(): Promise<SystemUiSettings> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SystemUiSettings>('cmd_get_system_ui_settings', {}, false);
+    }
+    return loadPreviewDb().systemUiSettings;
+  },
+
+  async saveSystemUiSettings(settings: SystemUiSettings): Promise<SystemUiSettings> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<SystemUiSettings>('cmd_save_system_ui_settings', { settings });
+    }
+    const db = loadPreviewDb();
+    db.systemUiSettings = settings;
+    savePreviewDb(db);
+    return settings;
   },
 
   async bootstrapAdmin(
@@ -291,7 +380,7 @@ export const dataAdapter = {
       return tauriInvoke<SessionInfo>('cmd_login', { username, password }, false);
     }
     throw new Error(
-      'En la vista previa web no se validan contraseñas reales. Use los botones de vista previa.'
+      'En la vista previa web no se validan contraseñas reales. Seleccione una tarjeta o use el acceso de vista previa.'
     );
   },
 
@@ -362,12 +451,25 @@ export const dataAdapter = {
     return match;
   },
 
+  async previewLoginByUsername(username: string): Promise<UserAccount> {
+    if (IS_TAURI_RUNTIME) {
+      throw new Error('El acceso de vista previa está deshabilitado en escritorio.');
+    }
+    const db = loadPreviewDb();
+    const match = db.users.find((u) => u.username === username && u.active);
+    if (!match) {
+      throw new Error('Perfil ficticio no encontrado.');
+    }
+    return match;
+  },
+
   async saveUser(input: AdminUserSaveInput): Promise<AdminUserSaveResult> {
     if (IS_TAURI_RUNTIME) {
       return tauriInvoke<AdminUserSaveResult>('cmd_save_user', { input });
     }
     const db = loadPreviewDb();
     const idx = input.id ? db.users.findIndex((u) => u.id === input.id) : -1;
+    const prevAvatar = idx >= 0 ? db.users[idx].avatarData ?? null : null;
     const saved: UserAccount = {
       id: idx >= 0 ? db.users[idx].id : uid('u'),
       username: input.username.trim(),
@@ -377,6 +479,7 @@ export const dataAdapter = {
       mustChangePassword: idx >= 0 ? db.users[idx].mustChangePassword : true,
       active: input.active,
       createdAt: idx >= 0 ? db.users[idx].createdAt : new Date().toISOString(),
+      avatarData: input.avatarData !== undefined ? input.avatarData : prevAvatar,
     };
     if (idx >= 0) db.users[idx] = saved;
     else db.users.push(saved);
@@ -384,7 +487,7 @@ export const dataAdapter = {
     return {
       users: db.users,
       recoveryCode: idx < 0 ? 'REC-VISTA-PREVIA' : null,
-      temporaryPassword: idx < 0 ? input.initialPassword || 'Preview#2025' : null,
+      temporaryPassword: idx < 0 ? input.initialPassword || 'Preview#2026' : null,
     };
   },
 
@@ -476,6 +579,7 @@ export const dataAdapter = {
     const now = new Date().toISOString();
     const newId = uid('m');
     const source = db.months.find((m) => m.monthId === sourceMonthId);
+    const sameYear = source && source.period.slice(0, 4) === targetPeriod.slice(0, 4);
     const record: MonthRecord = {
       monthId: newId,
       period: targetPeriod,
@@ -486,10 +590,12 @@ export const dataAdapter = {
       updatedAt: now,
     };
     const srcWorkers = db.workersByMonth[sourceMonthId] ?? [];
+    let cardSeq = 1;
     db.workersByMonth[newId] = srcWorkers.map((w) => ({
       ...structuredClone(w),
       id: uid('w'),
       monthId: newId,
+      idTarjeta: !w.plazaOcupada ? null : sameYear ? w.idTarjeta ?? cardSeq++ : cardSeq++,
       excelTotalCents: null,
       updatedAt: now,
     }));
@@ -597,27 +703,49 @@ export const dataAdapter = {
     if (month?.closed) {
       throw new Error(`El mes "${month.label}" está cerrado y no admite ediciones.`);
     }
-    if (!isValidCi11(worker.ci)) {
-      throw new Error('El CI debe contener exactamente 11 dígitos.');
+    const cleanCi = worker.plazaOcupada ? worker.ci.trim() : '';
+    if (cleanCi && !isValidCi11(cleanCi)) {
+      throw new Error('El CI debe contener exactamente 11 dígitos o dejarse vacío si está pendiente.');
+    }
+    if (worker.estamento.trim().toLowerCase() === 'cuadros') {
+      throw new Error('«Cuadro» ya no es un Área; seleccione un Área real y marque «Es Cuadro».');
     }
 
     const cleanPlaza = (worker.plaza || (worker.vinculo === 'Pluriempleo' ? 'Pluriempleo' : 'Plantilla')).trim();
     const list = db.workersByMonth[worker.monthId] ?? [];
-    const duplicate = list.find(
-      (w) =>
-        w.ci === worker.ci &&
-        w.plaza.trim().toLowerCase() === cleanPlaza.toLowerCase() &&
-        w.id !== worker.id
-    );
-    if (duplicate) {
-      throw new Error(
-        `Ya existe el CI ${worker.ci} en la plaza "${cleanPlaza}" (${duplicate.nombre}). Para pluriempleo indique una plaza distinta.`
+    if (cleanCi) {
+      const duplicate = list.find(
+        (w) =>
+          w.ci === cleanCi &&
+          w.plaza.trim().toLowerCase() === cleanPlaza.toLowerCase() &&
+          w.id !== worker.id
       );
+      if (duplicate) {
+        throw new Error(
+          `Ya existe el CI ${cleanCi} en la plaza "${cleanPlaza}" (${duplicate.nombre}). Para pluriempleo indique una plaza distinta.`
+        );
+      }
+    }
+
+    let nextCardId = worker.idTarjeta ?? null;
+    if (!worker.plazaOcupada) {
+      nextCardId = null;
+    } else if (nextCardId != null) {
+      const cidDup = list.find((w) => w.idTarjeta === nextCardId && w.id !== worker.id);
+      if (cidDup) {
+        throw new Error(`El ID de tarjeta #${nextCardId} ya está asignado a ${cidDup.nombre}.`);
+      }
+    } else {
+      const maxCid = list.reduce((acc, w) => Math.max(acc, w.idTarjeta ?? 0), 0);
+      nextCardId = maxCid + 1;
     }
 
     const calculatedTotalCents = computeWorkerTotalCents(worker.fields, db.schema);
     const saved: WorkerRecord = {
       ...worker,
+      ci: cleanCi,
+      idTarjeta: nextCardId,
+      nombre: worker.plazaOcupada ? worker.nombre.trim() : worker.nombre.trim() || 'Vacante',
       plaza: cleanPlaza,
       id: worker.id || uid('w'),
       calculatedTotalCents,
@@ -651,6 +779,173 @@ export const dataAdapter = {
     db.auditItems = db.auditItems.filter((a) => !a.workerId || !idSet.has(a.workerId));
     savePreviewDb(db);
     return prev.length - db.workersByMonth[monthId].length;
+  },
+
+  async resequenceCardIds(year: number): Promise<number> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<number>('cmd_resequence_card_ids', { year });
+    }
+    const db = loadPreviewDb();
+    const yearMonths = db.months
+      .filter((m) => !m.closed && m.period.startsWith(`${year}-`))
+      .sort((a, b) => a.period.localeCompare(b.period));
+    let seq = 1;
+    let updated = 0;
+    const assigned = new Map<string, number>();
+    for (const m of yearMonths) {
+      for (const w of db.workersByMonth[m.monthId] ?? []) {
+        if (!w.plazaOcupada) {
+          w.idTarjeta = null;
+          continue;
+        }
+        const key = w.ci ? `${w.ci}::${w.plaza}` : w.id;
+        let cid = assigned.get(key);
+        if (!cid) {
+          cid = seq++;
+          assigned.set(key, cid);
+        }
+        w.idTarjeta = cid;
+        updated++;
+      }
+    }
+    savePreviewDb(db);
+    return updated;
+  },
+
+  // --- Plazas aprobadas por Área y Cargo (vigencia anual) ---
+  async listApprovedPositions(year: number): Promise<ApprovedPosition[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ApprovedPosition[]>('cmd_list_approved_positions', { year });
+    }
+    return loadPreviewDb().approvedPositions.filter((a) => a.year === year);
+  },
+
+  async saveApprovedPosition(item: ApprovedPosition): Promise<ApprovedPosition[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ApprovedPosition[]>('cmd_save_approved_position', { item });
+    }
+    const db = loadPreviewDb();
+    const clean: ApprovedPosition = {
+      ...item,
+      id: item.id || uid('apr'),
+      areaLabel: item.areaLabel.trim(),
+      cargoLabel: item.cargoLabel.trim(),
+      note: item.note.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = db.approvedPositions.findIndex(
+      (x) =>
+        x.id === clean.id ||
+        (x.year === clean.year &&
+          x.areaLabel === clean.areaLabel &&
+          x.cargoLabel === clean.cargoLabel)
+    );
+    if (idx >= 0) db.approvedPositions[idx] = clean;
+    else db.approvedPositions.push(clean);
+    savePreviewDb(db);
+    return db.approvedPositions.filter((a) => a.year === clean.year);
+  },
+
+  async deleteApprovedPosition(id: string, year: number): Promise<ApprovedPosition[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ApprovedPosition[]>('cmd_delete_approved_position', { id, year });
+    }
+    const db = loadPreviewDb();
+    db.approvedPositions = db.approvedPositions.filter((a) => a.id !== id);
+    savePreviewDb(db);
+    return db.approvedPositions.filter((a) => a.year === year);
+  },
+
+  async getApprovedPositionsOverview(year: number, monthId?: string | null): Promise<ApprovedPositionsOverview> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ApprovedPositionsOverview>('cmd_get_approved_positions_overview', {
+        year,
+        monthId: monthId || null,
+      });
+    }
+    const db = loadPreviewDb();
+    const resolvedMonth =
+      monthId ||
+      [...db.months]
+        .filter((m) => m.period.startsWith(`${year}-`))
+        .sort((a, b) => b.period.localeCompare(a.period))[0]?.monthId ||
+      null;
+    const workers = resolvedMonth ? db.workersByMonth[resolvedMonth] ?? [] : [];
+    const approved = db.approvedPositions.filter((a) => a.year === year);
+
+    const counts = new Map<string, { area: string; cargo: string; occ: number; vac: number }>();
+    for (const w of workers) {
+      const k = `${w.estamento}::${w.cargo}`;
+      const cur = counts.get(k) ?? { area: w.estamento, cargo: w.cargo, occ: 0, vac: 0 };
+      if (w.plazaOcupada) cur.occ++;
+      else cur.vac++;
+      counts.set(k, cur);
+    }
+
+    const consumed = new Set<string>();
+    const rows: ApprovedPositionSummaryRow[] = approved.map((ap) => {
+      let occ = 0;
+      let vac = 0;
+      if (!ap.cargoLabel) {
+        for (const [k, v] of counts.entries()) {
+          if (v.area.toLowerCase() === ap.areaLabel.toLowerCase()) {
+            occ += v.occ;
+            vac += v.vac;
+            consumed.add(k);
+          }
+        }
+      } else {
+        const k = `${ap.areaLabel}::${ap.cargoLabel}`;
+        consumed.add(k);
+        const match = counts.get(k);
+        if (match) {
+          occ = match.occ;
+          vac = match.vac;
+        }
+      }
+      return {
+        id: ap.id,
+        year,
+        areaLabel: ap.areaLabel,
+        cargoLabel: ap.cargoLabel,
+        approvedCount: ap.approvedCount,
+        occupiedCount: occ,
+        vacantCount: vac,
+        missingCount: ap.approvedCount - occ,
+        registeredGap: ap.approvedCount - (occ + vac),
+        note: ap.note,
+      };
+    });
+
+    for (const [k, v] of counts.entries()) {
+      if (consumed.has(k)) continue;
+      rows.push({
+        id: null,
+        year,
+        areaLabel: v.area,
+        cargoLabel: v.cargo,
+        approvedCount: 0,
+        occupiedCount: v.occ,
+        vacantCount: v.vac,
+        missingCount: -v.occ,
+        registeredGap: -(v.occ + v.vac),
+        note: 'Sin cuota aprobada definida',
+      });
+    }
+
+    rows.sort((a, b) => a.areaLabel.localeCompare(b.areaLabel, 'es') || a.cargoLabel.localeCompare(b.cargoLabel, 'es'));
+    const totalApproved = rows.reduce((s, r) => s + r.approvedCount, 0);
+    const totalOccupied = rows.reduce((s, r) => s + r.occupiedCount, 0);
+    const totalVacantRegistered = rows.reduce((s, r) => s + r.vacantCount, 0);
+    return {
+      year,
+      monthId: resolvedMonth,
+      totalApproved,
+      totalOccupied,
+      totalVacantRegistered,
+      totalMissing: totalApproved - totalOccupied,
+      rows,
+    };
   },
 
   // --- Esquema / Catálogos / Escalas ---
@@ -706,6 +1001,9 @@ export const dataAdapter = {
       return tauriInvoke<CatalogItem[]>('cmd_save_catalog_item', { item });
     }
     const db = loadPreviewDb();
+    if (item.catalogKey === 'estamentos' && item.label.trim().toLowerCase() === 'cuadros') {
+      throw new Error('«Cuadros» ya no es un Área; se registra con el indicador Sí/No en cada trabajador.');
+    }
     const idx = db.catalogs.findIndex((c) => c.id === item.id);
     if (idx >= 0) db.catalogs[idx] = item;
     else db.catalogs.push({ ...item, id: uid('cat') });
@@ -967,7 +1265,7 @@ export const dataAdapter = {
 
     for (const w of baseWorkers) {
       baseTotalCents += w.calculatedTotalCents;
-      baseByKey.set(`${w.ci}::${w.plaza}`, w);
+      if (w.ci.trim()) baseByKey.set(`${w.ci}::${w.plaza}`, w);
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -984,7 +1282,7 @@ export const dataAdapter = {
 
     for (const w of targetWorkers) {
       targetTotalCents += w.calculatedTotalCents;
-      targetByKey.set(`${w.ci}::${w.plaza}`, w);
+      if (w.ci.trim()) targetByKey.set(`${w.ci}::${w.plaza}`, w);
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -1070,7 +1368,164 @@ export const dataAdapter = {
     };
   },
 
-  // --- Excel real ---
+  // --- Excel real y Asistente 5 pasos ---
+  async pickAndAnalyzeExcel(): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] } | null> {
+    if (!IS_TAURI_RUNTIME) {
+      return null;
+    }
+    const chosen = await openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Libros de Excel', extensions: ['xlsx', 'xlsm', 'xls'] }],
+    });
+    if (!chosen || typeof chosen !== 'string') {
+      return null;
+    }
+    const analyses = await tauriInvoke<ExcelSheetAnalysis[]>('cmd_analyze_excel', {
+      filePath: chosen,
+      overridesBySheet: null,
+    });
+    return { filePath: chosen, analyses };
+  },
+
+  async analyzeExcel(
+    filePath: string,
+    overridesBySheet?: Record<string, Record<string, string>>
+  ): Promise<ExcelSheetAnalysis[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ExcelSheetAnalysis[]>('cmd_analyze_excel', {
+        filePath,
+        overridesBySheet: overridesBySheet ?? null,
+      });
+    }
+    throw new Error('El análisis profundo de archivos locales .xlsx se ejecuta en la aplicación Windows.');
+  },
+
+  async buildPreviewMockAnalysis(): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] }> {
+    const db = loadPreviewDb();
+    const feb = db.workersByMonth['m-2025-02'] ?? [];
+    const totalCalc = feb.reduce((s, w) => s + w.calculatedTotalCents, 0);
+    return {
+      filePath: 'C:\\Plantillas\\FEBRERO_2025_DEMO.xlsx',
+      analyses: [
+        {
+          sheetName: 'FEBRERO 2025',
+          detectedPeriod: '2025-02',
+          estimatedWorkers: feb.length,
+          vacantCount: feb.filter((w) => !w.plazaOcupada).length,
+          cuadrosCount: feb.filter((w) => w.esCuadro).length,
+          legacyCuadroRows: 0,
+          separatorsSkipped: 11,
+          detectedSeparators: ['MÉDICOS (24)', 'ESTOMATÓLOGOS (8)', 'ENFERMERÍA SUPERIOR (18)', 'PLURIEMPLEO'],
+          detectedColumns: [
+            { index: 0, letter: 'A', headerText: 'Nombre y apellidos', mappedKey: 'nombre' },
+            { index: 1, letter: 'B', headerText: 'Cat.', mappedKey: 'categoria' },
+            { index: 2, letter: 'C', headerText: 'Grupo', mappedKey: 'grupo' },
+            { index: 3, letter: 'D', headerText: 'CI', mappedKey: 'ci' },
+            { index: 4, letter: 'E', headerText: 'Cargo actual', mappedKey: 'cargo' },
+            { index: 5, letter: 'F', headerText: 'Sal. Escala', mappedKey: 'sal_escala' },
+            { index: 14, letter: 'O', headerText: 'SIUM', mappedKey: 'sium' },
+            { index: 25, letter: 'Z', headerText: 'Total a cobrar', mappedKey: 'total_calculado' },
+          ],
+          totalCalculatedCents: totalCalc,
+          totalExcelCents: totalCalc,
+          reconciliationDiffCents: 0,
+          auditWarnings: 3,
+          rowErrors: [],
+          diffVsDb: {
+            period: '2025-02',
+            existingMonthId: 'm-2025-02',
+            existingMonthLabel: 'Febrero 2025',
+            existingClosed: false,
+            newWorkersCount: 2,
+            updatedWorkersCount: 4,
+            unchangedWorkersCount: Math.max(0, feb.length - 6),
+            removedWorkersCount: 0,
+            vacantCount: feb.filter((w) => !w.plazaOcupada).length,
+            cuadrosCount: feb.filter((w) => w.esCuadro).length,
+            legacyCuadroRows: 0,
+            newAreas: [],
+            newCargos: ['Coordinador de Guardia'],
+            newGrupos: [],
+            newCategorias: [],
+            sampleDiffs: [
+              'Alta simulada: Dr. Mateo Ejemplo Nuevo (Plantilla)',
+              'Cambio salarial en 4 plazas médicas',
+            ],
+          },
+          previewWorkers: feb.slice(0, 60).map((w, i) => ({
+            rowNumber: i + 3,
+            idTarjeta: w.idTarjeta ?? null,
+            estamento: w.estamento,
+            nombre: w.nombre,
+            ci: w.ci,
+            plaza: w.plaza,
+            cargo: w.cargo,
+            vinculo: w.vinculo,
+            esCuadro: w.esCuadro,
+            plazaOcupada: w.plazaOcupada,
+            enMision: w.enMision,
+            certificadoMedico: w.certificadoMedico,
+            licenciaMaternidad: w.licenciaMaternidad,
+            calculatedTotalCents: w.calculatedTotalCents,
+          })),
+        },
+      ],
+    };
+  },
+
+  async importExcelWithOptions(
+    filePath: string,
+    mappings: ImportSheetMapping[],
+    options: ImportExecutionOptions
+  ): Promise<ImportSummary[]> {
+    if (IS_TAURI_RUNTIME) {
+      return tauriInvoke<ImportSummary[]>('cmd_import_excel_with_options', {
+        filePath,
+        mappings,
+        options,
+      });
+    }
+    // Simulación honesta en vista previa web
+    const db = loadPreviewDb();
+    const out: ImportSummary[] = [];
+    for (const m of mappings.filter((x) => x.selected)) {
+      db.backups.unshift(createMockBackup(`import-${m.targetPeriod}`));
+      let targetMonth = db.months.find((x) => x.period === m.targetPeriod);
+      if (options.importMonth) {
+        if (!targetMonth) {
+          targetMonth = {
+            monthId: uid('m'),
+            period: m.targetPeriod,
+            label: formatPeriodLabel(m.targetPeriod),
+            closed: false,
+            sourceNote: `Importado (vista previa) · ${m.sheetName}`,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          db.months.push(targetMonth);
+          db.workersByMonth[targetMonth.monthId] = structuredClone(
+            db.workersByMonth['m-2025-02'] ?? []
+          ).map((w) => ({ ...w, id: uid('imp'), monthId: targetMonth!.monthId }));
+        }
+      }
+      out.push({
+        monthId: targetMonth?.monthId ?? 'preview',
+        period: m.targetPeriod,
+        importedWorkers: options.importMonth ? (db.workersByMonth[targetMonth?.monthId ?? 'm-2025-02'] ?? []).length : 0,
+        catalogsAdded: options.importCatalogs ? 1 : 0,
+        scalesUpdated: options.importScales ? 1 : 0,
+        schemaAdded: options.importSchema ? 0 : 0,
+        separatorsSkipped: 11,
+        auditItemsCreated: 0,
+        backupPath: db.backups[0]?.path ?? null,
+        rowErrors: [],
+      });
+    }
+    savePreviewDb(db);
+    return out;
+  },
+
   async pickAndPreviewExcel(): Promise<{ filePath: string; sheets: ImportSheetPreview[] } | null> {
     if (!IS_TAURI_RUNTIME) {
       throw new Error('El selector de archivos Excel nativo está disponible en la aplicación Windows Tauri.');
@@ -1155,46 +1610,6 @@ export const dataAdapter = {
       cancelled: false,
       exportedCount: sheets.reduce((acc, s) => acc + s.workers.length, 0),
     };
-  },
-
-  async applySimulatedExcelImport(
-    period: string,
-    label: string,
-    workerCount: number
-  ): Promise<MonthRecord> {
-    if (IS_TAURI_RUNTIME) {
-      throw new Error('La importación simulada está prohibida en Tauri; use importExcel.');
-    }
-    const db = loadPreviewDb();
-    db.backups.unshift(createMockBackup(`reimport-${period}`));
-    const existing = db.months.find((m) => m.period === period);
-    const monthId = existing ? existing.monthId : uid('m');
-    const now = new Date().toISOString();
-    const record: MonthRecord = {
-      monthId,
-      period,
-      label: label || formatPeriodLabel(period),
-      closed: false,
-      sourceNote: `Importado (vista previa Excel) · ${workerCount} registros`,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-    if (!existing) {
-      db.months.push(record);
-    } else {
-      const idx = db.months.findIndex((m) => m.monthId === monthId);
-      db.months[idx] = record;
-    }
-    const sampleSource = db.workersByMonth['m-2025-02'] ?? [];
-    db.workersByMonth[monthId] = sampleSource.slice(0, workerCount).map((w, i) => ({
-      ...structuredClone(w),
-      id: uid('imp'),
-      monthId,
-      rowOrder: i + 1,
-      updatedAt: now,
-    }));
-    savePreviewDb(db);
-    return record;
   },
 
   async listBackups(): Promise<BackupInfo[]> {

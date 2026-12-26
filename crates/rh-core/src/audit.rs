@@ -14,19 +14,45 @@ use crate::money::MoneyCents;
 
 /// Ejecuta reglas reales de auditoría sobre un mes:
 /// - Total calculado no cuadra contra columna Z de Excel
-/// - CI inválido o que no tiene 11 dígitos
-/// - Grupo escala normalizado (X1 / x)
-/// - Duplicado exacto de (CI, plaza) en el mismo mes (el pluriempleo en plazas distintas es válido)
+/// - Plaza ocupada sin CI (`missing_ci`) o CI inválido (`invalid_ci`); las vacantes con CI vacío son válidas
+/// - Grupo escala normalizado (`X1` / `x`)
+/// - Duplicado exacto de `(CI, plaza)` en el mismo mes (con CI no vacío)
+/// - Duplicado de `id_tarjeta` en el mismo mes
 pub fn audit_month_workers(month_id: &str, workers: &[WorkerRecord]) -> Vec<AuditItem> {
     let mut items = Vec::new();
     let mut slot_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut card_counts: HashMap<i64, usize> = HashMap::new();
     let now = Utc::now().to_rfc3339();
 
     for w in workers {
-        let key = (w.ci.clone(), w.plaza.trim().to_string());
-        *slot_counts.entry(key).or_insert(0) += 1;
+        let trimmed_ci = w.ci.trim();
+        if !trimmed_ci.is_empty() {
+            let key = (trimmed_ci.to_string(), w.plaza.trim().to_string());
+            *slot_counts.entry(key).or_insert(0) += 1;
+        }
+        if let Some(cid) = w.id_tarjeta {
+            *card_counts.entry(cid).or_insert(0) += 1;
+        }
 
-        if Ci11::parse(&w.ci).is_err() {
+        if trimmed_ci.is_empty() {
+            if w.plaza_ocupada {
+                items.push(AuditItem {
+                    id: Uuid::new_v4().to_string(),
+                    month_id: month_id.to_string(),
+                    worker_id: Some(w.id.clone()),
+                    worker_name: w.nombre.clone(),
+                    ci: String::new(),
+                    kind: "missing_ci".to_string(),
+                    severity: AuditSeverity::Error,
+                    message: "Plaza cubierta sin Carnet de Identidad (Sin CI).".to_string(),
+                    field_key: Some("ci".to_string()),
+                    current_value: String::new(),
+                    suggested_value: None,
+                    status: AuditStatus::Open,
+                    created_at: now.clone(),
+                });
+            }
+        } else if Ci11::parse(trimmed_ci).is_err() {
             items.push(AuditItem {
                 id: Uuid::new_v4().to_string(),
                 month_id: month_id.to_string(),
@@ -105,6 +131,28 @@ pub fn audit_month_workers(month_id: &str, workers: &[WorkerRecord]) -> Vec<Audi
                 ),
                 field_key: Some("ci".to_string()),
                 current_value: ci,
+                suggested_value: None,
+                status: AuditStatus::Open,
+                created_at: now.clone(),
+            });
+        }
+    }
+
+    for (card_id, count) in card_counts {
+        if count > 1 {
+            items.push(AuditItem {
+                id: Uuid::new_v4().to_string(),
+                month_id: month_id.to_string(),
+                worker_id: None,
+                worker_name: format!("{count} registros comparten ID Tarjeta #{card_id}"),
+                ci: String::new(),
+                kind: "duplicate_card_id".to_string(),
+                severity: AuditSeverity::Error,
+                message: format!(
+                    "El ID de tarjeta #{card_id} aparece {count} veces en el mismo mes."
+                ),
+                field_key: Some("id_tarjeta".to_string()),
+                current_value: card_id.to_string(),
                 suggested_value: None,
                 status: AuditStatus::Open,
                 created_at: now.clone(),

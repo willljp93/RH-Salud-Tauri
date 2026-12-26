@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 — 2026-12-26
+
+### Paquete completo (Pasos 1–7)
+- **Importador Excel en asistente de 5 pasos (`crates/rh-core/src/excel.rs`, `ExcelImportWizardModal.tsx`)**:
+  - Análisis profundo con detección de diferencias frente a SQLite (`analyze_xlsx_with_db`), selección independiente de bloques (Mes, Catálogos, Escalas, Esquema), estrategia Fusionar/Reemplazar y vista previa antes de confirmar (`import_workbook_with_options`).
+- **Área vs. Cuadro, plazas vacantes, plazas aprobadas anuales e ID de tarjeta RRHH (`models.rs`, `db.rs`, `service.rs`, `PlantillaPage.tsx`, `AdminPage.tsx`, `DashboardPage.tsx`, `WorkerModal.tsx`, `ComparativoPage.tsx`, `AuditoriaPage.tsx`)**:
+  - Migración `v4`: tabla `approved_positions`, columna `users.avatar_data` e índice único parcial sobre `(month_id, ci, plaza) WHERE trim(ci) <> ''` para admitir vacantes sin CI.
+  - Renombrado `Estamento` → `Área` en la interfaz; `Cuadro` convertido en indicador Sí/No con agrupación virtual opcional (`estamento_con_cuadros`) y 9 indicadores configurables (`Tag` / `Col` / `Oculto`).
+  - ID de tarjeta RRHH consecutivo anual (`id_tarjeta`, `cmd_resequence_card_ids`) y CRUD/resumen anual de plazas aprobadas por área y cargo.
+  - Corrección de renderizado horizontal en `DataTable`, filas alternadas (cebra) y filas vacantes atenuadas.
+- **Ajustes, Mica/Acrylic, acento global y memoria de ventana (`SettingsPage.tsx`, `App.tsx`, `index.css`, `fluentTheme.ts`, `DashboardPage.tsx`, `src-tauri/tauri.conf.json`, `src-tauri/src/lib.rs`)**:
+  - Nueva sección **Ajustes** accesible para todos los roles (perfil, avatar circular, contraseña y apariencia local); configuración institucional y reajuste anual reservados solo al Administrador.
+  - Botón suelto de `Apariencia` retirado de la esquina superior derecha; movido dentro de **Ajustes**.
+  - Tiempo de auto-ocultado de notificaciones configurable, filas cebra configurables, acento global aplicado vía `--accent-hex`/`--accent-rgb` (barra lateral, tablas, barras de desplazamiento, Dashboard con paleta configurable), efecto Mica/Acrylic en ventana, modales y avisos (`reduceTransparency`).
+  - Ventana principal configurada para abrir maximizada y recordar tamaño/posición (`WindowStateConfig`).
+- **Login visual estilo Windows y avatares circulares (`AuthGate.tsx`, `AvatarCropModal.tsx`, `AdminPage.tsx`, `SettingsPage.tsx`)**:
+  - Tarjetas de cuentas de la aplicación con avatar circular y despliegue animado solo del campo de contraseña de la app (aclarando que no usa Windows Hello ni clave de Windows).
+  - Controlado por `systemUiSettings` (`loginPickerEnabled`, `showAvatarsInLogin`, `institutionName`), con cambio fluido a inicio manual, recuperación de código único y primer arranque.
+- **Validación y pendiente documentado**:
+  - Auditoría IPC completada: 53/53 comandos invocados por `adapter.ts` coinciden en nombre y argumentos (`camelCase` ↔ `snake_case`) con `src-tauri/src/lib.rs`.
+  - Se ajustaron 3 firmas en `src-tauri/src/lib.rs` y 4 líneas en `crates/rh-core/src/excel.rs` para respetar `max_width = 100` de `rustfmt`.
+  - Este entorno Linux no dispone de toolchain Rust (`cargo`/`rustc`), por lo que `cargo fmt`, `cargo clippy`, `cargo test` y el build nativo de Windows/WebView2 quedan pendientes de ejecutar en `windows-latest` o una estación Windows.
+
 ## 0.3.0 — 2026-12-25
 
 ### Paquete de correcciones previas a prueba (sin pantallas nuevas)

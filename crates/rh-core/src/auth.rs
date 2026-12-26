@@ -8,9 +8,30 @@ use uuid::Uuid;
 use crate::db::sha256_hex;
 use crate::error::{RhError, RhResult};
 use crate::models::{
-    AdminUserSaveInput, AdminUserSaveResult, AuthAuditEntry, BootstrapResult, PasswordResetResult,
-    Role, SessionInfo, UserAccount,
+    AdminUserSaveInput, AdminUserSaveResult, AuthAuditEntry, BootstrapResult, LoginUserProfile,
+    PasswordResetResult, Role, SessionInfo, SystemUiSettings, UserAccount,
 };
+
+const MAX_AVATAR_BYTES: usize = 220_000;
+
+fn normalize_avatar_data(raw: Option<String>) -> RhResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with("data:image/") {
+        let msg = "El avatar debe enviarse como imagen Data URI válida.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    if trimmed.len() > MAX_AVATAR_BYTES {
+        let msg = "La imagen del avatar supera el límite permitido (150 KB aprox.).";
+        return Err(RhError::Validation(msg.into()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
 
 const SESSION_TTL_HOURS: i64 = 12;
 const RATE_LIMIT_THRESHOLD: i64 = 5;
@@ -257,8 +278,8 @@ pub fn bootstrap_admin(
     conn.execute(
         "INSERT INTO users (
             id, username, display_name, role, password_hash, recovery_code_hash,
-            can_export, must_change_password, active, created_at
-        ) VALUES (?1, ?2, ?3, 'admin', ?4, ?5, 1, 0, 1, ?6)",
+            can_export, must_change_password, active, created_at, avatar_data
+        ) VALUES (?1, ?2, ?3, 'admin', ?4, ?5, 1, 0, 1, ?6, NULL)",
         params![id, uname, dname, pw_hash, rec_hash, now],
     )?;
 
@@ -271,6 +292,7 @@ pub fn bootstrap_admin(
         must_change_password: false,
         active: true,
         created_at: now,
+        avatar_data: None,
     };
 
     let session = create_session_for_user(conn, user)?;
@@ -293,7 +315,7 @@ fn fetch_user_with_hash(conn: &Connection, username: &str) -> RhResult<(UserAcco
     let uname = username.trim().to_lowercase();
     conn.query_row(
         "SELECT id, username, display_name, role, password_hash, can_export,
-                must_change_password, active, created_at
+                must_change_password, active, created_at, avatar_data
          FROM users WHERE username = ?1",
         params![uname],
         |r| {
@@ -313,6 +335,7 @@ fn fetch_user_with_hash(conn: &Connection, username: &str) -> RhResult<(UserAcco
                     must_change_password: r.get::<_, i64>(6)? != 0,
                     active: r.get::<_, i64>(7)? != 0,
                     created_at: r.get(8)?,
+                    avatar_data: r.get(9)?,
                 },
                 r.get::<_, String>(4)?,
             ))
@@ -401,7 +424,7 @@ pub fn validate_session(conn: &Connection, token: &str) -> RhResult<UserAccount>
 
     let row = conn.query_row(
         "SELECT s.expires_at, s.revoked_at, u.id, u.username, u.display_name, u.role,
-                u.can_export, u.must_change_password, u.active, u.created_at
+                u.can_export, u.must_change_password, u.active, u.created_at, u.avatar_data
          FROM sessions s
          INNER JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = ?1",
@@ -425,6 +448,7 @@ pub fn validate_session(conn: &Connection, token: &str) -> RhResult<UserAccount>
                     must_change_password: r.get::<_, i64>(7)? != 0,
                     active: r.get::<_, i64>(8)? != 0,
                     created_at: r.get(9)?,
+                    avatar_data: r.get(10)?,
                 },
             ))
         },
@@ -690,7 +714,7 @@ pub fn list_users(conn: &Connection, actor: &UserAccount) -> RhResult<Vec<UserAc
     require_admin(actor)?;
     let mut stmt = conn.prepare(
         "SELECT id, username, display_name, role, can_export,
-                must_change_password, active, created_at
+                must_change_password, active, created_at, avatar_data
          FROM users ORDER BY created_at ASC",
     )?;
     let rows = stmt
@@ -710,10 +734,94 @@ pub fn list_users(conn: &Connection, actor: &UserAccount) -> RhResult<Vec<UserAc
                 must_change_password: r.get::<_, i64>(5)? != 0,
                 active: r.get::<_, i64>(6)? != 0,
                 created_at: r.get(7)?,
+                avatar_data: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Proyección segura previa al inicio de sesión (jamás expone hashes ni códigos).
+pub fn list_login_profiles(conn: &Connection) -> RhResult<Vec<LoginUserProfile>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, username, display_name, role, avatar_data
+         FROM users
+         WHERE active = 1
+         ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let role_s: String = r.get(3)?;
+            let role = if role_s == "admin" {
+                Role::Admin
+            } else {
+                Role::Reader
+            };
+            Ok(LoginUserProfile {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                display_name: r.get(2)?,
+                role,
+                avatar_data: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn update_own_avatar(
+    conn: &Connection,
+    token: &str,
+    avatar_data: Option<String>,
+) -> RhResult<UserAccount> {
+    let actor = validate_session(conn, token)?;
+    require_password_changed(&actor)?;
+    let clean_avatar = normalize_avatar_data(avatar_data)?;
+    conn.execute(
+        "UPDATE users SET avatar_data = ?1 WHERE id = ?2",
+        params![clean_avatar, actor.id],
+    )?;
+    let mut updated = actor;
+    updated.avatar_data = clean_avatar;
+    Ok(updated)
+}
+
+pub fn get_system_ui_settings(conn: &Connection) -> RhResult<SystemUiSettings> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_state WHERE key = 'system_ui_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(SystemUiSettings::default()),
+    }
+}
+
+pub fn save_system_ui_settings(
+    conn: &Connection,
+    actor: &UserAccount,
+    settings: SystemUiSettings,
+) -> RhResult<SystemUiSettings> {
+    require_admin(actor)?;
+    let clean = SystemUiSettings {
+        login_picker_enabled: settings.login_picker_enabled,
+        show_avatars_in_login: settings.show_avatars_in_login,
+        institution_name: if settings.institution_name.trim().is_empty() {
+            "Plantilla Hospitalaria".to_string()
+        } else {
+            settings.institution_name.trim().to_string()
+        },
+    };
+    let json = serde_json::to_string(&clean)?;
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES ('system_ui_settings', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![json],
+    )?;
+    Ok(clean)
 }
 
 fn active_admin_count(conn: &Connection, exclude_user_id: Option<&str>) -> RhResult<i64> {
@@ -763,14 +871,29 @@ pub fn admin_save_user(
 
         let can_exp = can_export as i64;
         let act = input.active as i64;
-        let updated = conn
-            .execute(
+        let has_avatar_field = input.avatar_data.is_some();
+        let clean_avatar = if has_avatar_field {
+            normalize_avatar_data(input.avatar_data)?
+        } else {
+            None
+        };
+        let updated = if has_avatar_field {
+            conn.execute(
+                "UPDATE users
+                 SET username = ?1, display_name = ?2, role = ?3, can_export = ?4,
+                     active = ?5, avatar_data = ?6
+                 WHERE id = ?7",
+                params![uname, dname, role_str, can_exp, act, clean_avatar, uid],
+            )
+        } else {
+            conn.execute(
                 "UPDATE users
                  SET username = ?1, display_name = ?2, role = ?3, can_export = ?4, active = ?5
                  WHERE id = ?6",
                 params![uname, dname, role_str, can_exp, act, uid],
             )
-            .map_err(|e| RhError::Conflict(format!("No se pudo actualizar usuario: {e}")))?;
+        }
+        .map_err(|e| RhError::Conflict(format!("No se pudo actualizar usuario: {e}")))?;
 
         if updated == 0 {
             return Err(RhError::NotFound("Usuario no encontrado.".into()));
@@ -814,6 +937,7 @@ pub fn admin_save_user(
         None => generate_temporary_password(),
     };
 
+    let clean_avatar = normalize_avatar_data(input.avatar_data)?;
     let id = Uuid::new_v4().to_string();
     let pw_hash = hash_secret(&temp_password)?;
     let recovery_code = generate_recovery_code();
@@ -823,8 +947,8 @@ pub fn admin_save_user(
     conn.execute(
         "INSERT INTO users (
             id, username, display_name, role, password_hash, recovery_code_hash,
-            can_export, must_change_password, active, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
+            can_export, must_change_password, active, created_at, avatar_data
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10)",
         params![
             id,
             uname,
@@ -834,7 +958,8 @@ pub fn admin_save_user(
             rec_hash,
             can_export as i64,
             input.active as i64,
-            now
+            now,
+            clean_avatar
         ],
     )
     .map_err(|e| RhError::Conflict(format!("No se pudo crear usuario '{uname}': {e}")))?;

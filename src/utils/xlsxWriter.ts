@@ -118,7 +118,8 @@ function buildZip(entries: ZipEntry[]): Uint8Array {
 
 function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: SchemaColumn[]): string {
   const cols = [...schema].filter((c) => c.exportable).sort((a, b) => a.sortOrder - b.sortOrder);
-  const lastCol = colLetter(Math.max(0, cols.length - 1));
+  const totalCols = cols.length + 2;
+  const lastCol = colLetter(Math.max(0, totalCols - 1));
   const rowsXml: string[] = [];
 
   // Fila 1: Título combinado
@@ -127,20 +128,47 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
   );
 
   // Fila 2: Encabezados
-  const headerCells = cols
-    .map((c, idx) => `<c r="${colLetter(idx)}2" t="inlineStr" s="1"><is><t>${xmlEscape(c.label)}</t></is></c>`)
-    .join('');
+  const headerCells = [
+    ...cols.map((c, idx) => `<c r="${colLetter(idx)}2" t="inlineStr" s="1"><is><t>${xmlEscape(c.label)}</t></is></c>`),
+    `<c r="${colLetter(cols.length)}2" t="inlineStr" s="1"><is><t>Plaza cubierta</t></is></c>`,
+    `<c r="${colLetter(cols.length + 1)}2" t="inlineStr" s="1"><is><t>En misión</t></is></c>`,
+  ].join('');
   rowsXml.push(`<row r="2">${headerCells}</row>`);
 
   const merges: string[] = [`<mergeCell ref="A1:${lastCol}1"/>`];
   let r = 3;
   let lastEst = '';
+  let areaCount = 0;
+  let areaTotal = 0;
+  let grandTotal = 0;
+  let parity = 0;
 
   const grouped = [...workers].sort((a, b) => a.estamento.localeCompare(b.estamento) || a.rowOrder - b.rowOrder);
 
+  const pushSubtotal = (area: string, count: number, totalCents: number) => {
+    if (!area || count === 0) return;
+    const totalColIdx = cols.findIndex((c) => c.key === 'total_calculado');
+    const cells = Array.from({ length: totalCols }, (_, idx) => {
+      const ref = `${colLetter(idx)}${r}`;
+      if (idx === 0) {
+        return `<c r="${ref}" t="inlineStr" s="5"><is><t>${xmlEscape(`SUBTOTAL ${area.toUpperCase()} (${count} plazas)`)}</t></is></c>`;
+      }
+      if (idx === totalColIdx) {
+        return `<c r="${ref}" s="6"><v>${(totalCents / 100).toFixed(2)}</v></c>`;
+      }
+      return `<c r="${ref}" s="5"/>`;
+    }).join('');
+    rowsXml.push(`<row r="${r}">${cells}</row>`);
+    r++;
+  };
+
   for (const w of grouped) {
     if (w.estamento !== lastEst) {
+      pushSubtotal(lastEst, areaCount, areaTotal);
       lastEst = w.estamento;
+      areaCount = 0;
+      areaTotal = 0;
+      parity = 0;
       const count = grouped.filter((x) => x.estamento === lastEst).length;
       rowsXml.push(
         `<row r="${r}"><c r="A${r}" t="inlineStr" s="2"><is><t>${xmlEscape(`${lastEst.toUpperCase()} (${count})`)}</t></is></c></row>`
@@ -149,52 +177,103 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
       r++;
     }
 
+    const isVac = !w.plazaOcupada;
+    const txtStyle = isVac ? '7' : parity % 2 === 1 ? '4' : '0';
+    const moneyStyle = isVac ? '8' : parity % 2 === 1 ? '9' : '3';
+    parity++;
+    areaCount++;
+    areaTotal += w.calculatedTotalCents;
+    grandTotal += w.calculatedTotalCents;
+
     const cells = cols
       .map((c, idx) => {
         const ref = `${colLetter(idx)}${r}`;
+        if (c.key === 'id_tarjeta') {
+          return w.idTarjeta != null
+            ? `<c r="${ref}" s="${txtStyle}"><v>${w.idTarjeta}</v></c>`
+            : `<c r="${ref}" s="${txtStyle}"/>`;
+        }
         if (c.key === 'nombre') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.nombre)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.nombre)}</t></is></c>`;
         }
         if (c.key === 'categoria') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.categoria)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.categoria)}</t></is></c>`;
         }
         if (c.key === 'grupo') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.grupo)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.grupo)}</t></is></c>`;
         }
         if (c.key === 'ci') {
-          // CI como texto para jamás perder ceros a la izquierda
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.ci)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.ci)}</t></is></c>`;
         }
         if (c.key === 'plaza') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.plaza)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.plaza)}</t></is></c>`;
         }
         if (c.key === 'cargo') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.cargo)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.cargo)}</t></is></c>`;
         }
         if (c.key === 'estamento') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.estamento)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.estamento)}</t></is></c>`;
+        }
+        if (c.key === 'es_cuadro') {
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${w.esCuadro ? 'Sí' : 'No'}</t></is></c>`;
         }
         if (c.key === 'vinculo') {
-          return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(w.vinculo)}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(w.vinculo)}</t></is></c>`;
+        }
+        if (c.key === 'certificado_medico') {
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${w.certificadoMedico ? 'Sí' : 'No'}</t></is></c>`;
+        }
+        if (c.key === 'licencia_maternidad') {
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${w.licenciaMaternidad ? 'Sí' : 'No'}</t></is></c>`;
         }
         if (c.key === 'total_calculado') {
-          return `<c r="${ref}" s="3"><v>${(w.calculatedTotalCents / 100).toFixed(2)}</v></c>`;
+          return `<c r="${ref}" s="${moneyStyle}"><v>${(w.calculatedTotalCents / 100).toFixed(2)}</v></c>`;
         }
         const rawVal = w.fields[c.key];
         if (c.fieldType === 'money') {
           const cents = typeof rawVal === 'number' ? rawVal : 0;
-          return `<c r="${ref}" s="3"><v>${(cents / 100).toFixed(2)}</v></c>`;
+          return `<c r="${ref}" s="${moneyStyle}"><v>${(cents / 100).toFixed(2)}</v></c>`;
         }
-        return `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(String(rawVal ?? ''))}</t></is></c>`;
+        if (c.fieldType === 'boolean' && typeof rawVal === 'boolean') {
+          return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${rawVal ? 'Sí' : 'No'}</t></is></c>`;
+        }
+        return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${xmlEscape(String(rawVal ?? ''))}</t></is></c>`;
       })
+      .concat([
+        `<c r="${colLetter(cols.length)}${r}" t="inlineStr" s="${txtStyle}"><is><t>${w.plazaOcupada ? 'Sí' : 'No'}</t></is></c>`,
+        `<c r="${colLetter(cols.length + 1)}${r}" t="inlineStr" s="${txtStyle}"><is><t>${w.enMision ? 'Sí' : 'No'}</t></is></c>`,
+      ])
       .join('');
     rowsXml.push(`<row r="${r}">${cells}</row>`);
     r++;
   }
 
+  pushSubtotal(lastEst, areaCount, areaTotal);
+
+  const lastDataRow = Math.max(2, r - 1);
+  if (grouped.length > 0) {
+    const totalColIdx = cols.findIndex((c) => c.key === 'total_calculado');
+    const grandCells = Array.from({ length: totalCols }, (_, idx) => {
+      const ref = `${colLetter(idx)}${r}`;
+      if (idx === 0) {
+        return `<c r="${ref}" t="inlineStr" s="1"><is><t>${xmlEscape(`TOTAL GENERAL (${grouped.length} plazas)`)}</t></is></c>`;
+      }
+      if (idx === totalColIdx) {
+        return `<c r="${ref}" s="10"><v>${(grandTotal / 100).toFixed(2)}</v></c>`;
+      }
+      return `<c r="${ref}" s="1"/>`;
+    }).join('');
+    rowsXml.push(`<row r="${r}">${grandCells}</row>`);
+  }
+
+  const freezeCols = Math.min(3, cols.length);
+  const freezeRef = `${colLetter(freezeCols)}3`;
+
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews><sheetView workbookViewId="0"><pane xSplit="${freezeCols}" ySplit="2" topLeftCell="${freezeRef}" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>
   <sheetData>${rowsXml.join('')}</sheetData>
+  <autoFilter ref="A2:${lastCol}${lastDataRow}"/>
   <mergeCells count="${merges.length}">${merges.join('')}</mergeCells>
 </worksheet>`;
 }

@@ -7,9 +7,10 @@ use uuid::Uuid;
 use crate::audit::{audit_month_workers, save_audit_items, update_audit_status};
 use crate::auth::{
     admin_reset_user_password, admin_save_user, bootstrap_admin, change_password,
-    list_auth_audit_logs, login_session, logout_session, needs_first_run_setup, require_admin,
-    require_can_export, require_password_changed, reset_password_with_recovery_code,
-    validate_session,
+    get_system_ui_settings, list_auth_audit_logs, list_login_profiles, login_session,
+    logout_session, needs_first_run_setup, require_admin, require_can_export,
+    require_password_changed, reset_password_with_recovery_code, save_system_ui_settings,
+    update_own_avatar, validate_session,
 };
 use crate::ci::{normalize_grupo, validate_period, Ci11};
 use crate::db::{
@@ -18,19 +19,21 @@ use crate::db::{
 };
 use crate::error::RhError;
 use crate::excel::{
-    classify_separator, export_workbook_from_db, import_sheets_from_xlsx, parse_sheet_rows,
-    preview_xlsx, SeparatorKind,
+    analyze_xlsx_with_db, classify_separator, export_workbook_from_db, import_sheets_from_xlsx,
+    import_workbook_with_options, parse_sheet_rows, preview_xlsx, SeparatorKind,
 };
 use crate::models::{
-    AdminUserSaveInput, AuditItem, AuditSeverity, AuditStatus, DashboardFilter, ExportScope,
-    FieldType, ImportSheetMapping, Role, SalaryScale, SchemaColumn, WorkerQuery, WorkerRecord,
+    AdminUserSaveInput, ApprovedPosition, AuditItem, AuditSeverity, AuditStatus, DashboardFilter,
+    ExportScope, FieldType, ImportExecutionOptions, ImportSheetMapping, Role, SalaryScale,
+    SchemaColumn, SystemUiSettings, WindowStateConfig, WorkerQuery, WorkerRecord, ESTAMENTOS,
 };
 use crate::money::MoneyCents;
 use crate::service::{
     apply_salary_scales_to_open_months, compare_months, compute_dashboard_summary, copy_month,
     create_empty_month, delete_catalog_item, delete_month_with_backup, delete_workers,
-    get_catalogs, list_workers_paginated, save_salary_scale, save_schema_column, save_worker,
-    set_month_closed,
+    get_approved_positions_overview, get_catalogs, get_window_state, list_workers_paginated,
+    resequence_card_ids_for_year, save_approved_position, save_salary_scale, save_schema_column,
+    save_worker, save_window_state, set_month_closed,
 };
 
 fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str) -> WorkerRecord {
@@ -41,6 +44,7 @@ fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str)
         id: id.into(),
         month_id: month_id.into(),
         row_order: 1,
+        id_tarjeta: None,
         estamento: "Médicos".into(),
         nombre: "Trabajador Prueba Ficticia".into(),
         categoria: "T".into(),
@@ -51,6 +55,9 @@ fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str)
         vinculo: vinculo.into(),
         plaza_ocupada: true,
         en_mision: vinculo == "Misión",
+        es_cuadro: false,
+        certificado_medico: false,
+        licencia_maternidad: false,
         excel_total_cents: Some(MoneyCents(485_000)),
         fields,
         calculated_total_cents: MoneyCents(485_000),
@@ -232,6 +239,7 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
             can_export: false,
             active: false,
             initial_password: Some("LectorClave2025".into()),
+            avatar_data: None,
         },
     )
     .unwrap();
@@ -669,6 +677,7 @@ fn must_change_password_blocks_protected_commands_and_revokes_others() {
             can_export: true,
             active: true,
             initial_password: None,
+            avatar_data: None,
         },
     )
     .unwrap();
@@ -1019,4 +1028,270 @@ fn migration_v2_to_v3_hashes_existing_plaintext_tokens() {
         .query_row("SELECT token_hash FROM sessions LIMIT 1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(migrated_hash, sha256_hex(b"plain_tok_123"));
+}
+
+#[test]
+fn vacant_plazas_empty_ci_and_missing_ci_audit() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    let m = create_empty_month(&conn, &admin, "2026-01", "Enero 2026").unwrap();
+
+    // Dos plazas vacantes con CI vacío deben guardarse sin colisión ni error de CI
+    let mut v1 = sample_worker("", &m.month_id, "", "Plantilla", "Plantilla");
+    v1.nombre = "Vacante".into();
+    v1.plaza_ocupada = false;
+    let sv1 = save_worker(&mut conn, &admin, v1).unwrap();
+    assert!(sv1.ci.is_empty());
+    assert!(sv1.id_tarjeta.is_none());
+
+    let mut v2 = sample_worker("", &m.month_id, "", "Plantilla", "Plantilla");
+    v2.nombre = "Vacante".into();
+    v2.plaza_ocupada = false;
+    let sv2 = save_worker(&mut conn, &admin, v2).unwrap();
+    assert!(sv2.ci.is_empty());
+
+    // Plaza cubierta sin CI es válida al guardar pero genera hallazgo missing_ci
+    let mut sin_ci = sample_worker("", &m.month_id, "", "Plantilla", "Plantilla");
+    sin_ci.nombre = "Persona Sin CI".into();
+    sin_ci.plaza_ocupada = true;
+    let saved_occ = save_worker(&mut conn, &admin, sin_ci).unwrap();
+
+    let audit = audit_month_workers(&m.month_id, &[sv1, sv2, saved_occ]);
+    assert_eq!(audit.iter().filter(|a| a.kind == "missing_ci").count(), 1);
+    assert!(!audit.iter().any(|a| a.kind == "invalid_ci"));
+
+    let hidden_vac = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m.month_id.clone(),
+            include_vacantes: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hidden_vac.filtered_count, 1);
+
+    let with_vac = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m.month_id,
+            include_vacantes: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(with_vac.filtered_count, 3);
+}
+
+#[test]
+fn card_ids_assigned_per_year_preserved_on_copy_and_resequenced() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    let m1 = create_empty_month(&conn, &admin, "2026-01", "Enero 2026").unwrap();
+
+    let w1 = sample_worker("", &m1.month_id, "88010112345", "Plantilla", "Plantilla");
+    let sw1 = save_worker(&mut conn, &admin, w1).unwrap();
+    assert_eq!(sw1.id_tarjeta, Some(1));
+
+    let mut w2 = sample_worker("", &m1.month_id, "89020254321", "Plantilla", "Plantilla");
+    w2.es_cuadro = true;
+    let sw2 = save_worker(&mut conn, &admin, w2).unwrap();
+    assert_eq!(sw2.id_tarjeta, Some(2));
+
+    // Colisión manual de ID de tarjeta en el mismo mes debe rechazarse
+    let mut dup_cid = sw2.clone();
+    dup_cid.id_tarjeta = Some(1);
+    assert!(matches!(
+        save_worker(&mut conn, &admin, dup_cid),
+        Err(RhError::Conflict(_))
+    ));
+
+    // Copiar mes en el mismo año conserva los IDs de tarjeta
+    let m2 = copy_month(&mut conn, &admin, &m1.month_id, "2026-02", "Febrero 2026").unwrap();
+    let feb = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m2.month_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let feb_w1 = feb.items.iter().find(|w| w.ci == "88010112345").unwrap();
+    assert_eq!(feb_w1.id_tarjeta, Some(1));
+
+    // Agrupar Cuadros virtualmente como área sin mutar BD
+    let cuadro_grouped = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m2.month_id,
+            group_by: Some("estamento_con_cuadros".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cuadros_grp = cuadro_grouped
+        .group_summaries
+        .iter()
+        .find(|g| g.group_key == "Cuadros")
+        .unwrap();
+    assert_eq!(cuadros_grp.count, 1);
+
+    let reseq = resequence_card_ids_for_year(&mut conn, &admin, 2026).unwrap();
+    assert_eq!(reseq, 4);
+}
+
+#[test]
+fn cuadros_separator_sets_flag_and_analyze_import_options_work() {
+    assert!(!ESTAMENTOS.contains(&"Cuadros"));
+    assert_eq!(
+        classify_separator("CUADROS (4)", "", "", "", ""),
+        Some(SeparatorKind::CuadroSection)
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("rh_imp_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("imp.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let mut m_src = create_empty_month(&conn, &admin, "2026-03", "Marzo 2026").unwrap();
+    let mut w = sample_worker("", &m_src.month_id, "92030312345", "Plantilla", "Plantilla");
+    w.es_cuadro = true;
+    w.certificado_medico = true;
+    w.licencia_maternidad = false;
+    w.cargo = "Jefe de Servicio Prueba".into();
+    w.estamento = "Área Experimental".into();
+    save_worker(&mut conn, &admin, w).unwrap();
+
+    let xlsx_path = tmp_dir.join("marzo_2026.xlsx");
+    export_workbook_from_db(
+        &conn,
+        &admin,
+        &xlsx_path,
+        ExportScope::SingleMonth {
+            month_id: m_src.month_id.clone(),
+        },
+    )
+    .unwrap();
+
+    // Analizar sobre BD limpia detecta áreas/cargos nuevos y diferencia
+    m_src = create_empty_month(&conn, &admin, "2026-04", "Abril 2026").unwrap();
+    let analysis = analyze_xlsx_with_db(&conn, &xlsx_path, None).unwrap();
+    assert_eq!(analysis.len(), 1);
+    assert_eq!(analysis[0].cuadros_count, 1);
+    assert!(analysis[0].preview_workers[0].certificado_medico);
+
+    let res = import_workbook_with_options(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        vec![ImportSheetMapping {
+            sheet_name: analysis[0].sheet_name.clone(),
+            target_period: "2026-05".into(),
+            selected: true,
+            replace_existing: true,
+            column_overrides: BTreeMap::new(),
+        }],
+        ImportExecutionOptions {
+            import_month: true,
+            import_catalogs: true,
+            import_scales: false,
+            import_schema: false,
+            strategy: "replace".into(),
+            legacy_cuadro_area: Some("Administrativos".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(res[0].imported_workers, 1);
+    assert!(res[0].catalogs_added >= 1);
+    let _ = m_src;
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn approved_positions_crud_and_overview_gap() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+    let m = create_empty_month(&conn, &admin, "2026-02", "Febrero 2026").unwrap();
+    let w = sample_worker("", &m.month_id, "85050512345", "Plantilla", "Plantilla");
+    save_worker(&mut conn, &admin, w).unwrap();
+
+    save_approved_position(
+        &conn,
+        &admin,
+        ApprovedPosition {
+            id: String::new(),
+            year: 2026,
+            area_label: "Médicos".into(),
+            cargo_label: "Médico Especialista I Grado".into(),
+            approved_count: 10,
+            note: "Plantilla 2026".into(),
+            updated_at: String::new(),
+        },
+    )
+    .unwrap();
+
+    let overview = get_approved_positions_overview(&conn, 2026, Some(&m.month_id)).unwrap();
+    assert_eq!(overview.total_approved, 10);
+    assert_eq!(overview.total_occupied, 1);
+    assert_eq!(overview.total_missing, 9);
+}
+
+#[test]
+fn login_profiles_avatar_and_settings_roundtrip() {
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let boot = bootstrap_admin(&conn, "root", "Directora RH", "ClaveSegura2025").unwrap();
+
+    let profiles = list_login_profiles(&conn).unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].display_name, "Directora RH");
+
+    let fake_avatar = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let updated = update_own_avatar(&conn, &boot.session.token, Some(fake_avatar.into())).unwrap();
+    assert_eq!(updated.avatar_data.as_deref(), Some(fake_avatar));
+
+    let saved_ui = save_system_ui_settings(
+        &conn,
+        &updated,
+        SystemUiSettings {
+            login_picker_enabled: true,
+            show_avatars_in_login: true,
+            institution_name: "Hospital Provincial Demo".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(saved_ui.institution_name, "Hospital Provincial Demo");
+    assert_eq!(
+        get_system_ui_settings(&conn).unwrap().institution_name,
+        "Hospital Provincial Demo"
+    );
+
+    let win_cfg = WindowStateConfig {
+        width: 1440,
+        height: 900,
+        x: Some(40),
+        y: Some(25),
+        maximized: false,
+    };
+    save_window_state(&conn, &win_cfg).unwrap();
+    let loaded_win = get_window_state(&conn).unwrap().unwrap();
+    assert_eq!(loaded_win.width, 1440);
+    assert!(!loaded_win.maximized);
 }

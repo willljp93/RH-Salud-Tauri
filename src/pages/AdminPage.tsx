@@ -1,10 +1,14 @@
 import { useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { DataTable, type DataColumnDef, type DataTableColumnMeta } from '../components/DataTable/DataTable';
+import { AvatarCropModal } from '../components/AvatarCropModal';
+import { ExcelImportWizardModal } from '../components/ExcelImportWizardModal';
 import {
+  Avatar,
+  Badge,
   Button,
   Card,
-  Checkbox,
+  Combobox,
   Dialog,
   DialogActions,
   DialogBody,
@@ -29,9 +33,10 @@ import {
   ArrowUploadRegular,
   BoardRegular,
   BookOpenRegular,
+  CameraRegular,
   DatabaseRegular,
   DeleteRegular,
-  DocumentTableRegular,
+  EditRegular,
   KeyResetRegular,
   LockClosedRegular,
   MoneyRegular,
@@ -43,11 +48,13 @@ import {
 import { dataAdapter, IS_TAURI_RUNTIME } from '../api/adapter';
 import {
   qk,
+  useApprovedOverviewQuery,
   useAuthAuditQuery,
   useBackupsQuery,
   useCatalogsQuery,
   useMonthsQuery,
   useSalaryScalesQuery,
+  useSaveApprovedPositionMutation,
   useSaveCatalogMutation,
   useSaveScaleMutation,
   useSaveSchemaMutation,
@@ -57,16 +64,21 @@ import {
 } from '../api/hooks';
 import type {
   AdminUserSaveInput,
+  ApprovedPosition,
   CatalogItem,
   ExportScope,
   FieldType,
-  ImportSheetPreview,
   SalaryScale,
   SchemaColumn,
   UserAccount,
 } from '../api/types';
 import { useAppStore } from '../store/useAppStore';
-import { formatCubanCents, formatDateTimeLocale, parseCubanMoneyToCents } from '../utils/format';
+import {
+  formatCubanCents,
+  formatDateTimeLocale,
+  formatIntegerLocale,
+  parseCubanMoneyToCents,
+} from '../utils/format';
 
 const useStyles = makeStyles({
   page: {
@@ -149,14 +161,22 @@ const useStyles = makeStyles({
 });
 
 const SECTIONS = [
-  { key: 'catalogos', group: 'Datos', label: 'Catálogos', desc: 'Estamentos, categorías, vínculos y cargos compartidos entre todos los meses.', icon: <BookOpenRegular fontSize={18} /> },
+  { key: 'catalogos', group: 'Datos', label: 'Catálogos', desc: 'Áreas, plazas aprobadas por vigencia anual, categorías, grupos, vínculos y cargos.', icon: <BookOpenRegular fontSize={18} /> },
   { key: 'escalas', group: 'Datos', label: 'Escalas salariales', desc: 'Grupos romanos editables con vigencia opcional que recalculan meses abiertos sin tocar cerrados.', icon: <MoneyRegular fontSize={18} /> },
-  { key: 'esquema', group: 'Datos', label: 'Esquema fijo', desc: 'Columnas, tipos, orden, visibilidad, origen Excel y suma al total. Columnas base protegidas.', icon: <DocumentTableRegular fontSize={18} /> },
-  { key: 'usuarios', group: 'Aplicación', label: 'Usuarios y permisos', desc: 'Gestión de cuentas Administrador y Solo lectura, reseteo de clave y bitácora de accesos.', icon: <PeopleRegular fontSize={18} /> },
-  { key: 'excel', group: 'Aplicación', label: 'Importar / Exportar', desc: 'Importación real .xlsx con calamine y exportación .xlsx con rust_xlsxwriter desde SQLite.', icon: <DatabaseRegular fontSize={18} /> },
+  { key: 'esquema', group: 'Datos', label: 'Esquema fijo', desc: 'Columnas, tipos, orden, visibilidad, origen Excel y suma al total. Columnas base protegidas.', icon: <BoardRegular fontSize={18} /> },
+  { key: 'usuarios', group: 'Aplicación', label: 'Usuarios y permisos', desc: 'Cuentas Administrador y Solo lectura, avatares circulares, reseteo de clave y bitácora.', icon: <PeopleRegular fontSize={18} /> },
+  { key: 'excel', group: 'Aplicación', label: 'Importar / Exportar', desc: 'Asistente guiado .xlsx (5 pasos) y exportación .xlsx con subtotales, filtros y vacantes.', icon: <DatabaseRegular fontSize={18} /> },
   { key: 'dashboard-cfg', group: 'Aplicación', label: 'Editar dashboard', desc: 'Acceso rápido a la configuración de tarjetas KPI y gráficos ECharts.', icon: <BoardRegular fontSize={18} /> },
   { key: 'peligro', group: 'Aplicación', label: 'Zona peligrosa', desc: 'Operaciones destructivas con respaldo verificado previo obligatorio y confirmación textual.', icon: <WarningRegular fontSize={18} /> },
 ] as const;
+
+const CATALOG_LABELS: Record<CatalogItem['catalogKey'], string> = {
+  estamentos: 'Áreas',
+  categorias: 'Categorías',
+  grupos: 'Grupos',
+  vinculos: 'Vínculos',
+  cargos: 'Cargos',
+};
 
 const FIELD_TYPES: Array<{ value: FieldType; label: string }> = [
   { value: 'money', label: 'Dinero (CUP)' },
@@ -169,38 +189,6 @@ const FIELD_TYPES: Array<{ value: FieldType; label: string }> = [
   { value: 'decimal_percent', label: 'Decimal / Porcentaje' },
   { value: 'long_text', label: 'Texto largo' },
   { value: 'calculated', label: 'Calculado' },
-];
-
-const PREVIEW_INITIAL_SHEETS: ImportSheetPreview[] = [
-  {
-    sheetName: 'FEBRERO',
-    detectedPeriod: null,
-    estimatedWorkers: 134,
-    detectedSeparators: [
-      'Cuadros',
-      'Médicos',
-      'Estomatólogos',
-      'Enfermería Superior',
-      'Enfermeras Técnicas',
-      'Tecnólogos',
-      'Técnicos',
-      'Operarios',
-      'Servicios',
-      'Administrativos',
-      'Pluriempleo',
-      'Contrato Determinado',
-    ],
-    totalCalculatedCents: 63245000,
-    totalExcelCents: 63192000,
-    auditWarnings: 6,
-    sampleRows: [],
-    rowErrors: [],
-    selected: true,
-    yearOverride: '2025',
-    monthOverride: '02',
-    replaceExisting: true,
-    columnOverrides: {},
-  },
 ];
 
 export function AdminPage() {
@@ -223,10 +211,22 @@ export function AdminPage() {
   const saveSchema = useSaveSchemaMutation();
   const saveUser = useSaveUserMutation();
 
-  // --- Catálogos ---
-  const [catFilter, setCatFilter] = useState<CatalogItem['catalogKey']>('cargos');
+  // --- Catálogos y Plazas aprobadas ---
+  const [catFilter, setCatFilter] = useState<CatalogItem['catalogKey']>('estamentos');
   const [newCatLabel, setNewCatLabel] = useState('');
   const [catModal, setCatModal] = useState<CatalogItem | null>(null);
+  const [approvedYear, setApprovedYear] = useState<number>(() => {
+    const activeP = months.find((m) => m.monthId === activeMonthId)?.period;
+    const parsed = activeP ? Number.parseInt(activeP.slice(0, 4), 10) : NaN;
+    return Number.isFinite(parsed) ? parsed : new Date().getFullYear();
+  });
+  const [approvedMonthId, setApprovedMonthId] = useState<string>('');
+  const [approvedModal, setApprovedModal] = useState<ApprovedPosition | null>(null);
+
+  const resolvedApprovedMonthId =
+    approvedMonthId && months.some((m) => m.monthId === approvedMonthId) ? approvedMonthId : null;
+  const { data: approvedOverview } = useApprovedOverviewQuery(approvedYear, resolvedApprovedMonthId);
+  const saveApprovedPosition = useSaveApprovedPositionMutation(approvedYear);
 
   // --- Escalas ---
   const [scaleDrafts, setScaleDrafts] = useState<Record<string, string>>({});
@@ -238,6 +238,7 @@ export function AdminPage() {
 
   // --- Usuarios ---
   const [userModal, setUserModal] = useState<AdminUserSaveInput | null>(null);
+  const [avatarCropOpen, setAvatarCropOpen] = useState(false);
   const [issuedCredentials, setIssuedCredentials] = useState<{
     username: string;
     temporaryPassword?: string | null;
@@ -245,11 +246,7 @@ export function AdminPage() {
   } | null>(null);
 
   // --- Excel Import/Export ---
-  const [selectedExcelPath, setSelectedExcelPath] = useState<string | null>(null);
-  const [previewSheets, setPreviewSheets] = useState<ImportSheetPreview[]>(
-    IS_TAURI_RUNTIME ? [] : PREVIEW_INITIAL_SHEETS
-  );
-  const [excelBusy, setExcelBusy] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
 
   const [exportScopeKind, setExportScopeKind] = useState<'single' | 'range' | 'year' | 'template'>('single');
   const [exportMonthId, setExportMonthId] = useState<string>(activeMonthId || '');
@@ -405,8 +402,23 @@ export function AdminPage() {
 
   const userCols = useMemo<DataColumnDef<UserAccount>[]>(
     () => [
-      { id: 'username', accessorKey: 'username', header: 'Usuario', meta: { label: 'Usuario', defaultWidth: 150 } satisfies DataTableColumnMeta },
-      { id: 'displayName', accessorKey: 'displayName', header: 'Nombre visible', meta: { label: 'Nombre visible', defaultWidth: 215, isName: true } satisfies DataTableColumnMeta },
+      { id: 'username', accessorKey: 'username', header: 'Usuario', meta: { label: 'Usuario', defaultWidth: 145 } satisfies DataTableColumnMeta },
+      {
+        id: 'displayName',
+        accessorKey: 'displayName',
+        header: 'Nombre visible',
+        meta: { label: 'Nombre visible', defaultWidth: 225, isName: true } satisfies DataTableColumnMeta,
+        cell: ({ row }) => (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            <Avatar
+              size={24}
+              name={row.original.displayName || row.original.username}
+              image={row.original.avatarData ? { src: row.original.avatarData } : undefined}
+            />
+            <span>{row.original.displayName}</span>
+          </span>
+        ),
+      },
       { id: 'role', accessorKey: 'role', header: 'Rol', meta: { label: 'Rol', defaultWidth: 115, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() === 'admin' ? 'Administrador' : 'Solo lectura') },
       { id: 'canExport', accessorKey: 'canExport', header: 'Puede exportar', meta: { label: 'Exportar', defaultWidth: 115, align: 'center' } satisfies DataTableColumnMeta, cell: ({ row }) => (row.original.role === 'admin' || row.original.canExport ? 'Permitido' : 'Restringido') },
       { id: 'mustChangePassword', accessorKey: 'mustChangePassword', header: 'Clave temp.', meta: { label: 'Clave temp.', defaultWidth: 100, align: 'center' } satisfies DataTableColumnMeta, cell: ({ getValue }) => (getValue() ? 'Sí' : 'No') },
@@ -453,106 +465,6 @@ export function AdminPage() {
         title: 'Operación cancelada o bloqueada',
         body: err instanceof Error ? err.message : 'No se pudo completar la operación destructiva.',
       });
-    }
-  };
-
-  const handleSelectExcelFile = async () => {
-    try {
-      setExcelBusy(true);
-      const picked = await dataAdapter.pickAndPreviewExcel();
-      if (!picked) return;
-      setSelectedExcelPath(picked.filePath);
-      setPreviewSheets(picked.sheets);
-    } catch (err) {
-      pushBanner({
-        intent: 'error',
-        title: 'No se pudo leer el libro Excel',
-        body: err instanceof Error ? err.message : 'Error analizando hojas con calamine.',
-      });
-    } finally {
-      setExcelBusy(false);
-    }
-  };
-
-  const handleApplyExcelImport = async () => {
-    const chosen = previewSheets.filter((s) => s.selected);
-    if (chosen.length === 0) {
-      pushBanner({ intent: 'warning', title: 'Sin hojas seleccionadas', body: 'Marque al menos una hoja.' });
-      return;
-    }
-
-    if (!IS_TAURI_RUNTIME) {
-      try {
-        for (const s of chosen) {
-          await dataAdapter.applySimulatedExcelImport(
-            `${s.yearOverride}-${s.monthOverride}`,
-            `${s.sheetName} ${s.yearOverride}`,
-            s.estimatedWorkers
-          );
-        }
-        qc.invalidateQueries();
-        pushBanner({
-          intent: 'success',
-          title: 'Importación simulada aplicada (vista previa)',
-          body: `Se procesaron ${chosen.length} hoja(s) ficticias.`,
-        });
-      } catch (err) {
-        pushBanner({
-          intent: 'error',
-          title: 'Error en vista previa',
-          body: err instanceof Error ? err.message : 'Error aplicando vista previa.',
-        });
-      }
-      return;
-    }
-
-    if (!selectedExcelPath) {
-      pushBanner({ intent: 'warning', title: 'Archivo requerido', body: 'Seleccione primero un archivo .xlsx real.' });
-      return;
-    }
-
-    for (const s of chosen) {
-      const y = s.yearOverride.trim();
-      const m = s.monthOverride.trim().padStart(2, '0');
-      if (!/^\d{4}$/.test(y) || !/^(0[1-9]|1[0-2])$/.test(m)) {
-        pushBanner({
-          intent: 'error',
-          title: `Periodo incompleto en "${s.sheetName}"`,
-          body: 'Confirme Año (4 dígitos) y Mes (01–12) antes de importar.',
-        });
-        return;
-      }
-    }
-
-    try {
-      setExcelBusy(true);
-      const mappings = chosen.map((s) => ({
-        sheetName: s.sheetName,
-        targetPeriod: `${s.yearOverride.trim()}-${s.monthOverride.trim().padStart(2, '0')}`,
-        selected: true,
-        replaceExisting: s.replaceExisting,
-        columnOverrides: s.columnOverrides ?? {},
-      }));
-      const summaries = await dataAdapter.importExcel(selectedExcelPath, mappings);
-      qc.invalidateQueries();
-      const totalImported = summaries.reduce((acc, x) => acc + x.importedWorkers, 0);
-      const totalAudit = summaries.reduce((acc, x) => acc + x.auditItemsCreated, 0);
-      const allRowErrors = summaries.flatMap((x) => x.rowErrors);
-      pushBanner({
-        intent: allRowErrors.length > 0 ? 'warning' : 'success',
-        title: `Importación Excel completada (${summaries.length} hoja(s))`,
-        body: `${totalImported} trabajador(es) guardados en SQLite, ${totalAudit} hallazgos en auditoría${
-          allRowErrors.length > 0 ? `, ${allRowErrors.length} filas observadas` : ''
-        }.`,
-      });
-    } catch (err) {
-      pushBanner({
-        intent: 'error',
-        title: 'Importación abortada',
-        body: err instanceof Error ? err.message : 'Error importando el libro Excel.',
-      });
-    } finally {
-      setExcelBusy(false);
     }
   };
 
@@ -649,7 +561,7 @@ export function AdminPage() {
 
       {/* --- CATÁLOGOS --- */}
       {adminSection === 'catalogos' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', flex: 1, minHeight: '340px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, minHeight: '340px' }}>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
             {(['estamentos', 'categorias', 'grupos', 'vinculos', 'cargos'] as const).map((k) => (
               <Button
@@ -658,7 +570,7 @@ export function AdminPage() {
                 appearance={catFilter === k ? 'primary' : 'outline'}
                 onClick={() => setCatFilter(k)}
               >
-                {k.charAt(0).toUpperCase() + k.slice(1)}
+                {CATALOG_LABELS[k]}
               </Button>
             ))}
             <div style={{ marginLeft: 'auto', display: 'flex', gap: '6px' }}>
@@ -666,7 +578,7 @@ export function AdminPage() {
                 size="small"
                 value={newCatLabel}
                 onChange={(_, d) => setNewCatLabel(d.value)}
-                placeholder="Nueva opción…"
+                placeholder={catFilter === 'estamentos' ? 'Nueva Área…' : 'Nueva opción…'}
               />
               <Button
                 size="small"
@@ -717,6 +629,208 @@ export function AdminPage() {
               }
             }}
           />
+
+          {catFilter === 'estamentos' && (
+            <Card style={{ padding: '14px', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <div>
+                  <Text size={400} weight="semibold" style={{ display: 'block' }}>
+                    Plazas aprobadas por Área y Cargo (vigencia {approvedYear})
+                  </Text>
+                  <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                    Defina la plantilla institucional autorizada por Área/Cargo y compárela contra cubiertas, vacantes y faltantes.
+                  </Text>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Input
+                    size="small"
+                    type="number"
+                    className="mono-num"
+                    value={String(approvedYear)}
+                    onChange={(_, d) => {
+                      const y = Number.parseInt(d.value, 10);
+                      if (Number.isFinite(y) && y >= 2000 && y <= 2100) setApprovedYear(y);
+                    }}
+                    style={{ width: '88px' }}
+                    aria-label="Año de vigencia"
+                  />
+                  <Dropdown
+                    size="small"
+                    value={
+                      resolvedApprovedMonthId
+                        ? months.find((m) => m.monthId === resolvedApprovedMonthId)?.label ?? 'Mes'
+                        : 'Último mes del año'
+                    }
+                    selectedOptions={[resolvedApprovedMonthId || '__auto']}
+                    onOptionSelect={(_, d) =>
+                      setApprovedMonthId(d.optionValue === '__auto' ? '' : String(d.optionValue ?? ''))
+                    }
+                    style={{ minWidth: '175px' }}
+                  >
+                    <Option value="__auto">Último mes del año</Option>
+                    {months
+                      .filter((m) => m.period.startsWith(`${approvedYear}-`))
+                      .map((m) => (
+                        <Option key={m.monthId} value={m.monthId} text={`${m.label} (${m.period})`}>
+                          {m.label} ({m.period})
+                        </Option>
+                      ))}
+                  </Dropdown>
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    icon={<AddRegular />}
+                    onClick={() =>
+                      setApprovedModal({
+                        id: '',
+                        year: approvedYear,
+                        areaLabel:
+                          catalogs.find((c) => c.catalogKey === 'estamentos' && c.active)?.label ??
+                          'Médicos',
+                        cargoLabel: '',
+                        approvedCount: 1,
+                        note: '',
+                        updatedAt: '',
+                      })
+                    }
+                  >
+                    Nueva cuota
+                  </Button>
+                </div>
+              </div>
+
+              {approvedOverview && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+                  <Card style={{ padding: '8px 12px' }}>
+                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>Total aprobadas</Text>
+                    <Text size={500} weight="semibold" className="tabular-nums">
+                      {formatIntegerLocale(approvedOverview.totalApproved)}
+                    </Text>
+                  </Card>
+                  <Card style={{ padding: '8px 12px' }}>
+                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>Cubiertas</Text>
+                    <Text size={500} weight="semibold" className="tabular-nums">
+                      {formatIntegerLocale(approvedOverview.totalOccupied)}
+                    </Text>
+                  </Card>
+                  <Card style={{ padding: '8px 12px' }}>
+                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>Vacantes en plantilla</Text>
+                    <Text size={500} weight="semibold" className="tabular-nums">
+                      {formatIntegerLocale(approvedOverview.totalVacantRegistered)}
+                    </Text>
+                  </Card>
+                  <Card style={{ padding: '8px 12px' }}>
+                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>Faltantes / Exceso</Text>
+                    <Text
+                      size={500}
+                      weight="semibold"
+                      className="tabular-nums"
+                      style={{
+                        color:
+                          approvedOverview.totalMissing > 0
+                            ? tokens.colorPaletteRedForeground1
+                            : approvedOverview.totalMissing < 0
+                              ? tokens.colorPaletteBlueForeground2
+                              : tokens.colorPaletteGreenForeground1,
+                      }}
+                    >
+                      {approvedOverview.totalMissing > 0
+                        ? `Faltan ${approvedOverview.totalMissing}`
+                        : approvedOverview.totalMissing < 0
+                          ? `Exceso ${Math.abs(approvedOverview.totalMissing)}`
+                          : 'Cuadrado (0)'}
+                    </Text>
+                  </Card>
+                </div>
+              )}
+
+              <div style={{ maxHeight: '280px', overflowY: 'auto', border: `1px solid ${tokens.colorNeutralStroke2}`, borderRadius: '6px' }}>
+                {(approvedOverview?.rows ?? []).length === 0 ? (
+                  <div style={{ padding: '14px', textAlign: 'center' }}>
+                    <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                      No hay cuotas aprobadas ni registros para {approvedYear}.
+                    </Text>
+                  </div>
+                ) : (
+                  (approvedOverview?.rows ?? []).map((r) => (
+                    <div
+                      key={`${r.areaLabel}::${r.cargoLabel}::${r.id ?? 'unmapped'}`}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1.2fr 1.4fr 80px 80px 80px 100px 90px',
+                        gap: '8px',
+                        alignItems: 'center',
+                        padding: '6px 10px',
+                        borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ fontWeight: 500 }}>{r.areaLabel}</span>
+                      <span>{r.cargoLabel || '(Toda el Área)'}</span>
+                      <span className="mono-num" style={{ textAlign: 'right' }}>{r.approvedCount}</span>
+                      <span className="mono-num" style={{ textAlign: 'right' }}>{r.occupiedCount}</span>
+                      <span className="mono-num" style={{ textAlign: 'right' }}>{r.vacantCount}</span>
+                      <span style={{ textAlign: 'right' }}>
+                        <Badge
+                          size="small"
+                          color={
+                            r.missingCount > 0 ? 'danger' : r.missingCount < 0 ? 'informative' : 'success'
+                          }
+                        >
+                          {r.missingCount > 0
+                            ? `-${r.missingCount} falta`
+                            : r.missingCount < 0
+                              ? `+${Math.abs(r.missingCount)} exc.`
+                              : 'OK'}
+                        </Badge>
+                      </span>
+                      <span style={{ display: 'flex', justifyContent: 'flex-end', gap: '4px' }}>
+                        <Button
+                          size="small"
+                          appearance="subtle"
+                          icon={<EditRegular />}
+                          aria-label="Editar cuota"
+                          onClick={() =>
+                            setApprovedModal({
+                              id: r.id ?? '',
+                              year: approvedYear,
+                              areaLabel: r.areaLabel,
+                              cargoLabel: r.cargoLabel,
+                              approvedCount: r.approvedCount,
+                              note: r.note === 'Sin cuota aprobada definida' ? '' : r.note,
+                              updatedAt: '',
+                            })
+                          }
+                        />
+                        {r.id && (
+                          <Button
+                            size="small"
+                            appearance="subtle"
+                            icon={<DeleteRegular style={{ color: tokens.colorPaletteRedForeground1 }} />}
+                            aria-label="Eliminar cuota"
+                            onClick={async () => {
+                              if (!r.id) return;
+                              try {
+                                await dataAdapter.deleteApprovedPosition(r.id, approvedYear);
+                                qc.invalidateQueries({ queryKey: qk.approvedPositions(approvedYear) });
+                                qc.invalidateQueries({ queryKey: ['approved-overview', approvedYear] });
+                              } catch (err) {
+                                pushBanner({
+                                  intent: 'error',
+                                  title: 'No se pudo eliminar cuota',
+                                  body: err instanceof Error ? err.message : 'Error eliminando cuota.',
+                                });
+                              }
+                            }}
+                          />
+                        )}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </Card>
+          )}
         </div>
       )}
 
@@ -851,6 +965,7 @@ export function AdminPage() {
                 canExport: u.canExport,
                 active: u.active,
                 initialPassword: '',
+                avatarData: u.avatarData ?? null,
               })
             }
             onDeleteRow={async (u) => {
@@ -919,171 +1034,29 @@ export function AdminPage() {
               <ArrowUploadRegular fontSize={22} style={{ color: tokens.colorBrandForeground1 }} />
               <div>
                 <Text size={400} weight="semibold" style={{ display: 'block' }}>
-                  Importar libro Excel (.xlsx)
+                  Importar desde Excel (.xlsx) — Asistente guiado
                 </Text>
                 <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                  Motor nativo calamine · detecta separadores de estamento y audita contra columna Z
+                  Flujo en 5 pasos: análisis de columnas/separadores, diferencias contra SQLite, elección independiente (Mes, Catálogos, Escalas o Esquema), estrategia fusionar/reemplazar y vista previa por Área.
                 </Text>
               </div>
             </div>
 
-            {IS_TAURI_RUNTIME && (
-              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <Button
-                  appearance="outline"
-                  icon={<DocumentTableRegular />}
-                  disabled={excelBusy}
-                  onClick={handleSelectExcelFile}
-                >
-                  Seleccionar archivo Excel (.xlsx)
-                </Button>
-                {selectedExcelPath && (
-                  <Text size={200} className="mono-num" style={{ color: tokens.colorNeutralForeground2 }}>
-                    {selectedExcelPath}
-                  </Text>
-                )}
-              </div>
-            )}
+            <MessageBar intent="info" layout="multiline">
+              <MessageBarBody>
+                Detecta filas separadoras sin convertirlas en trabajadores, asigna Áreas reales a bloques heredados «CUADROS», acepta vacantes con CI vacío y crea un respaldo SQLite SHA-256 previo antes de escribir.
+              </MessageBarBody>
+            </MessageBar>
 
-            {previewSheets.length === 0 ? (
-              <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                Seleccione un archivo .xlsx para inspeccionar sus hojas reales, separadores y errores antes de importar.
-              </Text>
-            ) : (
-              previewSheets.map((sh, i) => (
-                <div
-                  key={sh.sheetName}
-                  style={{
-                    border: `1px solid ${tokens.colorNeutralStroke2}`,
-                    borderRadius: '6px',
-                    padding: '10px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Checkbox
-                      checked={sh.selected}
-                      label={`Hoja "${sh.sheetName}" · ${sh.estimatedWorkers} registros detectados`}
-                      onChange={(_, d) =>
-                        setPreviewSheets((prev) =>
-                          prev.map((x, idx) => (idx === i ? { ...x, selected: Boolean(d.checked) } : x))
-                        )
-                      }
-                    />
-                    <Text size={100} style={{ color: tokens.colorPaletteMarigoldForeground1 }}>
-                      {sh.auditWarnings} avisos auditoría
-                    </Text>
-                  </div>
-
-                  {!sh.detectedPeriod && (
-                    <MessageBar intent="warning">
-                      <MessageBarBody>
-                        Esta hoja no indica año/mes completo en su nombre: confirme Año y Mes antes de importar.
-                      </MessageBarBody>
-                    </MessageBar>
-                  )}
-
-                  <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                    Separadores detectados (no creados como trabajadores):{' '}
-                    {sh.detectedSeparators.length > 0 ? sh.detectedSeparators.join(', ') : 'Ninguno'}
-                  </Text>
-
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                    <Field label="Año" style={{ width: '88px' }}>
-                      <Input
-                        size="small"
-                        className="mono-num"
-                        value={sh.yearOverride}
-                        onChange={(_, d) =>
-                          setPreviewSheets((prev) =>
-                            prev.map((x, idx) => (idx === i ? { ...x, yearOverride: d.value } : x))
-                          )
-                        }
-                      />
-                    </Field>
-                    <Field label="Mes (01–12)" style={{ width: '88px' }}>
-                      <Input
-                        size="small"
-                        className="mono-num"
-                        value={sh.monthOverride}
-                        onChange={(_, d) =>
-                          setPreviewSheets((prev) =>
-                            prev.map((x, idx) => (idx === i ? { ...x, monthOverride: d.value } : x))
-                          )
-                        }
-                      />
-                    </Field>
-                    <Checkbox
-                      checked={sh.replaceExisting}
-                      label="Reemplazar mes tras respaldo"
-                      onChange={(_, d) =>
-                        setPreviewSheets((prev) =>
-                          prev.map((x, idx) =>
-                            idx === i ? { ...x, replaceExisting: Boolean(d.checked) } : x
-                          )
-                        )
-                      }
-                    />
-                  </div>
-
-                  {IS_TAURI_RUNTIME && (
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                      {(['nombre', 'ci', 'cargo', 'sal_escala', 'total_calculado'] as const).map((key) => (
-                        <Field key={key} label={`Col. ${key}`} style={{ width: '92px' }}>
-                          <Input
-                            size="small"
-                            className="mono-num"
-                            placeholder="Auto"
-                            value={sh.columnOverrides?.[key] ?? ''}
-                            onChange={(_, d) =>
-                              setPreviewSheets((prev) =>
-                                prev.map((x, idx) =>
-                                  idx === i
-                                    ? {
-                                        ...x,
-                                        columnOverrides: {
-                                          ...(x.columnOverrides ?? {}),
-                                          [key]: d.value.trim().toUpperCase(),
-                                        },
-                                      }
-                                    : x
-                                )
-                              )
-                            }
-                          />
-                        </Field>
-                      ))}
-                    </div>
-                  )}
-
-                  <Text size={200} className="mono-num">
-                    Total calculado: {formatCubanCents(sh.totalCalculatedCents, true)} · Columna Z:{' '}
-                    {formatCubanCents(sh.totalExcelCents, true)}
-                  </Text>
-
-                  {sh.rowErrors.length > 0 && (
-                    <MessageBar intent="error" layout="multiline">
-                      <MessageBarBody>
-                        {sh.rowErrors.slice(0, 5).map((e, idx) => (
-                          <div key={idx}>{e}</div>
-                        ))}
-                      </MessageBarBody>
-                    </MessageBar>
-                  )}
-                </div>
-              ))
-            )}
-
-            <Button
-              appearance="primary"
-              icon={<ArrowUploadRegular />}
-              disabled={excelBusy || previewSheets.filter((s) => s.selected).length === 0}
-              onClick={handleApplyExcelImport}
-            >
-              {excelBusy ? 'Procesando…' : 'Aplicar importación con respaldo'}
-            </Button>
+            <div>
+              <Button
+                appearance="primary"
+                icon={<ArrowUploadRegular />}
+                onClick={() => setWizardOpen(true)}
+              >
+                Abrir Asistente de Importación Excel
+              </Button>
+            </div>
           </Card>
 
           <Card className={styles.bigCard}>
@@ -1603,6 +1576,32 @@ export function AdminPage() {
             <DialogBody>
               <DialogTitle>{userModal.id ? 'Editar usuario' : 'Nuevo usuario'}</DialogTitle>
               <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <Avatar
+                    size={56}
+                    name={userModal.displayName || userModal.username || 'Usuario'}
+                    image={userModal.avatarData ? { src: userModal.avatarData } : undefined}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <Button
+                      size="small"
+                      appearance="outline"
+                      icon={<CameraRegular />}
+                      onClick={() => setAvatarCropOpen(true)}
+                    >
+                      Cambiar foto circular…
+                    </Button>
+                    {userModal.avatarData && (
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        onClick={() => setUserModal({ ...userModal, avatarData: null })}
+                      >
+                        Quitar foto
+                      </Button>
+                    )}
+                  </div>
+                </div>
                 <Field label="Usuario">
                   <Input
                     value={userModal.username}
@@ -1751,6 +1750,117 @@ export function AdminPage() {
           </DialogBody>
         </DialogSurface>
       </Dialog>
+
+      {/* Modal cuotas aprobadas por Área y Cargo */}
+      <Dialog open={Boolean(approvedModal)} onOpenChange={(_, d) => !d.open && setApprovedModal(null)}>
+        <DialogSurface style={{ maxWidth: '460px' }}>
+          {approvedModal && (
+            <DialogBody>
+              <DialogTitle>Cuota de plazas aprobadas ({approvedModal.year})</DialogTitle>
+              <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <Field label="Área *">
+                  <Dropdown
+                    value={approvedModal.areaLabel}
+                    selectedOptions={[approvedModal.areaLabel]}
+                    onOptionSelect={(_, d) =>
+                      d.optionValue && setApprovedModal({ ...approvedModal, areaLabel: d.optionValue })
+                    }
+                  >
+                    {catalogs
+                      .filter((c) => c.catalogKey === 'estamentos' && c.active)
+                      .map((a) => (
+                        <Option key={a.id} value={a.label}>
+                          {a.label}
+                        </Option>
+                      ))}
+                  </Dropdown>
+                </Field>
+                <Field label="Cargo (vacío = cuota general del Área)">
+                  <Combobox
+                    freeform
+                    value={approvedModal.cargoLabel}
+                    onOptionSelect={(_, d) =>
+                      setApprovedModal({ ...approvedModal, cargoLabel: d.optionValue ?? '' })
+                    }
+                    onInput={(e) =>
+                      setApprovedModal({
+                        ...approvedModal,
+                        cargoLabel: (e.target as HTMLInputElement).value,
+                      })
+                    }
+                    placeholder="Ej. Médico Especialista o vacío"
+                  >
+                    {catalogs
+                      .filter((c) => c.catalogKey === 'cargos' && c.active)
+                      .map((c) => (
+                        <Option key={c.id} value={c.label}>
+                          {c.label}
+                        </Option>
+                      ))}
+                  </Combobox>
+                </Field>
+                <Field label="Plazas aprobadas">
+                  <Input
+                    type="number"
+                    className="mono-num"
+                    value={String(approvedModal.approvedCount)}
+                    onChange={(_, d) =>
+                      setApprovedModal({
+                        ...approvedModal,
+                        approvedCount: Math.max(0, Number.parseInt(d.value, 10) || 0),
+                      })
+                    }
+                  />
+                </Field>
+                <Field label="Nota">
+                  <Input
+                    value={approvedModal.note}
+                    onChange={(_, d) => setApprovedModal({ ...approvedModal, note: d.value })}
+                  />
+                </Field>
+              </DialogContent>
+              <DialogActions>
+                <Button appearance="secondary" onClick={() => setApprovedModal(null)}>
+                  Cancelar
+                </Button>
+                <Button
+                  appearance="primary"
+                  disabled={!approvedModal.areaLabel.trim()}
+                  onClick={async () => {
+                    try {
+                      await saveApprovedPosition.mutateAsync(approvedModal);
+                      setApprovedModal(null);
+                    } catch (err) {
+                      pushBanner({
+                        intent: 'error',
+                        title: 'Error guardando cuota',
+                        body: err instanceof Error ? err.message : 'No se pudo guardar la cuota.',
+                      });
+                    }
+                  }}
+                >
+                  Guardar cuota
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          )}
+        </DialogSurface>
+      </Dialog>
+
+      <AvatarCropModal
+        open={avatarCropOpen}
+        initialAvatar={userModal?.avatarData ?? null}
+        displayName={userModal?.displayName || userModal?.username || 'Usuario'}
+        onClose={() => setAvatarCropOpen(false)}
+        onConfirm={(dataUrl) => {
+          if (userModal) setUserModal({ ...userModal, avatarData: dataUrl });
+        }}
+      />
+
+      <ExcelImportWizardModal
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+      />
     </div>
   );
 }

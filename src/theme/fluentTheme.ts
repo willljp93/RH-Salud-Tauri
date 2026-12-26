@@ -205,6 +205,18 @@ export function buildFluentTheme(mode: 'light' | 'dark', accent: AccentPreset): 
   };
 }
 
+export function resolveAccentSwatch(accent: AccentPreset): string {
+  return ACCENT_LABELS[accent]?.swatch ?? '#0e7490';
+}
+
+export function resolveAccentRgb(accent: AccentPreset): string {
+  const hex = resolveAccentSwatch(accent).replace('#', '');
+  const r = Number.parseInt(hex.slice(0, 2), 16) || 14;
+  const g = Number.parseInt(hex.slice(2, 4), 16) || 116;
+  const b = Number.parseInt(hex.slice(4, 6), 16) || 144;
+  return `${r}, ${g}, ${b}`;
+}
+
 export function resolveEffectiveMode(mode: ThemeMode, prefersDark?: boolean): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') return mode;
   if (typeof prefersDark === 'boolean') return prefersDark ? 'dark' : 'light';

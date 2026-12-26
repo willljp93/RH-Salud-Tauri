@@ -9,10 +9,11 @@ use crate::ci::{normalize_grupo, validate_period, Ci11};
 use crate::db::create_verified_backup;
 use crate::error::{RhError, RhResult};
 use crate::models::{
-    BackupInfo, CatalogItem, ComparisonEstamentoRow, ComparisonMovement, ComparisonReport,
-    DashboardChartData, DashboardChartPoint, DashboardFilter, DashboardKpiValue,
-    DashboardSummaryResponse, DashboardWidget, FieldType, GroupSummary, MonthRecord, Role,
-    SalaryScale, SchemaColumn, UserAccount, WorkerPageResult, WorkerQuery, WorkerRecord,
+    ApprovedPosition, ApprovedPositionSummaryRow, ApprovedPositionsOverview, BackupInfo,
+    CatalogItem, ComparisonEstamentoRow, ComparisonMovement, ComparisonReport, DashboardChartData,
+    DashboardChartPoint, DashboardFilter, DashboardKpiValue, DashboardSummaryResponse,
+    DashboardWidget, FieldType, GroupSummary, MonthRecord, Role, SalaryScale, SchemaColumn,
+    UserAccount, WindowStateConfig, WorkerPageResult, WorkerQuery, WorkerRecord,
 };
 use crate::money::MoneyCents;
 
@@ -151,55 +152,88 @@ pub fn copy_month(
     )
     .map_err(|e| RhError::Conflict(format!("No se pudo copiar hacia {target_period}: {e}")))?;
 
+    struct CopiedWorkerRow {
+        row_order: i64,
+        id_tarjeta: Option<i64>,
+        estamento: String,
+        nombre: String,
+        categoria: String,
+        grupo: String,
+        ci: String,
+        plaza: String,
+        cargo: String,
+        vinculo: String,
+        plaza_ocupada: i64,
+        en_mision: i64,
+        es_cuadro: i64,
+        certificado_medico: i64,
+        licencia_maternidad: i64,
+        fields_json: String,
+        calculated_total_cents: i64,
+    }
+
     let mut stmt = tx.prepare(
-        "SELECT row_order, estamento, nombre, categoria, grupo, ci, plaza, cargo, vinculo,
-                plaza_ocupada, en_mision, fields_json, calculated_total_cents
+        "SELECT row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci, plaza, cargo,
+                vinculo, plaza_ocupada, en_mision, es_cuadro, certificado_medico,
+                licencia_maternidad, fields_json, calculated_total_cents
          FROM workers WHERE month_id = ?1 ORDER BY row_order ASC",
     )?;
     let rows = stmt
         .query_map(params![source_month_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, i64>(12)?,
-            ))
+            Ok(CopiedWorkerRow {
+                row_order: r.get(0)?,
+                id_tarjeta: r.get(1)?,
+                estamento: r.get(2)?,
+                nombre: r.get(3)?,
+                categoria: r.get(4)?,
+                grupo: r.get(5)?,
+                ci: r.get(6)?,
+                plaza: r.get(7)?,
+                cargo: r.get(8)?,
+                vinculo: r.get(9)?,
+                plaza_ocupada: r.get(10)?,
+                en_mision: r.get(11)?,
+                es_cuadro: r.get(12)?,
+                certificado_medico: r.get(13)?,
+                licencia_maternidad: r.get(14)?,
+                fields_json: r.get(15)?,
+                calculated_total_cents: r.get(16)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    for (ord, est, nom, cat, grp, ci, plaza, crg, vin, occ, mis, fjson, calc) in rows {
+    for w in rows {
         tx.execute(
             "INSERT INTO workers (
-                id, month_id, row_order, estamento, nombre, categoria, grupo, ci, plaza, cargo,
-                vinculo, plaza_ocupada, en_mision, excel_total_cents, fields_json,
+                id, month_id, row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci,
+                plaza, cargo, vinculo, plaza_ocupada, en_mision, es_cuadro,
+                certificado_medico, licencia_maternidad, excel_total_cents, fields_json,
                 calculated_total_cents, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, ?16)",
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                NULL, ?18, ?19, ?20
+            )",
             params![
                 Uuid::new_v4().to_string(),
                 new_month_id,
-                ord,
-                est,
-                nom,
-                cat,
-                grp,
-                ci,
-                plaza,
-                crg,
-                vin,
-                occ,
-                mis,
-                fjson,
-                calc,
+                w.row_order,
+                w.id_tarjeta,
+                w.estamento,
+                w.nombre,
+                w.categoria,
+                w.grupo,
+                w.ci,
+                w.plaza,
+                w.cargo,
+                w.vinculo,
+                w.plaza_ocupada,
+                w.en_mision,
+                w.es_cuadro,
+                w.certificado_medico,
+                w.licencia_maternidad,
+                w.fields_json,
+                w.calculated_total_cents,
                 now
             ],
         )?;
@@ -814,10 +848,11 @@ pub fn apply_salary_scales_to_open_months(
     Ok(updated)
 }
 
-fn load_month_workers(conn: &Connection, month_id: &str) -> RhResult<Vec<WorkerRecord>> {
+pub fn load_month_workers(conn: &Connection, month_id: &str) -> RhResult<Vec<WorkerRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, month_id, row_order, estamento, nombre, categoria, grupo, ci, plaza, cargo,
-                vinculo, plaza_ocupada, en_mision, excel_total_cents, fields_json,
+        "SELECT id, month_id, row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci,
+                plaza, cargo, vinculo, plaza_ocupada, en_mision, es_cuadro,
+                certificado_medico, licencia_maternidad, excel_total_cents, fields_json,
                 calculated_total_cents, updated_at
          FROM workers
          WHERE month_id = ?1
@@ -825,27 +860,31 @@ fn load_month_workers(conn: &Connection, month_id: &str) -> RhResult<Vec<WorkerR
     )?;
     let rows = stmt
         .query_map(params![month_id], |r| {
-            let fjson: String = r.get(14)?;
+            let fjson: String = r.get(18)?;
             let fields: BTreeMap<String, serde_json::Value> =
                 serde_json::from_str(&fjson).unwrap_or_default();
             Ok(WorkerRecord {
                 id: r.get(0)?,
                 month_id: r.get(1)?,
                 row_order: r.get(2)?,
-                estamento: r.get(3)?,
-                nombre: r.get(4)?,
-                categoria: r.get(5)?,
-                grupo: r.get(6)?,
-                ci: r.get(7)?,
-                plaza: r.get(8)?,
-                cargo: r.get(9)?,
-                vinculo: r.get(10)?,
-                plaza_ocupada: r.get::<_, i64>(11)? != 0,
-                en_mision: r.get::<_, i64>(12)? != 0,
-                excel_total_cents: r.get::<_, Option<i64>>(13)?.map(MoneyCents),
+                id_tarjeta: r.get(3)?,
+                estamento: r.get(4)?,
+                nombre: r.get(5)?,
+                categoria: r.get(6)?,
+                grupo: r.get(7)?,
+                ci: r.get(8)?,
+                plaza: r.get(9)?,
+                cargo: r.get(10)?,
+                vinculo: r.get(11)?,
+                plaza_ocupada: r.get::<_, i64>(12)? != 0,
+                en_mision: r.get::<_, i64>(13)? != 0,
+                es_cuadro: r.get::<_, i64>(14)? != 0,
+                certificado_medico: r.get::<_, i64>(15)? != 0,
+                licencia_maternidad: r.get::<_, i64>(16)? != 0,
+                excel_total_cents: r.get::<_, Option<i64>>(17)?.map(MoneyCents),
                 fields,
-                calculated_total_cents: MoneyCents(r.get(15)?),
-                updated_at: r.get(16)?,
+                calculated_total_cents: MoneyCents(r.get(19)?),
+                updated_at: r.get(20)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -860,6 +899,8 @@ struct ActiveFilters<'a> {
     cargos: &'a [String],
     plazas: &'a [String],
     plaza_ocupada: Option<bool>,
+    include_vacantes: bool,
+    solo_cuadros: bool,
 }
 
 fn worker_matches_filters(w: &WorkerRecord, f: &ActiveFilters<'_>) -> bool {
@@ -867,6 +908,11 @@ fn worker_matches_filters(w: &WorkerRecord, f: &ActiveFilters<'_>) -> bool {
         if w.plaza_ocupada != occ {
             return false;
         }
+    } else if !f.include_vacantes && !w.plaza_ocupada {
+        return false;
+    }
+    if f.solo_cuadros && !w.es_cuadro {
+        return false;
     }
     if !f.estamentos.is_empty() && !f.estamentos.contains(&w.estamento) {
         return false;
@@ -884,9 +930,21 @@ fn worker_matches_filters(w: &WorkerRecord, f: &ActiveFilters<'_>) -> bool {
         return false;
     }
     if !f.search_q.is_empty() {
+        let card_txt = w
+            .id_tarjeta
+            .map(|c| c.to_string())
+            .unwrap_or_default();
         let base_match = format!(
-            "{} {} {} {} {} {} {} {}",
-            w.nombre, w.ci, w.plaza, w.cargo, w.estamento, w.grupo, w.vinculo, w.categoria
+            "{} {} {} {} {} {} {} {} {}",
+            card_txt,
+            w.nombre,
+            w.ci,
+            w.plaza,
+            w.cargo,
+            w.estamento,
+            w.grupo,
+            w.vinculo,
+            w.categoria
         )
         .to_lowercase()
         .contains(f.search_q);
@@ -921,6 +979,13 @@ fn compute_group_summaries(workers: &[WorkerRecord], group_by: &str) -> Vec<Grou
             "cargo" => w.cargo.as_str(),
             "vinculo" => w.vinculo.as_str(),
             "plaza" => w.plaza.as_str(),
+            "estamento_con_cuadros" => {
+                if w.es_cuadro {
+                    "Cuadros"
+                } else {
+                    w.estamento.as_str()
+                }
+            }
             _ => w.estamento.as_str(),
         };
         let key = if raw_key.trim().is_empty() {
@@ -936,6 +1001,7 @@ fn compute_group_summaries(workers: &[WorkerRecord], group_by: &str) -> Vec<Grou
             vacant_count: 0,
             mision_count: 0,
             pluriempleo_count: 0,
+            cuadro_count: 0,
             total_cents: MoneyCents::ZERO,
         });
         entry.count += 1;
@@ -949,6 +1015,9 @@ fn compute_group_summaries(workers: &[WorkerRecord], group_by: &str) -> Vec<Grou
         }
         if w.vinculo == "Pluriempleo" {
             entry.pluriempleo_count += 1;
+        }
+        if w.es_cuadro {
+            entry.cuadro_count += 1;
         }
         entry.total_cents = entry.total_cents + w.calculated_total_cents;
     }
@@ -983,6 +1052,8 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
         cargos: &crg_filter,
         plazas: &plz_filter,
         plaza_ocupada: query.plaza_ocupada,
+        include_vacantes: query.include_vacantes.unwrap_or(true),
+        solo_cuadros: query.solo_cuadros.unwrap_or(false),
     };
 
     let filtered: Vec<WorkerRecord> = all
@@ -1020,14 +1091,18 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
 fn is_base_schema_key(key: &str) -> bool {
     matches!(
         key,
-        "nombre"
+        "id_tarjeta"
+            | "nombre"
             | "categoria"
             | "grupo"
             | "ci"
             | "cargo"
             | "estamento"
+            | "es_cuadro"
             | "vinculo"
             | "plaza"
+            | "certificado_medico"
+            | "licencia_maternidad"
             | "total_calculado"
     )
 }
@@ -1200,6 +1275,9 @@ pub fn save_worker(
     }
 
     worker.nombre = worker.nombre.trim().to_string();
+    if !worker.plaza_ocupada && worker.nombre.is_empty() {
+        worker.nombre = "Vacante".to_string();
+    }
     worker.categoria = worker.categoria.trim().to_string();
     let (grupo_norm, _) = normalize_grupo(&worker.grupo);
     worker.grupo = grupo_norm;
@@ -1229,12 +1307,17 @@ pub fn save_worker(
         || worker.estamento.is_empty()
         || worker.cargo.is_empty()
     {
-        let msg = "Categoría, grupo, estamento y cargo son obligatorios.";
+        let msg = "Categoría, grupo, área y cargo son obligatorios.";
         return Err(RhError::Validation(msg.into()));
     }
 
-    let ci11 = Ci11::parse(&worker.ci)?.into_inner();
-    worker.ci = ci11;
+    let raw_ci = worker.ci.trim();
+    if raw_ci.is_empty() {
+        worker.ci = String::new();
+    } else {
+        worker.ci = Ci11::parse(raw_ci)?.into_inner();
+    }
+
     worker.en_mision = worker.en_mision || worker.vinculo == "Misión";
 
     let is_new = worker.id.trim().is_empty();
@@ -1242,22 +1325,93 @@ pub fn save_worker(
         worker.id = Uuid::new_v4().to_string();
     }
 
-    // Validación explícita de unicidad compuesta (month_id, ci, plaza):
-    // permite el mismo CI en plazas distintas (pluriempleo), pero rechaza duplicado exacto.
-    let dup: Option<String> = conn
-        .query_row(
-            "SELECT nombre FROM workers
-             WHERE month_id = ?1 AND ci = ?2 AND plaza = ?3 AND id != ?4",
-            params![worker.month_id, worker.ci, worker.plaza, worker.id],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(existing_name) = dup {
-        let msg = format!(
-            "Ya existe un registro con CI {} en la plaza '{}' ({existing_name}). Use otra plaza.",
-            worker.ci, worker.plaza
-        );
-        return Err(RhError::Conflict(msg));
+    // Validación explícita de unicidad compuesta (month_id, ci, plaza) solo cuando CI no está vacío:
+    // las plazas vacantes pueden compartir CI vacío sin colisión.
+    if !worker.ci.is_empty() {
+        let dup: Option<String> = conn
+            .query_row(
+                "SELECT nombre FROM workers
+                 WHERE month_id = ?1 AND ci = ?2 AND plaza = ?3 AND id != ?4",
+                params![worker.month_id, worker.ci, worker.plaza, worker.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(existing_name) = dup {
+            let msg = format!(
+                "Ya existe un registro con CI {} en la plaza '{}' ({existing_name}). Use otra plaza.",
+                worker.ci, worker.plaza
+            );
+            return Err(RhError::Conflict(msg));
+        }
+    }
+
+    // Resolución y unicidad anual del ID de tarjeta RRHH (solo dígitos positivos).
+    let year_str = month.period.get(0..4).unwrap_or("2025");
+    let year_like = format!("{year_str}-%");
+    if let Some(cid) = worker.id_tarjeta {
+        if cid <= 0 {
+            let msg = "El ID de tarjeta debe ser un número entero positivo.";
+            return Err(RhError::Validation(msg.into()));
+        }
+        let same_month_dup: Option<String> = conn
+            .query_row(
+                "SELECT nombre FROM workers
+                 WHERE month_id = ?1 AND id_tarjeta = ?2 AND id != ?3",
+                params![worker.month_id, cid, worker.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(other) = same_month_dup {
+            let msg = format!("El ID de tarjeta #{cid} ya está asignado a '{other}' en este mes.");
+            return Err(RhError::Conflict(msg));
+        }
+        let year_dup: Option<(String, String)> = conn
+            .query_row(
+                "SELECT w.nombre, m.period
+                 FROM workers w
+                 INNER JOIN months m ON m.month_id = w.month_id
+                 WHERE m.period LIKE ?1 AND w.id_tarjeta = ?2 AND w.month_id != ?3
+                   AND (w.ci != ?4 OR w.plaza != ?5 OR ?4 = '')
+                 LIMIT 1",
+                params![year_like, cid, worker.month_id, worker.ci, worker.plaza],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((other_name, other_period)) = year_dup {
+            let msg = format!(
+                "El ID de tarjeta #{cid} ya pertenece en {year_str} a '{other_name}' ({other_period})."
+            );
+            return Err(RhError::Conflict(msg));
+        }
+    } else if worker.plaza_ocupada {
+        let reused_id: Option<i64> = if !worker.ci.is_empty() {
+            conn.query_row(
+                "SELECT w.id_tarjeta
+                 FROM workers w
+                 INNER JOIN months m ON m.month_id = w.month_id
+                 WHERE m.period LIKE ?1 AND w.ci = ?2 AND w.plaza = ?3
+                   AND w.id_tarjeta IS NOT NULL
+                 ORDER BY m.period DESC LIMIT 1",
+                params![year_like, worker.ci, worker.plaza],
+                |r| r.get(0),
+            )
+            .ok()
+        } else {
+            None
+        };
+        if let Some(existing_cid) = reused_id {
+            worker.id_tarjeta = Some(existing_cid);
+        } else {
+            let next_cid: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(w.id_tarjeta), 0) + 1
+                 FROM workers w
+                 INNER JOIN months m ON m.month_id = w.month_id
+                 WHERE m.period LIKE ?1",
+                params![year_like],
+                |r| r.get(0),
+            )?;
+            worker.id_tarjeta = Some(next_cid);
+        }
     }
 
     let schema = get_schema(conn)?;
@@ -1306,12 +1460,17 @@ pub fn save_worker(
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO workers (
-            id, month_id, row_order, estamento, nombre, categoria, grupo, ci, plaza, cargo,
-            vinculo, plaza_ocupada, en_mision, excel_total_cents, fields_json,
+            id, month_id, row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci,
+            plaza, cargo, vinculo, plaza_ocupada, en_mision, es_cuadro,
+            certificado_medico, licencia_maternidad, excel_total_cents, fields_json,
             calculated_total_cents, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+        )
         ON CONFLICT(id) DO UPDATE SET
             row_order = excluded.row_order,
+            id_tarjeta = excluded.id_tarjeta,
             estamento = excluded.estamento,
             nombre = excluded.nombre,
             categoria = excluded.categoria,
@@ -1322,6 +1481,9 @@ pub fn save_worker(
             vinculo = excluded.vinculo,
             plaza_ocupada = excluded.plaza_ocupada,
             en_mision = excluded.en_mision,
+            es_cuadro = excluded.es_cuadro,
+            certificado_medico = excluded.certificado_medico,
+            licencia_maternidad = excluded.licencia_maternidad,
             excel_total_cents = excluded.excel_total_cents,
             fields_json = excluded.fields_json,
             calculated_total_cents = excluded.calculated_total_cents,
@@ -1330,6 +1492,7 @@ pub fn save_worker(
             worker.id,
             worker.month_id,
             worker.row_order,
+            worker.id_tarjeta,
             worker.estamento,
             worker.nombre,
             worker.categoria,
@@ -1340,6 +1503,9 @@ pub fn save_worker(
             worker.vinculo,
             worker.plaza_ocupada as i64,
             worker.en_mision as i64,
+            worker.es_cuadro as i64,
+            worker.certificado_medico as i64,
+            worker.licencia_maternidad as i64,
             worker.excel_total_cents.map(|m| m.0),
             fields_json,
             worker.calculated_total_cents.0,
@@ -1348,6 +1514,88 @@ pub fn save_worker(
     )?;
     tx.commit()?;
     Ok(worker)
+}
+
+/// Reajusta consecutivamente `1..N` los IDs de tarjeta de todos los meses abiertos del año
+/// indicado, conservando el mismo ID para la misma pareja `(CI, plaza)` entre meses del año.
+pub fn resequence_card_ids_for_year(
+    conn: &mut Connection,
+    actor: &UserAccount,
+    year: i32,
+) -> RhResult<usize> {
+    require_admin(actor)?;
+    if !(2000..=2100).contains(&year) {
+        let msg = "El año debe estar comprendido entre 2000 y 2100.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    let year_like = format!("{year}-%");
+    let tx = conn.transaction()?;
+
+    let mut stmt = tx.prepare(
+        "SELECT w.id, w.ci, w.plaza, w.plaza_ocupada
+         FROM workers w
+         INNER JOIN months m ON m.month_id = w.month_id
+         WHERE m.period LIKE ?1 AND m.closed = 0
+         ORDER BY m.period ASC, w.estamento ASC, w.row_order ASC, w.nombre ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![year_like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut assigned: HashMap<(String, String), i64> = HashMap::new();
+    let mut seq = 1_i64;
+    let mut updated = 0_usize;
+    let now = Utc::now().to_rfc3339();
+
+    for (wid, ci, plaza, occupied) in rows {
+        if !occupied {
+            tx.execute(
+                "UPDATE workers SET id_tarjeta = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, wid],
+            )?;
+            continue;
+        }
+        let cid = if !ci.trim().is_empty() {
+            let key = (ci.trim().to_string(), plaza.trim().to_string());
+            if let Some(&existing) = assigned.get(&key) {
+                existing
+            } else {
+                let next = seq;
+                seq += 1;
+                assigned.insert(key, next);
+                next
+            }
+        } else {
+            let next = seq;
+            seq += 1;
+            next
+        };
+        tx.execute(
+            "UPDATE workers SET id_tarjeta = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cid, now, wid],
+        )?;
+        updated += 1;
+    }
+
+    tx.commit()?;
+    let detail = format!("Reajuste anual de IDs de tarjeta para {year} ({updated} filas).");
+    record_auth_audit(
+        conn,
+        "card_ids_resequenced",
+        &actor.username,
+        Some(&actor.id),
+        true,
+        &detail,
+    )?;
+    Ok(updated)
 }
 
 pub fn delete_workers(
@@ -1453,6 +1701,7 @@ fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) ->
             .iter()
             .filter(|w| w.en_mision || w.vinculo == "Misión")
             .count() as i64,
+        "cuadros" => workers.iter().filter(|w| w.es_cuadro).count() as i64,
         "sum" => workers
             .iter()
             .map(|w| {
@@ -1518,6 +1767,8 @@ pub fn compute_dashboard_summary(
         cargos: &crg_filter,
         plazas: &plz_filter,
         plaza_ocupada: None,
+        include_vacantes: true,
+        solo_cuadros: false,
     };
 
     let workers: Vec<WorkerRecord> = all_workers
@@ -1626,7 +1877,9 @@ pub fn compare_months(
 
     for w in base_workers {
         base_total = base_total + w.calculated_total_cents;
-        base_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        if !w.ci.trim().is_empty() {
+            base_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        }
         let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
             base_count: 0,
@@ -1643,7 +1896,9 @@ pub fn compare_months(
 
     for w in target_workers {
         target_total = target_total + w.calculated_total_cents;
-        target_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        if !w.ci.trim().is_empty() {
+            target_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        }
         let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
             base_count: 0,
@@ -1750,5 +2005,219 @@ pub fn ensure_danger_confirmation(
         let msg = format!("Confirmación inválida. Debe escribir exactamente: {expected_phrase}");
         return Err(RhError::Validation(msg));
     }
+    Ok(())
+}
+
+pub fn list_approved_positions(conn: &Connection, year: i32) -> RhResult<Vec<ApprovedPosition>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, year, area_label, cargo_label, approved_count, note, updated_at
+         FROM approved_positions
+         WHERE year = ?1
+         ORDER BY area_label ASC, cargo_label ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![year], |r| {
+            Ok(ApprovedPosition {
+                id: r.get(0)?,
+                year: r.get(1)?,
+                area_label: r.get(2)?,
+                cargo_label: r.get(3)?,
+                approved_count: r.get(4)?,
+                note: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn save_approved_position(
+    conn: &Connection,
+    actor: &UserAccount,
+    item: ApprovedPosition,
+) -> RhResult<Vec<ApprovedPosition>> {
+    require_admin(actor)?;
+    if !(2000..=2100).contains(&item.year) {
+        let msg = "El año de vigencia debe estar entre 2000 y 2100.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    let area = item.area_label.trim();
+    if area.is_empty() {
+        let msg = "El Área es obligatoria para la plaza aprobada.";
+        return Err(RhError::Validation(msg.into()));
+    }
+    if item.approved_count < 0 {
+        let msg = "La cantidad de plazas aprobadas no puede ser negativa.";
+        return Err(RhError::Validation(msg.into()));
+    }
+
+    let id = if item.id.trim().is_empty() {
+        format!("apr-{}", Uuid::new_v4())
+    } else {
+        item.id.trim().to_string()
+    };
+    let cargo = item.cargo_label.trim();
+    let note = item.note.trim();
+    let now = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO approved_positions (
+            id, year, area_label, cargo_label, approved_count, note, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(year, area_label, cargo_label) DO UPDATE SET
+            approved_count = excluded.approved_count,
+            note = excluded.note,
+            updated_at = excluded.updated_at",
+        params![id, item.year, area, cargo, item.approved_count, note, now],
+    )
+    .map_err(|e| RhError::Conflict(format!("No se pudo guardar plaza aprobada: {e}")))?;
+
+    list_approved_positions(conn, item.year)
+}
+
+pub fn delete_approved_position(
+    conn: &Connection,
+    actor: &UserAccount,
+    id: &str,
+    year: i32,
+) -> RhResult<Vec<ApprovedPosition>> {
+    require_admin(actor)?;
+    conn.execute("DELETE FROM approved_positions WHERE id = ?1", params![id])?;
+    list_approved_positions(conn, year)
+}
+
+pub fn get_approved_positions_overview(
+    conn: &Connection,
+    year: i32,
+    month_id: Option<&str>,
+) -> RhResult<ApprovedPositionsOverview> {
+    let resolved_month_id = match month_id.filter(|s| !s.trim().is_empty()) {
+        Some(mid) => Some(mid.to_string()),
+        None => {
+            let prefix = format!("{year}-%");
+            conn.query_row(
+                "SELECT month_id FROM months WHERE period LIKE ?1 ORDER BY period DESC LIMIT 1",
+                params![prefix],
+                |r| r.get(0),
+            )
+            .ok()
+        }
+    };
+
+    let approved = list_approved_positions(conn, year)?;
+    let workers = match &resolved_month_id {
+        Some(mid) => load_month_workers(conn, mid)?,
+        None => Vec::new(),
+    };
+
+    let mut counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    for w in &workers {
+        let key = (w.estamento.trim().to_string(), w.cargo.trim().to_string());
+        let entry = counts.entry(key).or_insert((0, 0));
+        if w.plaza_ocupada {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut consumed: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
+    for ap in approved {
+        let key = (ap.area_label.clone(), ap.cargo_label.clone());
+        let (occ, vac) = if ap.cargo_label.is_empty() {
+            // Si la definición aprobada no filtra cargo, suma toda el Área que no esté ya desglosada.
+            let mut o_sum = 0_i64;
+            let mut v_sum = 0_i64;
+            for ((a, c), (o, v)) in &counts {
+                if a.eq_ignore_ascii_case(&ap.area_label) {
+                    o_sum += *o;
+                    v_sum += *v;
+                    consumed.insert((a.clone(), c.clone()));
+                }
+            }
+            (o_sum, v_sum)
+        } else {
+            consumed.insert(key.clone());
+            counts.get(&key).copied().unwrap_or((0, 0))
+        };
+
+        rows.push(ApprovedPositionSummaryRow {
+            id: Some(ap.id),
+            year,
+            area_label: ap.area_label,
+            cargo_label: ap.cargo_label,
+            approved_count: ap.approved_count,
+            occupied_count: occ,
+            vacant_count: vac,
+            missing_count: ap.approved_count - occ,
+            registered_gap: ap.approved_count - (occ + vac),
+            note: ap.note,
+        });
+    }
+
+    for ((area, cargo), (occ, vac)) in counts {
+        if consumed.contains(&(area.clone(), cargo.clone())) {
+            continue;
+        }
+        rows.push(ApprovedPositionSummaryRow {
+            id: None,
+            year,
+            area_label: area,
+            cargo_label: cargo,
+            approved_count: 0,
+            occupied_count: occ,
+            vacant_count: vac,
+            missing_count: -occ,
+            registered_gap: -(occ + vac),
+            note: "Sin cuota aprobada definida".to_string(),
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        a.area_label
+            .cmp(&b.area_label)
+            .then_with(|| a.cargo_label.cmp(&b.cargo_label))
+    });
+
+    let total_approved = rows.iter().map(|r| r.approved_count).sum();
+    let total_occupied = rows.iter().map(|r| r.occupied_count).sum();
+    let total_vacant_registered = rows.iter().map(|r| r.vacant_count).sum();
+    let total_missing = total_approved - total_occupied;
+
+    Ok(ApprovedPositionsOverview {
+        year,
+        month_id: resolved_month_id,
+        total_approved,
+        total_occupied,
+        total_vacant_registered,
+        total_missing,
+        rows,
+    })
+}
+
+pub fn get_window_state(conn: &Connection) -> RhResult<Option<WindowStateConfig>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_state WHERE key = 'window_state'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json).ok()),
+        None => Ok(None),
+    }
+}
+
+pub fn save_window_state(conn: &Connection, state: &WindowStateConfig) -> RhResult<()> {
+    let json = serde_json::to_string(state)?;
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES ('window_state', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![json],
+    )?;
     Ok(())
 }

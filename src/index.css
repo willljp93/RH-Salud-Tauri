@@ -5,6 +5,8 @@
   --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
   --radius-control: 6px;
   --radius-surface: 8px;
+  --accent-hex: #0e7490;
+  --accent-rgb: 14, 116, 144;
 }
 
 *,
@@ -41,15 +43,15 @@ textarea {
 }
 
 .app-mica-light {
-  background: radial-gradient(1200px 620px at 8% -10%, rgba(14, 116, 144, 0.12), transparent 58%),
-              radial-gradient(960px 580px at 95% 0%, rgba(15, 76, 102, 0.08), transparent 55%),
+  background: radial-gradient(1250px 640px at 8% -10%, rgba(var(--accent-rgb), 0.14), transparent 58%),
+              radial-gradient(960px 580px at 95% 0%, rgba(var(--accent-rgb), 0.08), transparent 55%),
               #f3f6f8;
 }
 
 .app-mica-dark {
-  background: radial-gradient(1200px 620px at 8% -10%, rgba(34, 168, 200, 0.14), transparent 58%),
-              radial-gradient(960px 580px at 95% 0%, rgba(14, 116, 144, 0.12), transparent 55%),
-              #161b20;
+  background: radial-gradient(1250px 640px at 8% -10%, rgba(var(--accent-rgb), 0.2), transparent 58%),
+              radial-gradient(960px 580px at 95% 0%, rgba(var(--accent-rgb), 0.12), transparent 55%),
+              #151a1f;
 }
 
 .app-solid-light {
@@ -58,6 +60,53 @@ textarea {
 
 .app-solid-dark {
   background: #181c20;
+}
+
+/* Superficie Acrylic suave para modales, popovers y notificaciones cuando Mica está activa */
+.mica-glass-on [role="dialog"] {
+  backdrop-filter: blur(22px) saturate(135%);
+}
+
+.mica-glass-on .fui-MessageBar {
+  backdrop-filter: blur(18px) saturate(125%);
+  background-color: rgba(255, 255, 255, 0.72);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+}
+
+.app-mica-dark.mica-glass-on .fui-MessageBar {
+  background-color: rgba(28, 34, 41, 0.76);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
+
+/* Acento global suave en selección de texto, foco y cabeceras de tabla */
+::selection {
+  background: rgba(var(--accent-rgb), 0.24);
+}
+
+.app-mica-light thead th,
+.app-solid-light thead th {
+  border-bottom-color: rgba(var(--accent-rgb), 0.26);
+}
+
+.app-mica-dark thead th,
+.app-solid-dark thead th {
+  border-bottom-color: rgba(var(--accent-rgb), 0.34);
+}
+
+/* Animación estilo Windows para revelar únicamente la contraseña bajo la tarjeta elegida */
+@keyframes loginPwdReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.login-pwd-reveal {
+  animation: loginPwdReveal 190ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 /* Custom sleek Windows 11 scrollbar */
@@ -69,13 +118,13 @@ textarea {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(120, 134, 148, 0.35);
+  background: rgba(var(--accent-rgb), 0.28);
   border-radius: 6px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(120, 134, 148, 0.6);
+  background: rgba(var(--accent-rgb), 0.55);
   border: 2px solid transparent;
   background-clip: content-box;
 }

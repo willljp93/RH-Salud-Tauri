@@ -2,12 +2,14 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { dataAdapter } from './adapter';
 import type {
   AdminUserSaveInput,
+  ApprovedPosition,
   AuditStatus,
   CatalogItem,
   DashboardFilter,
   DashboardWidget,
   SalaryScale,
   SchemaColumn,
+  SystemUiSettings,
   WorkerQuery,
   WorkerRecord,
 } from './types';
@@ -19,11 +21,16 @@ export const qk = {
   schema: ['schema'] as const,
   catalogs: ['catalogs'] as const,
   scales: ['scales'] as const,
+  approvedPositions: (year: number) => ['approved-positions', year] as const,
+  approvedOverview: (year: number, monthId?: string | null) =>
+    ['approved-overview', year, monthId ?? 'auto'] as const,
   audit: (monthId?: string) => ['audit', monthId ?? 'all'] as const,
   dashboard: ['dashboard-widgets'] as const,
   dashboardSummary: (monthId: string, filter?: DashboardFilter) =>
     ['dashboard-summary', monthId, filter ?? {}] as const,
   users: ['users'] as const,
+  loginProfiles: ['login-profiles'] as const,
+  systemUiSettings: ['system-ui-settings'] as const,
   authAudit: ['auth-audit'] as const,
   compare: (baseId: string, targetId: string) => ['compare', baseId, targetId] as const,
   backups: ['backups'] as const,
@@ -61,6 +68,20 @@ export function useSalaryScalesQuery() {
   return useQuery({ queryKey: qk.scales, queryFn: () => dataAdapter.getSalaryScales() });
 }
 
+export function useApprovedPositionsQuery(year: number) {
+  return useQuery({
+    queryKey: qk.approvedPositions(year),
+    queryFn: () => dataAdapter.listApprovedPositions(year),
+  });
+}
+
+export function useApprovedOverviewQuery(year: number, monthId?: string | null) {
+  return useQuery({
+    queryKey: qk.approvedOverview(year, monthId),
+    queryFn: () => dataAdapter.getApprovedPositionsOverview(year, monthId),
+  });
+}
+
 export function useAuditQuery(monthId?: string) {
   return useQuery({
     queryKey: qk.audit(monthId),
@@ -82,6 +103,17 @@ export function useDashboardSummaryQuery(monthId: string, filter?: DashboardFilt
 
 export function useUsersQuery() {
   return useQuery({ queryKey: qk.users, queryFn: () => dataAdapter.getUsers() });
+}
+
+export function useLoginProfilesQuery() {
+  return useQuery({ queryKey: qk.loginProfiles, queryFn: () => dataAdapter.listLoginProfiles() });
+}
+
+export function useSystemUiSettingsQuery() {
+  return useQuery({
+    queryKey: qk.systemUiSettings,
+    queryFn: () => dataAdapter.getSystemUiSettings(),
+  });
 }
 
 export function useAuthAuditQuery(enabled = true) {
@@ -111,6 +143,7 @@ export function useSaveWorkerMutation(monthId: string) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['workers', monthId] });
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+      qc.invalidateQueries({ queryKey: ['approved-overview'] });
       qc.invalidateQueries({ queryKey: ['compare'] });
       qc.invalidateQueries({ queryKey: ['audit'] });
     },
@@ -124,6 +157,7 @@ export function useDeleteWorkersMutation(monthId: string) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['workers', monthId] });
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+      qc.invalidateQueries({ queryKey: ['approved-overview'] });
       qc.invalidateQueries({ queryKey: ['audit'] });
       qc.invalidateQueries({ queryKey: ['compare'] });
     },
@@ -147,6 +181,17 @@ export function useSaveCatalogMutation() {
   return useMutation({
     mutationFn: (item: CatalogItem) => dataAdapter.saveCatalogItem(item),
     onSuccess: () => qc.invalidateQueries({ queryKey: qk.catalogs }),
+  });
+}
+
+export function useSaveApprovedPositionMutation(year: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (item: ApprovedPosition) => dataAdapter.saveApprovedPosition(item),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: qk.approvedPositions(year) });
+      qc.invalidateQueries({ queryKey: ['approved-overview', year] });
+    },
   });
 }
 
@@ -188,7 +233,18 @@ export function useSaveUserMutation() {
     mutationFn: (input: AdminUserSaveInput) => dataAdapter.saveUser(input),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: qk.users });
+      qc.invalidateQueries({ queryKey: qk.loginProfiles });
       qc.invalidateQueries({ queryKey: qk.authAudit });
+    },
+  });
+}
+
+export function useSaveSystemUiSettingsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: SystemUiSettings) => dataAdapter.saveSystemUiSettings(settings),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: qk.systemUiSettings });
     },
   });
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
+  Avatar,
   Button,
   Dialog,
   DialogActions,
@@ -8,7 +9,6 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
-  Dropdown,
   Field,
   FluentProvider,
   Input,
@@ -17,11 +17,6 @@ import {
   MessageBarActions,
   MessageBarBody,
   MessageBarTitle,
-  Option,
-  Popover,
-  PopoverSurface,
-  PopoverTrigger,
-  Switch,
   Text,
   tokens,
   Tooltip,
@@ -30,11 +25,11 @@ import {
   ArrowTrendingLinesRegular,
   BoardRegular,
   CalendarMonthRegular,
-  ColorRegular,
   DismissRegular,
   KeyRegular,
   NavigationRegular,
   PeopleTeamRegular,
+  SettingsRegular,
   ShieldCheckmarkRegular,
   SignOutRegular,
   WrenchRegular,
@@ -47,12 +42,12 @@ import { ComparativoPage } from './pages/ComparativoPage';
 import { AuditoriaPage } from './pages/AuditoriaPage';
 import { MesesPage } from './pages/MesesPage';
 import { AdminPage } from './pages/AdminPage';
+import { SettingsPage } from './pages/SettingsPage';
 import {
-  ACCENT_LABELS,
   buildFluentTheme,
+  resolveAccentRgb,
+  resolveAccentSwatch,
   resolveEffectiveMode,
-  type AccentPreset,
-  type ThemeMode,
 } from './theme/fluentTheme';
 import { useAppStore, type NavRoute } from './store/useAppStore';
 import { dataAdapter, IS_TAURI_RUNTIME } from './api/adapter';
@@ -149,6 +144,7 @@ const NAV_ITEMS: Array<{ key: NavRoute; label: string; icon: React.ReactElement;
   { key: 'auditoria', label: 'Auditoría', icon: <ShieldCheckmarkRegular fontSize={18} /> },
   { key: 'meses', label: 'Meses', icon: <CalendarMonthRegular fontSize={18} /> },
   { key: 'administracion', label: 'Administración', icon: <WrenchRegular fontSize={18} />, adminOnly: true },
+  { key: 'settings', label: 'Ajustes', icon: <SettingsRegular fontSize={18} /> },
 ];
 
 function WorkspaceShell() {
@@ -157,11 +153,9 @@ function WorkspaceShell() {
     sessionUser,
     setSession,
     themeMode,
-    setThemeMode,
     accentPreset,
-    setAccentPreset,
     reduceTransparency,
-    setReduceTransparency,
+    notificationTimeoutMs,
     activeRoute,
     setActiveRoute,
     sidebarCollapsed,
@@ -202,6 +196,29 @@ function WorkspaceShell() {
     () => buildFluentTheme(effectiveMode, accentPreset),
     [effectiveMode, accentPreset]
   );
+
+  // Sincronizar color de acento global en variables CSS (tablas, barras, Mica y scrollbars)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.style.setProperty('--accent-hex', resolveAccentSwatch(accentPreset));
+    document.documentElement.style.setProperty('--accent-rgb', resolveAccentRgb(accentPreset));
+  }, [accentPreset]);
+
+  // Auto-ocultado configurable de notificaciones no persistentes
+  useEffect(() => {
+    if (!notificationTimeoutMs || notificationTimeoutMs <= 0) return;
+    const timers: number[] = [];
+    for (const b of banners) {
+      if (b.persistent) continue;
+      const t = window.setTimeout(() => {
+        dismissBanner(b.id);
+      }, notificationTimeoutMs);
+      timers.push(t);
+    }
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+    };
+  }, [banners, notificationTimeoutMs, dismissBanner]);
 
   // Asegurar que lector jamás permanezca en Administración
   useEffect(() => {
@@ -254,13 +271,15 @@ function WorkspaceShell() {
     }
   };
 
-  const shellClass = reduceTransparency
+  const baseShellClass = reduceTransparency
     ? effectiveMode === 'dark'
       ? 'app-solid-dark'
       : 'app-solid-light'
     : effectiveMode === 'dark'
       ? 'app-mica-dark'
       : 'app-mica-light';
+  const shellClass = reduceTransparency ? baseShellClass : `${baseShellClass} mica-glass-on`;
+  const accentHex = resolveAccentSwatch(accentPreset);
 
   const sidebarBg = reduceTransparency
     ? tokens.colorNeutralBackground2
@@ -321,8 +340,9 @@ function WorkspaceShell() {
                       className={styles.navBtn}
                       onClick={() => setActiveRoute(item.key)}
                       style={{
-                        backgroundColor: active ? tokens.colorSubtleBackgroundSelected : undefined,
+                        backgroundColor: active ? `rgba(${resolveAccentRgb(accentPreset)}, ${effectiveMode === 'dark' ? 0.22 : 0.12})` : undefined,
                         color: active ? tokens.colorBrandForeground1 : undefined,
+                        borderLeft: active ? `3px solid ${accentHex}` : '3px solid transparent',
                         fontWeight: active ? 600 : 400,
                         justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
                       }}
@@ -341,24 +361,49 @@ function WorkspaceShell() {
               </nav>
 
               <div className={styles.sidebarFooter}>
-                {!sidebarCollapsed && (
-                  <div style={{ padding: '0 6px' }}>
-                    <Text
-                      size={200}
-                      weight="semibold"
-                      style={{ display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                    >
-                      {sessionUser.displayName}
-                    </Text>
-                    <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
-                      {sessionUser.role === 'admin'
-                        ? 'Administrador'
-                        : sessionUser.canExport
-                          ? 'Lector (exportar sí)'
-                          : 'Lector (sin exportar)'}
-                    </Text>
-                  </div>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveRoute('settings')}
+                  title="Abrir Ajustes y perfil"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
+                    gap: '8px',
+                    padding: '4px 6px',
+                    borderRadius: '6px',
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    width: '100%',
+                  }}
+                >
+                  <Avatar
+                    size={sidebarCollapsed ? 32 : 36}
+                    name={sessionUser.displayName || sessionUser.username}
+                    image={sessionUser.avatarData ? { src: sessionUser.avatarData } : undefined}
+                  />
+                  {!sidebarCollapsed && (
+                    <div style={{ overflow: 'hidden', flex: 1 }}>
+                      <Text
+                        size={200}
+                        weight="semibold"
+                        style={{ display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                      >
+                        {sessionUser.displayName}
+                      </Text>
+                      <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
+                        {sessionUser.role === 'admin'
+                          ? 'Administrador'
+                          : sessionUser.canExport
+                            ? 'Lector (exportar sí)'
+                            : 'Lector (sin exportar)'}
+                      </Text>
+                    </div>
+                  )}
+                </button>
                 {IS_TAURI_RUNTIME && (
                   <Button
                     size="small"
@@ -412,53 +457,6 @@ function WorkspaceShell() {
                   <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
                     v{APP_VERSION} · {APP_BUILD}
                   </Text>
-
-                  <Popover withArrow positioning="below-end">
-                    <PopoverTrigger disableButtonEnhancement>
-                      <Button size="small" appearance="subtle" icon={<ColorRegular />}>
-                        Apariencia
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverSurface>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', minWidth: '220px' }}>
-                        <Text weight="semibold" size={300}>
-                          Tema Fluent Windows 11
-                        </Text>
-                        <Dropdown
-                          size="small"
-                          value={themeMode === 'system' ? 'Sistema' : themeMode === 'light' ? 'Claro' : 'Oscuro'}
-                          selectedOptions={[themeMode]}
-                          onOptionSelect={(_, d) => d.optionValue && setThemeMode(d.optionValue as ThemeMode)}
-                        >
-                          <Option value="system">Sistema</Option>
-                          <Option value="light">Claro</Option>
-                          <Option value="dark">Oscuro</Option>
-                        </Dropdown>
-
-                        <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                          Acento
-                        </Text>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                          {(Object.keys(ACCENT_LABELS) as AccentPreset[]).map((preset) => (
-                            <Button
-                              key={preset}
-                              size="small"
-                              appearance={accentPreset === preset ? 'primary' : 'outline'}
-                              onClick={() => setAccentPreset(preset)}
-                            >
-                              {ACCENT_LABELS[preset].label}
-                            </Button>
-                          ))}
-                        </div>
-
-                        <Switch
-                          checked={reduceTransparency}
-                          label="Reducir transparencias"
-                          onChange={(_, d) => setReduceTransparency(d.checked)}
-                        />
-                      </div>
-                    </PopoverSurface>
-                  </Popover>
                 </div>
               </header>
 
@@ -492,6 +490,15 @@ function WorkspaceShell() {
                 {activeRoute === 'auditoria' && <AuditoriaPage />}
                 {activeRoute === 'meses' && <MesesPage />}
                 {activeRoute === 'administracion' && sessionUser.role === 'admin' && <AdminPage />}
+                {activeRoute === 'settings' && (
+                  <SettingsPage
+                    onOpenPasswordDialog={() => {
+                      setPwdError(null);
+                      setNewRecovery(null);
+                      setPwdDialogOpen(true);
+                    }}
+                  />
+                )}
               </main>
             </div>
           </div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Avatar,
   Button,
   Card,
   Divider,
@@ -13,6 +14,7 @@ import {
   tokens,
 } from '@fluentui/react-components';
 import {
+  ArrowLeftRegular,
   CheckmarkCircleRegular,
   CopyRegular,
   KeyResetRegular,
@@ -24,7 +26,8 @@ import {
 } from '@fluentui/react-icons';
 import { AppIcon } from './AppIcon';
 import { dataAdapter, IS_TAURI_RUNTIME } from '../api/adapter';
-import { APP_BUILD, APP_VERSION, type SessionInfo } from '../api/types';
+import { useLoginProfilesQuery, useSystemUiSettingsQuery } from '../api/hooks';
+import { APP_BUILD, APP_VERSION, type LoginUserProfile, type SessionInfo } from '../api/types';
 
 const useStyles = makeStyles({
   backdrop: {
@@ -37,13 +40,14 @@ const useStyles = makeStyles({
   },
   card: {
     width: '100%',
-    maxWidth: '470px',
+    maxWidth: '520px',
     padding: '28px',
     display: 'flex',
     flexDirection: 'column',
     gap: '16px',
-    borderRadius: '8px',
-    boxShadow: tokens.shadow16,
+    borderRadius: '10px',
+    boxShadow: tokens.shadow28,
+    backdropFilter: 'blur(22px) saturate(135%)',
   },
   brandHeader: {
     display: 'flex',
@@ -59,6 +63,43 @@ const useStyles = makeStyles({
     display: 'flex',
     flexDirection: 'column',
     gap: '12px',
+  },
+  profileGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+    gap: '10px',
+  },
+  profileTile: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '14px 10px',
+    borderRadius: '8px',
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: tokens.colorNeutralBackground1,
+    color: 'inherit',
+    cursor: 'pointer',
+    textAlign: 'center',
+    transition: 'transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease',
+    ':hover': {
+      borderTopColor: tokens.colorBrandStroke1,
+      borderRightColor: tokens.colorBrandStroke1,
+      borderBottomColor: tokens.colorBrandStroke1,
+      borderLeftColor: tokens.colorBrandStroke1,
+      transform: 'translateY(-1px)',
+      boxShadow: tokens.shadow8,
+    },
+  },
+  selectedHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '10px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    border: `1px solid ${tokens.colorBrandStroke1}`,
+    backgroundColor: tokens.colorSubtleBackgroundSelected,
   },
   previewRow: {
     display: 'flex',
@@ -123,9 +164,20 @@ export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: Auth
   const [oneTimeRecoveryCode, setOneTimeRecoveryCode] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
+  const { data: profiles = [] } = useLoginProfilesQuery();
+  const { data: sysUiSettings } = useSystemUiSettingsQuery();
+
+  const [selectedProfile, setSelectedProfile] = useState<LoginUserProfile | null>(null);
+  const [manualMode, setManualMode] = useState(false);
+
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const pickerEnabled = (sysUiSettings?.loginPickerEnabled ?? true) && profiles.length > 0;
+  const showAvatars = sysUiSettings?.showAvatarsInLogin ?? true;
+  const institutionSubtitle =
+    sysUiSettings?.institutionName?.trim() || 'Gestión de Plantilla y Nómina Hospitalaria';
 
   useEffect(() => {
     if (forceChangeSession) {
@@ -183,20 +235,42 @@ export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: Auth
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent, explicitUsername?: string) => {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
-    if (!username.trim() || !password) {
-      setError('Ingrese usuario y contraseña.');
+    const targetUser = (explicitUsername ?? username).trim();
+    if (!targetUser) {
+      setError('Seleccione una cuenta o ingrese el nombre de usuario.');
+      return;
+    }
+    if (!IS_TAURI_RUNTIME && selectedProfile && !manualMode) {
+      setLoading(true);
+      try {
+        const user = await dataAdapter.previewLoginByUsername(selectedProfile.username);
+        onAuthenticated({
+          user,
+          token: `preview-${user.id}`,
+          expiresAt: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Error al iniciar vista previa.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    if (!password) {
+      setError('Ingrese su contraseña de la aplicación.');
       return;
     }
     setLoading(true);
     try {
-      const session = await dataAdapter.login(username.trim(), password);
+      const session = await dataAdapter.login(targetUser, password);
       if (session.user.mustChangePassword) {
         const { useAppStore } = await import('../store/useAppStore');
         useAppStore.getState().setSession(session);
+        setUsername(targetUser);
         setPendingSession(session);
         setNeedsCurrentPasswordInput(false);
         setRecoveryInput('');
@@ -331,7 +405,7 @@ export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: Auth
               RH Salud Tauri
             </Text>
             <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-              Gestión de Plantilla y Nómina Hospitalaria
+              {institutionSubtitle}
             </Text>
           </div>
         </div>
@@ -409,8 +483,189 @@ export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: Auth
           </form>
         )}
 
-        {mode === 'login' && (
-          <form className={styles.form} onSubmit={handleLogin}>
+        {mode === 'login' && pickerEnabled && !manualMode && (
+          <div className={styles.form}>
+            {!selectedProfile ? (
+              <>
+                <Text size={200} style={{ color: tokens.colorNeutralForeground2 }}>
+                  Seleccione su cuenta de la aplicación para continuar:
+                </Text>
+                <div className={styles.profileGrid}>
+                  {profiles.map((profile) => (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      className={styles.profileTile}
+                      onClick={() => {
+                        setError(null);
+                        setInfoMsg(null);
+                        setPassword('');
+                        setSelectedProfile(profile);
+                      }}
+                    >
+                      <Avatar
+                        size={56}
+                        name={profile.displayName || profile.username}
+                        image={
+                          showAvatars && profile.avatarData
+                            ? { src: profile.avatarData }
+                            : undefined
+                        }
+                      />
+                      <Text
+                        size={200}
+                        weight="semibold"
+                        style={{
+                          maxWidth: '100%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {profile.displayName}
+                      </Text>
+                      <Text
+                        size={100}
+                        className="mono-num"
+                        style={{ color: tokens.colorNeutralForeground3 }}
+                      >
+                        @{profile.username}
+                      </Text>
+                      <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>
+                        {profile.role === 'admin' ? 'Administrador' : 'Solo lectura'}
+                      </Text>
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <form
+                key={selectedProfile.id}
+                className={`${styles.form} login-pwd-reveal`}
+                onSubmit={(e) => handleLogin(e, selectedProfile.username)}
+              >
+                <div className={styles.selectedHeader}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
+                    <Avatar
+                      size={48}
+                      name={selectedProfile.displayName || selectedProfile.username}
+                      image={
+                        showAvatars && selectedProfile.avatarData
+                          ? { src: selectedProfile.avatarData }
+                          : undefined
+                      }
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <Text
+                        size={300}
+                        weight="semibold"
+                        style={{
+                          display: 'block',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {selectedProfile.displayName}
+                      </Text>
+                      <Text
+                        size={100}
+                        className="mono-num"
+                        style={{ color: tokens.colorNeutralForeground3 }}
+                      >
+                        @{selectedProfile.username} ·{' '}
+                        {selectedProfile.role === 'admin' ? 'Administrador' : 'Solo lectura'}
+                      </Text>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="small"
+                    appearance="subtle"
+                    icon={<ArrowLeftRegular />}
+                    onClick={() => {
+                      setSelectedProfile(null);
+                      setPassword('');
+                      setError(null);
+                    }}
+                  >
+                    Cambiar
+                  </Button>
+                </div>
+
+                {IS_TAURI_RUNTIME ? (
+                  <Field label="Contraseña de la aplicación">
+                    <Input
+                      type="password"
+                      autoFocus
+                      contentBefore={<KeyRegular />}
+                      value={password}
+                      onChange={(_, d) => setPassword(d.value)}
+                      placeholder="Escriba su clave de la app"
+                      autoComplete="current-password"
+                    />
+                  </Field>
+                ) : (
+                  <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
+                    Vista previa web: este perfil entra sin contraseña real usando datos ficticios.
+                  </Text>
+                )}
+
+                <Button
+                  type="submit"
+                  appearance="primary"
+                  disabled={loading}
+                  icon={<ShieldLockRegular />}
+                >
+                  {loading ? 'Verificando…' : 'Entrar'}
+                </Button>
+              </form>
+            )}
+
+            <Text size={100} style={{ color: tokens.colorNeutralForeground3, textAlign: 'center' }}>
+              Selector visual de cuentas de la aplicación (no usa Windows Hello ni clave de Windows).
+            </Text>
+
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <Button
+                type="button"
+                appearance="subtle"
+                size="small"
+                icon={<PersonRegular />}
+                onClick={() => {
+                  setError(null);
+                  setSelectedProfile(null);
+                  setPassword('');
+                  setManualMode(true);
+                }}
+              >
+                Usar otro usuario manualmente
+              </Button>
+              {IS_TAURI_RUNTIME && (
+                <Button
+                  type="button"
+                  appearance="subtle"
+                  size="small"
+                  icon={<KeyResetRegular />}
+                  onClick={() => {
+                    setError(null);
+                    setInfoMsg(null);
+                    setPassword('');
+                    setConfirmPassword('');
+                    setRecoveryInput('');
+                    setUsername(selectedProfile?.username ?? '');
+                    setMode('recover');
+                  }}
+                >
+                  Usar código de recuperación
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {mode === 'login' && (!pickerEnabled || manualMode) && (
+          <form className={styles.form} onSubmit={(e) => handleLogin(e)}>
             <Field label="Usuario">
               <Input
                 contentBefore={<PersonRegular />}
@@ -433,6 +688,20 @@ export function AuthGate({ onAuthenticated, forceChangeSession, onLogout }: Auth
             <Button type="submit" appearance="primary" disabled={loading} icon={<ShieldLockRegular />}>
               {loading ? 'Verificando…' : 'Iniciar sesión'}
             </Button>
+            {pickerEnabled && manualMode && (
+              <Button
+                type="button"
+                appearance="subtle"
+                size="small"
+                icon={<ArrowLeftRegular />}
+                onClick={() => {
+                  setError(null);
+                  setManualMode(false);
+                }}
+              >
+                Volver a las tarjetas de cuentas
+              </Button>
+            )}
             {IS_TAURI_RUNTIME && (
               <Button
                 type="button"

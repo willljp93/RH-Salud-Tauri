@@ -1,8 +1,7 @@
-export const APP_VERSION = '0.3.0';
-export const APP_BUILD = 'build 2025.03.0';
+export const APP_VERSION = '0.4.0';
+export const APP_BUILD = 'build 2026.12.0';
 
 export const ESTAMENTOS = [
-  'Cuadros',
   'Médicos',
   'Estomatólogos',
   'Enfermería Superior',
@@ -26,6 +25,21 @@ export interface UserAccount {
   mustChangePassword: boolean;
   active: boolean;
   createdAt: string;
+  avatarData?: string | null;
+}
+
+export interface LoginUserProfile {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  avatarData?: string | null;
+}
+
+export interface SystemUiSettings {
+  loginPickerEnabled: boolean;
+  showAvatarsInLogin: boolean;
+  institutionName: string;
 }
 
 export interface SessionInfo {
@@ -51,6 +65,7 @@ export interface AdminUserSaveInput {
   canExport: boolean;
   active: boolean;
   initialPassword?: string | null;
+  avatarData?: string | null;
 }
 
 export interface AdminUserSaveResult {
@@ -83,16 +98,20 @@ export interface WorkerRecord {
   id: string;
   monthId: string;
   rowOrder: number;
+  idTarjeta?: number | null;
   estamento: string;
   nombre: string;
   categoria: string; // C, T, S, O, A
   grupo: string; // IV–XXV
-  ci: string; // 11-digit string preserving leading zeros
-  plaza: string; // "Plantilla", "Pluriempleo", etc. (permite pluriempleo con mismo CI)
+  ci: string; // 11 dígitos en texto (o '' en vacante / sin CI)
+  plaza: string;
   cargo: string;
   vinculo: 'Plantilla' | 'Pluriempleo' | 'Contrato Determinado' | 'Misión';
   plazaOcupada: boolean;
   enMision: boolean;
+  esCuadro: boolean;
+  certificadoMedico: boolean;
+  licenciaMaternidad: boolean;
   excelTotalCents: number | null;
   fields: Record<string, number | string | boolean | null>;
   calculatedTotalCents: number;
@@ -107,6 +126,7 @@ export interface GroupSummary {
   vacantCount: number;
   misionCount: number;
   pluriempleoCount: number;
+  cuadroCount?: number;
   totalCents: number;
 }
 
@@ -119,6 +139,8 @@ export interface WorkerQuery {
   cargos?: string[];
   plazas?: string[];
   plazaOcupada?: boolean;
+  includeVacantes?: boolean;
+  soloCuadros?: boolean;
   groupBy?: string;
   page?: number;
   pageSize?: number;
@@ -176,6 +198,39 @@ export interface CatalogItem {
   active: boolean;
 }
 
+export interface ApprovedPosition {
+  id: string;
+  year: number;
+  areaLabel: string;
+  cargoLabel: string;
+  approvedCount: number;
+  note: string;
+  updatedAt: string;
+}
+
+export interface ApprovedPositionSummaryRow {
+  id?: string | null;
+  year: number;
+  areaLabel: string;
+  cargoLabel: string;
+  approvedCount: number;
+  occupiedCount: number;
+  vacantCount: number;
+  missingCount: number;
+  registeredGap: number;
+  note: string;
+}
+
+export interface ApprovedPositionsOverview {
+  year: number;
+  monthId?: string | null;
+  totalApproved: number;
+  totalOccupied: number;
+  totalVacantRegistered: number;
+  totalMissing: number;
+  rows: ApprovedPositionSummaryRow[];
+}
+
 export interface SalaryScale {
   grupo: string;
   salarioEscalaCents: number;
@@ -196,9 +251,11 @@ export interface AuditItem {
   kind:
     | 'total_mismatch'
     | 'invalid_ci'
+    | 'missing_ci'
     | 'group_normalized'
     | 'invalid_money'
     | 'duplicate_ci'
+    | 'duplicate_card_id'
     | 'unknown_catalog';
   severity: AuditSeverity;
   message: string;
@@ -325,6 +382,77 @@ export interface RestoreBackupResult {
   revokedSessions: number;
 }
 
+export interface ExcelDetectedColumn {
+  index: number;
+  letter: string;
+  headerText: string;
+  mappedKey: string | null;
+}
+
+export interface ExcelDiffSummary {
+  period: string;
+  existingMonthId: string | null;
+  existingMonthLabel: string | null;
+  existingClosed: boolean;
+  newWorkersCount: number;
+  updatedWorkersCount: number;
+  unchangedWorkersCount: number;
+  removedWorkersCount: number;
+  vacantCount: number;
+  cuadrosCount: number;
+  legacyCuadroRows: number;
+  newAreas: string[];
+  newCargos: string[];
+  newGrupos: string[];
+  newCategorias: string[];
+  sampleDiffs: string[];
+}
+
+export interface ExcelPreviewWorker {
+  rowNumber: number;
+  idTarjeta: number | null;
+  estamento: string;
+  nombre: string;
+  ci: string;
+  plaza: string;
+  cargo: string;
+  vinculo: string;
+  esCuadro: boolean;
+  plazaOcupada: boolean;
+  enMision: boolean;
+  certificadoMedico: boolean;
+  licenciaMaternidad: boolean;
+  calculatedTotalCents: number;
+}
+
+export interface ExcelSheetAnalysis {
+  sheetName: string;
+  detectedPeriod: string | null;
+  estimatedWorkers: number;
+  vacantCount: number;
+  cuadrosCount: number;
+  legacyCuadroRows: number;
+  separatorsSkipped: number;
+  detectedSeparators: string[];
+  detectedColumns: ExcelDetectedColumn[];
+  totalCalculatedCents: number;
+  totalExcelCents: number;
+  reconciliationDiffCents: number;
+  auditWarnings: number;
+  rowErrors: string[];
+  diffVsDb: ExcelDiffSummary | null;
+  previewWorkers: ExcelPreviewWorker[];
+}
+
+export interface ImportExecutionOptions {
+  importMonth: boolean;
+  importCatalogs: boolean;
+  importScales: boolean;
+  importSchema: boolean;
+  strategy: 'merge' | 'replace';
+  legacyCuadroArea?: string | null;
+}
+
 export interface ImportSheetPreview {
   sheetName: string;
   detectedPeriod: string | null;
@@ -354,6 +482,9 @@ export interface ImportSummary {
   monthId: string;
   period: string;
   importedWorkers: number;
+  catalogsAdded: number;
+  scalesUpdated: number;
+  schemaAdded: number;
   separatorsSkipped: number;
   auditItemsCreated: number;
   backupPath?: string | null;
@@ -365,3 +496,16 @@ export type ExportScope =
   | { kind: 'range'; fromPeriod: string; toPeriod: string }
   | { kind: 'full_year'; year: number }
   | { kind: 'clean_template' };
+
+export type IndicatorKey =
+  | 'cuadro'
+  | 'mision'
+  | 'pluriempleo'
+  | 'certificado_medico'
+  | 'licencia_maternidad'
+  | 'contrato_determinado'
+  | 'vacante'
+  | 'sin_ci'
+  | 'auditoria';
+
+export type IndicatorDisplayMode = 'tag' | 'column' | 'hidden';
