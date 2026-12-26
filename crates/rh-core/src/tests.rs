@@ -33,7 +33,7 @@ use crate::service::{
     create_empty_month, delete_catalog_item, delete_month_with_backup, delete_workers,
     get_approved_positions_overview, get_catalogs, get_window_state, list_workers_paginated,
     resequence_card_ids_for_year, save_approved_position, save_salary_scale, save_schema_column,
-    save_worker, save_window_state, set_month_closed,
+    save_window_state, save_worker, set_month_closed,
 };
 
 fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str) -> WorkerRecord {

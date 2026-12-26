@@ -2024,8 +2024,7 @@ pub fn import_workbook_with_options(
                 catalogs_added = upsert_catalog_entries_from_workers(&tx, &parsed.workers)?;
             }
             if options.import_scales {
-                scales_updated =
-                    upsert_scales_from_workers(&tx, &parsed.workers, is_replace)?;
+                scales_updated = upsert_scales_from_workers(&tx, &parsed.workers, is_replace)?;
             }
             tx.commit()?;
         }
@@ -2160,12 +2159,7 @@ pub fn import_workbook_with_options(
     Ok(summaries)
 }
 
-fn insert_worker_row(
-    tx: &Connection,
-    month_id: &str,
-    w: &WorkerRecord,
-    now: &str,
-) -> RhResult<()> {
+fn insert_worker_row(tx: &Connection, month_id: &str, w: &WorkerRecord, now: &str) -> RhResult<()> {
     tx.execute(
         "INSERT INTO workers (
             id, month_id, row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci,
@@ -2692,13 +2686,9 @@ pub fn export_months_with_schema_to_xlsx(
                         }
                         FieldType::Integer => {
                             if let Some(n) = w.fields.get(&col.key).and_then(|v| v.as_i64()) {
+                                let num = n as f64;
                                 sheet
-                                    .write_number_with_format(
-                                        row_cursor,
-                                        col_u16,
-                                        n as f64,
-                                        int_fmt,
-                                    )
+                                    .write_number_with_format(row_cursor, col_u16, num, int_fmt)
                                     .ok();
                             } else {
                                 sheet.write_blank(row_cursor, col_u16, text_fmt).ok();

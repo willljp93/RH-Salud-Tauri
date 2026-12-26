@@ -930,10 +930,7 @@ fn worker_matches_filters(w: &WorkerRecord, f: &ActiveFilters<'_>) -> bool {
         return false;
     }
     if !f.search_q.is_empty() {
-        let card_txt = w
-            .id_tarjeta
-            .map(|c| c.to_string())
-            .unwrap_or_default();
+        let card_txt = w.id_tarjeta.map(|c| c.to_string()).unwrap_or_default();
         let base_match = format!(
             "{} {} {} {} {} {} {} {} {}",
             card_txt,

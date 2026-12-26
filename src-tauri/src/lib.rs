@@ -3,9 +3,9 @@ use std::sync::Mutex;
 
 use rh_core::audit::{list_audit_items, update_audit_status};
 use rh_core::auth::{
-    admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin,
-    change_password, get_system_ui_settings, list_auth_audit_logs, list_login_profiles, list_users,
-    login_session, logout_session, needs_first_run_setup, record_auth_audit, require_admin,
+    admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin, change_password,
+    get_system_ui_settings, list_auth_audit_logs, list_login_profiles, list_users, login_session,
+    logout_session, needs_first_run_setup, record_auth_audit, require_admin,
     require_password_changed, reset_password_with_recovery_code, save_system_ui_settings,
     update_own_avatar, validate_session,
 };
@@ -33,8 +33,8 @@ use rh_core::service::{
     get_approved_positions_overview, get_catalogs, get_dashboard_widgets, get_salary_scales,
     get_schema, get_window_state, list_approved_positions, list_months, list_workers_paginated,
     resequence_card_ids_for_year, reset_database_with_backup, save_approved_position,
-    save_catalog_item, save_dashboard_widgets, save_salary_scale, save_schema_column, save_worker,
-    save_window_state, set_month_closed,
+    save_catalog_item, save_dashboard_widgets, save_salary_scale, save_schema_column,
+    save_window_state, save_worker, set_month_closed,
 };
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -837,10 +837,7 @@ pub fn run() {
                         let _ = win.unmaximize();
                         let w = bounds.width.max(1024);
                         let h = bounds.height.max(640);
-                        let _ = win.set_size(Size::Physical(PhysicalSize {
-                            width: w,
-                            height: h,
-                        }));
+                        let _ = win.set_size(Size::Physical(PhysicalSize { width: w, height: h }));
                         if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
                             let _ = win.set_position(Position::Physical(PhysicalPosition { x, y }));
                         }
