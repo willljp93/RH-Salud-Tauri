@@ -1918,9 +1918,7 @@ fn parse_sheet_rows_positional(
     let opt_idx_estamento = overrides
         .get("estamento")
         .and_then(|s| excel_col_to_index(s));
-    let opt_idx_vinculo = overrides
-        .get("vinculo")
-        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_vinculo = overrides.get("vinculo").and_then(|s| excel_col_to_index(s));
     let opt_idx_plaza = overrides.get("plaza").and_then(|s| excel_col_to_index(s));
     let opt_idx_cert_med = overrides
         .get("certificado_medico")
@@ -2050,9 +2048,8 @@ fn parse_sheet_rows_positional(
                 }
                 Err(err_msg) => {
                     let row_num = idx + 1;
-                    let msg = format!(
-                        "Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero."
-                    );
+                    let msg =
+                        format!("Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero.");
                     row_errors.push(msg.clone());
                     audit_items.push(AuditItem {
                         id: Uuid::new_v4().to_string(),
@@ -2192,9 +2189,8 @@ fn parse_sheet_rows_positional(
                 Ok(v) => Some(v),
                 Err(err_msg) => {
                     let row_num = idx + 1;
-                    let msg = format!(
-                        "Fila {row_num}: monto inválido en 'total_calculado' ({err_msg})."
-                    );
+                    let msg =
+                        format!("Fila {row_num}: monto inválido en 'total_calculado' ({err_msg}).");
                     row_errors.push(msg.clone());
                     audit_items.push(AuditItem {
                         id: Uuid::new_v4().to_string(),
@@ -3268,11 +3264,7 @@ fn write_area_subtotal_row(
             sheet
                 .write_formula_with_format(*cursor, tot_col, formula.as_str(), p.money_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?
-                .set_formula_result(
-                    *cursor,
-                    tot_col,
-                    &format!("{:.2}", p.total.to_excel_f64()),
-                );
+                .set_formula_result(*cursor, tot_col, &format!("{:.2}", p.total.to_excel_f64()));
         } else {
             sheet
                 .write_number_with_format(*cursor, tot_col, p.total.to_excel_f64(), p.money_fmt)
