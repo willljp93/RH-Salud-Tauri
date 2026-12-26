@@ -3633,11 +3633,7 @@ pub fn export_months_with_schema_to_xlsx(
                             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "licencia_maternidad" => {
-                        let txt = if w.licencia_maternidad {
-                            "Sí"
-                        } else {
-                            "No"
-                        };
+                        let txt = if w.licencia_maternidad { "Sí" } else { "No" };
                         sheet
                             .write_string_with_format(row_cursor, col_u16, txt, text_fmt)
                             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;

@@ -804,7 +804,14 @@ pub fn save_catalog_item(
             label = excluded.label,
             sort_order = excluded.sort_order,
             active = excluded.active",
-        params![id, cat_key, code, label, item.sort_order, item.active as i64],
+        params![
+            id,
+            cat_key,
+            code,
+            label,
+            item.sort_order,
+            item.active as i64
+        ],
     )
     .map_err(|e| RhError::Conflict(format!("No se pudo guardar en catálogo: {e}")))?;
 
