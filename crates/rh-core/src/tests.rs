@@ -209,20 +209,20 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
 
     let bad_pw = change_password(&mut conn, &s2.token, "ClaveIncorrecta", "NuevaClave2026!");
     assert!(bad_pw.is_err());
-    let changed = change_password(&mut conn, &s2.token, "ClaveSegura2025", "NuevaClave2026!")
-        .unwrap();
+    let changed =
+        change_password(&mut conn, &s2.token, "ClaveSegura2025", "NuevaClave2026!").unwrap();
     assert!(validate_session(&conn, &s2.token).is_ok());
     assert!(validate_session(&conn, &boot.session.token).is_err());
 
     // Usar el código regenerado funciona una vez y devuelve uno nuevo
     let rec1 = &changed.new_recovery_code;
-    let reset1 = reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "FinalClave2027!")
-        .unwrap();
+    let reset1 =
+        reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "FinalClave2027!")
+            .unwrap();
     assert_ne!(reset1.new_recovery_code, changed.new_recovery_code);
 
     // Reutilizar el código anterior falla (un solo uso)
-    let reused =
-        reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "OtraClave9999");
+    let reused = reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "OtraClave9999");
     assert!(reused.is_err());
 
     // El nuevo código regenerado sí funciona en el siguiente uso

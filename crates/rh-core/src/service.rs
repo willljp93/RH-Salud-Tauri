@@ -1301,8 +1301,14 @@ fn cmp_worker_by_column(a: &WorkerRecord, b: &WorkerRecord, col: &str) -> std::c
             }
             (Some(serde_json::Value::Bool(ba)), Some(serde_json::Value::Bool(bb))) => ba.cmp(bb),
             (Some(va), Some(vb)) => {
-                let sa = va.as_str().map(|s| s.to_lowercase()).unwrap_or_else(|| va.to_string());
-                let sb = vb.as_str().map(|s| s.to_lowercase()).unwrap_or_else(|| vb.to_string());
+                let sa = va
+                    .as_str()
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| va.to_string());
+                let sb = vb
+                    .as_str()
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| vb.to_string());
                 sa.cmp(&sb)
             }
             (None, Some(_)) => std::cmp::Ordering::Less,
@@ -1350,7 +1356,12 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
         .filter(|w| worker_matches_filters(w, &filters))
         .collect();
 
-    if let Some(sort_col) = query.sort_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sort_col) = query
+        .sort_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let desc = query
             .sort_dir
             .as_deref()
