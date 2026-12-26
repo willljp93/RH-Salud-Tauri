@@ -2854,10 +2854,9 @@ pub fn import_workbook_with_options(
 
                 let mut vacant_queues: HashMap<(String, String, String), VecDeque<String>> =
                     HashMap::new();
-                let mut occ_no_ci_queues: HashMap<
-                    (String, String, String, String),
-                    VecDeque<(String, Option<i64>)>,
-                > = HashMap::new();
+                type OccNoCiQueues =
+                    HashMap<(String, String, String, String), VecDeque<(String, Option<i64>)>>;
+                let mut occ_no_ci_queues: OccNoCiQueues = HashMap::new();
                 {
                     let mut v_stmt = tx.prepare(
                         "SELECT id, nombre, estamento, cargo, plaza, plaza_ocupada, id_tarjeta
@@ -3264,7 +3263,7 @@ fn write_area_subtotal_row(
             sheet
                 .write_formula_with_format(*cursor, tot_col, formula.as_str(), p.money_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?
-                .set_formula_result(*cursor, tot_col, &format!("{:.2}", p.total.to_excel_f64()));
+                .set_formula_result(*cursor, tot_col, format!("{:.2}", p.total.to_excel_f64()));
         } else {
             sheet
                 .write_number_with_format(*cursor, tot_col, p.total.to_excel_f64(), p.money_fmt)
@@ -3645,7 +3644,7 @@ pub fn export_months_with_schema_to_xlsx(
                                 .set_formula_result(
                                     row_cursor,
                                     col_u16,
-                                    &format!("{:.2}", w.calculated_total_cents.to_excel_f64()),
+                                    format!("{:.2}", w.calculated_total_cents.to_excel_f64()),
                                 );
                         } else {
                             sheet
@@ -3799,7 +3798,7 @@ pub fn export_months_with_schema_to_xlsx(
                         .set_formula_result(
                             row_cursor,
                             tot_col,
-                            &format!("{:.2}", grand_total.to_excel_f64()),
+                            format!("{:.2}", grand_total.to_excel_f64()),
                         );
                 } else {
                     sheet

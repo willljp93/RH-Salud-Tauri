@@ -1622,8 +1622,10 @@ fn idempotent_double_merge_preserves_vacants_card_ids_and_audit() {
         .unwrap()
         .id
         .clone();
-    update_audit_status(&mut conn, &admin, &[grp_aud.clone()], AuditStatus::Applied).unwrap();
-    update_audit_status(&mut conn, &admin, &[mis_aud.clone()], AuditStatus::Ignored).unwrap();
+    let grp_slice = std::slice::from_ref(&grp_aud);
+    update_audit_status(&mut conn, &admin, grp_slice, AuditStatus::Applied).unwrap();
+    let mis_slice = std::slice::from_ref(&mis_aud);
+    update_audit_status(&mut conn, &admin, mis_slice, AuditStatus::Ignored).unwrap();
 
     // Segundo merge idéntico: NO duplica vacantes, conserva id_tarjeta y estados de auditoría
     import_workbook_with_options(&mut conn, &db_path, &admin, &xlsx_path, mappings, opts).unwrap();
