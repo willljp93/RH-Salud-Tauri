@@ -2027,7 +2027,7 @@ fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
     let c_kpi = dash
         .kpis
         .iter()
-        .find(|k| k.widget_id == "kpi-trab")
+        .find(|k| k.widget_id == "kpi-plazas")
         .unwrap();
     assert_eq!(c_kpi.value, 3);
     let ch = dash

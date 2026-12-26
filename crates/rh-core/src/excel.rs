@@ -476,6 +476,7 @@ fn infer_column_field_type(header_text: &str, cells: &[&Data]) -> FieldType {
     let mut int_hits = 0_usize;
     let mut dec_hits = 0_usize;
     let mut money_hits = 0_usize;
+    let mut numeric_hits = 0_usize;
 
     for cell in cells {
         let raw = cell_to_text(cell);
@@ -503,8 +504,12 @@ fn infer_column_field_type(header_text: &str, cells: &[&Data]) -> FieldType {
             ci_hits += 1;
         }
         match cell {
-            Data::Int(_) => int_hits += 1,
+            Data::Int(_) => {
+                int_hits += 1;
+                numeric_hits += 1;
+            }
             Data::Float(f) if f.is_finite() => {
+                numeric_hits += 1;
                 if f.fract() == 0.0 {
                     int_hits += 1;
                 } else {
@@ -516,11 +521,14 @@ fn infer_column_field_type(header_text: &str, cells: &[&Data]) -> FieldType {
                 let t = s.trim();
                 if t.parse::<i64>().is_ok() {
                     int_hits += 1;
+                    numeric_hits += 1;
                 } else if t.replace(',', ".").parse::<f64>().is_ok() {
                     dec_hits += 1;
                     money_hits += 1;
+                    numeric_hits += 1;
                 } else if MoneyCents::parse_cuban(t).is_ok() {
                     money_hits += 1;
+                    numeric_hits += 1;
                 }
             }
             _ => {}
@@ -546,8 +554,7 @@ fn infer_column_field_type(header_text: &str, cells: &[&Data]) -> FieldType {
         return FieldType::Boolean;
     }
 
-    let numeric_total = int_hits + dec_hits + money_hits;
-    if numeric_total == non_empty {
+    if numeric_hits == non_empty {
         if hdr_norm.contains('%')
             || hdr_norm.contains("porc")
             || hdr_norm.contains("tasa")
