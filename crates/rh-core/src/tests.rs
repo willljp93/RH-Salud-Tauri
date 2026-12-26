@@ -23,18 +23,22 @@ use crate::excel::{
     import_workbook_with_options, parse_sheet_rows, preview_xlsx, SeparatorKind,
 };
 use crate::models::{
-    AdminUserSaveInput, ApprovedPosition, AuditItem, AuditSeverity, AuditStatus, DashboardFilter,
-    ExportScope, FieldType, ImportExecutionOptions, ImportSheetMapping, Role, SalaryScale,
-    SchemaColumn, SystemUiSettings, WindowStateConfig, WorkerQuery, WorkerRecord, ESTAMENTOS,
+    AdminUserSaveInput, ApprovedPosition, AuditItem, AuditSeverity, AuditStatus, CatalogItem,
+    DashboardFilter, DashboardWidget, ExportScope, FieldType, ImportExecutionOptions,
+    ImportSheetMapping, Role, SalaryScale, SchemaColumn, SystemUiSettings, WindowStateConfig,
+    WorkerQuery, WorkerRecord, ESTAMENTOS,
 };
 use crate::money::MoneyCents;
 use crate::service::{
-    apply_salary_scales_to_open_months, compare_months, compute_dashboard_summary, copy_month,
-    create_empty_month, delete_catalog_item, delete_month_with_backup, delete_workers,
-    get_approved_positions_overview, get_catalogs, get_window_state, list_workers_paginated,
-    resequence_card_ids_for_year, save_approved_position, save_salary_scale, save_schema_column,
+    apply_salary_scales_to_open_months, clear_month_with_backup, compare_months,
+    compute_dashboard_summary, copy_month, create_empty_month, delete_catalog_item,
+    delete_month_with_backup, delete_schema_column, delete_workers,
+    get_approved_positions_overview, get_catalogs, get_schema, get_window_state,
+    list_workers_paginated, resequence_card_ids_for_year, save_approved_position,
+    save_catalog_item, save_dashboard_widgets, save_salary_scale, save_schema_column,
     save_window_state, save_worker, set_month_closed,
 };
+use rust_xlsxwriter::Workbook;
 
 fn sample_worker(id: &str, month_id: &str, ci: &str, plaza: &str, vinculo: &str) -> WorkerRecord {
     let mut fields = BTreeMap::new();
@@ -102,8 +106,8 @@ fn group_normalizer_flags_x1_and_x() {
     assert!(warn.is_some());
 
     let (norm2, warn2) = normalize_grupo("x");
-    assert_eq!(norm2, "XI");
-    assert!(warn2.is_some());
+    assert_eq!(norm2, "X");
+    assert!(warn2.is_none());
 
     let (ok, none) = normalize_grupo("XV");
     assert_eq!(ok, "XV");
@@ -179,11 +183,12 @@ fn separator_rows_never_become_workers() {
 
 #[test]
 fn auth_bootstrap_session_change_recovery_and_rbac() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
 
     assert!(needs_first_run_setup(&conn).unwrap());
-    let boot = bootstrap_admin(&conn, "admin_test", "Administrador", "ClaveSegura2025").unwrap();
+    let boot =
+        bootstrap_admin(&mut conn, "admin_test", "Administrador", "ClaveSegura2025").unwrap();
     assert!(!needs_first_run_setup(&conn).unwrap());
 
     let admin = boot.session.user.clone();
@@ -194,7 +199,7 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
     assert!(require_admin(&admin).is_ok());
 
     // Segunda llamada a bootstrap queda bloqueada
-    let dup_boot = bootstrap_admin(&conn, "otro", "Otro", "ClaveSegura2025");
+    let dup_boot = bootstrap_admin(&mut conn, "otro", "Otro", "ClaveSegura2025");
     assert!(dup_boot.is_err());
 
     // Dos sesiones activas: cambiar clave debe invalidar la otra sesión y devolver nuevo código
@@ -202,25 +207,27 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
     assert!(validate_session(&conn, &boot.session.token).is_ok());
     assert!(validate_session(&conn, &s2.token).is_ok());
 
-    let bad_pw = change_password(&conn, &s2.token, "ClaveIncorrecta", "NuevaClave2026!");
+    let bad_pw = change_password(&mut conn, &s2.token, "ClaveIncorrecta", "NuevaClave2026!");
     assert!(bad_pw.is_err());
-    let changed = change_password(&conn, &s2.token, "ClaveSegura2025", "NuevaClave2026!").unwrap();
+    let changed = change_password(&mut conn, &s2.token, "ClaveSegura2025", "NuevaClave2026!")
+        .unwrap();
     assert!(validate_session(&conn, &s2.token).is_ok());
     assert!(validate_session(&conn, &boot.session.token).is_err());
 
     // Usar el código regenerado funciona una vez y devuelve uno nuevo
     let rec1 = &changed.new_recovery_code;
-    let reset1 =
-        reset_password_with_recovery_code(&conn, "admin_test", rec1, "FinalClave2027!").unwrap();
+    let reset1 = reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "FinalClave2027!")
+        .unwrap();
     assert_ne!(reset1.new_recovery_code, changed.new_recovery_code);
 
     // Reutilizar el código anterior falla (un solo uso)
-    let reused = reset_password_with_recovery_code(&conn, "admin_test", rec1, "OtraClave9999");
+    let reused =
+        reset_password_with_recovery_code(&mut conn, "admin_test", rec1, "OtraClave9999");
     assert!(reused.is_err());
 
     // El nuevo código regenerado sí funciona en el siguiente uso
     let rec2 = &reset1.new_recovery_code;
-    reset_password_with_recovery_code(&conn, "admin_test", rec2, "ClaveFinal2028!").unwrap();
+    reset_password_with_recovery_code(&mut conn, "admin_test", rec2, "ClaveFinal2028!").unwrap();
     let logged = login_session(&conn, "admin_test", "ClaveFinal2028!").unwrap();
 
     // Logout invalida el token de inmediato
@@ -229,7 +236,7 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
 
     // Crear usuario deshabilitado impide entrar
     let created_reader = admin_save_user(
-        &conn,
+        &mut conn,
         &admin,
         AdminUserSaveInput {
             id: None,
@@ -268,7 +275,7 @@ fn auth_bootstrap_session_change_recovery_and_rbac() {
 fn pluriempleo_same_ci_distinct_plazas_and_duplicate_rejection() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -326,7 +333,7 @@ fn months_copy_close_scales_and_delete_cascade() {
     let db_path = tmp_dir.join("test.sqlite");
     let mut conn = open_database(&db_path).unwrap();
 
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -363,7 +370,9 @@ fn months_copy_close_scales_and_delete_cascade() {
     assert_eq!(updated, 1);
 
     // Eliminar m2 crea respaldo verificado y limpia trabajadores sin huérfanos
-    let backup = delete_month_with_backup(&mut conn, &db_path, &admin, &m2.month_id, None).unwrap();
+    let backup =
+        delete_month_with_backup(&mut conn, &db_path, &admin, &m2.month_id, "ELIMINAR MES")
+            .unwrap();
     assert!(backup.integrity_ok);
     let remaining_m2: i64 = conn
         .query_row(
@@ -383,7 +392,7 @@ fn verified_backup_blocks_tampered_copy_and_excel_roundtrip_works() {
     fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("test.sqlite");
     let mut conn = open_database(&db_path).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -500,7 +509,7 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
     fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("rt.sqlite");
     let mut conn = open_database(&db_path).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -659,15 +668,15 @@ fn excel_full_roundtrip_all_types_and_pluriempleo() {
 
 #[test]
 fn must_change_password_blocks_protected_commands_and_revokes_others() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
 
     let created = admin_save_user(
-        &conn,
+        &mut conn,
         &admin,
         AdminUserSaveInput {
             id: None,
@@ -694,14 +703,14 @@ fn must_change_password_blocks_protected_commands_and_revokes_others() {
         Err(RhError::MustChangePassword(_))
     ));
 
-    change_password(&conn, &s1.token, &temp_pwd, "NuevaClave2029!").unwrap();
+    change_password(&mut conn, &s1.token, &temp_pwd, "NuevaClave2029!").unwrap();
     let refreshed = validate_session(&conn, &s1.token).unwrap();
     assert!(!refreshed.must_change_password);
     assert!(require_admin(&refreshed).is_ok());
     assert!(validate_session(&conn, &s2.token).is_err());
 
     // Reset admin vuelve a activar must_change_password
-    let reset = admin_reset_user_password(&conn, &admin, &refreshed.id, None).unwrap();
+    let reset = admin_reset_user_password(&mut conn, &admin, &refreshed.id, None).unwrap();
     let temp2 = reset.temporary_password.unwrap();
     let s3 = login_session(&conn, "nuevo_adm", &temp2).unwrap();
     assert!(s3.user.must_change_password);
@@ -711,7 +720,7 @@ fn must_change_password_blocks_protected_commands_and_revokes_others() {
 fn full_month_subtotals_and_dashboard_filter_consistency() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -770,7 +779,7 @@ fn full_month_subtotals_and_dashboard_filter_consistency() {
 fn worker_edit_preserves_untouched_fields_and_validates_types() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -837,7 +846,7 @@ fn worker_edit_preserves_untouched_fields_and_validates_types() {
 fn catalog_delete_in_use_conflicts_and_honest_audit_batch() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -913,7 +922,7 @@ fn backup_restore_roundtrip_and_corrupt_rejection() {
     fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("live.sqlite");
     let mut conn = open_database(&db_path).unwrap();
-    let boot = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025").unwrap();
+    let boot = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025").unwrap();
     let admin = boot.session.user;
 
     let m1 = create_empty_month(&conn, &admin, "2025-01", "Enero 2025").unwrap();
@@ -960,9 +969,9 @@ fn backup_restore_roundtrip_and_corrupt_rejection() {
 
 #[test]
 fn hashed_session_tokens_and_progressive_rate_limit() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let boot = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025").unwrap();
+    let boot = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025").unwrap();
     let stored_hash: String = conn
         .query_row("SELECT token_hash FROM sessions LIMIT 1", [], |r| r.get(0))
         .unwrap();
@@ -1034,7 +1043,7 @@ fn migration_v2_to_v3_hashes_existing_plaintext_tokens() {
 fn vacant_plazas_empty_ci_and_missing_ci_audit() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -1091,7 +1100,7 @@ fn vacant_plazas_empty_ci_and_missing_ci_audit() {
 fn card_ids_assigned_per_year_preserved_on_copy_and_resequenced() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -1160,7 +1169,7 @@ fn cuadros_separator_sets_flag_and_analyze_import_options_work() {
     fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("imp.sqlite");
     let mut conn = open_database(&db_path).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -1187,7 +1196,7 @@ fn cuadros_separator_sets_flag_and_analyze_import_options_work() {
 
     // Analizar sobre BD limpia detecta áreas/cargos nuevos y diferencia
     m_src = create_empty_month(&conn, &admin, "2026-04", "Abril 2026").unwrap();
-    let analysis = analyze_xlsx_with_db(&conn, &xlsx_path, None).unwrap();
+    let analysis = analyze_xlsx_with_db(&conn, &xlsx_path, None, None).unwrap();
     assert_eq!(analysis.len(), 1);
     assert_eq!(analysis[0].cuadros_count, 1);
     assert!(analysis[0].preview_workers[0].certificado_medico);
@@ -1211,6 +1220,7 @@ fn cuadros_separator_sets_flag_and_analyze_import_options_work() {
             import_schema: false,
             strategy: "replace".into(),
             legacy_cuadro_area: Some("Administrativos".into()),
+            expected_file_sha256: Some(analysis[0].file_sha256.clone()),
         },
     )
     .unwrap();
@@ -1224,7 +1234,7 @@ fn cuadros_separator_sets_flag_and_analyze_import_options_work() {
 fn approved_positions_crud_and_overview_gap() {
     let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let admin = bootstrap_admin(&conn, "root", "Admin", "ClaveSegura2025")
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
         .unwrap()
         .session
         .user;
@@ -1255,9 +1265,9 @@ fn approved_positions_crud_and_overview_gap() {
 
 #[test]
 fn login_profiles_avatar_and_settings_roundtrip() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn).unwrap();
-    let boot = bootstrap_admin(&conn, "root", "Directora RH", "ClaveSegura2025").unwrap();
+    let boot = bootstrap_admin(&mut conn, "root", "Directora RH", "ClaveSegura2025").unwrap();
 
     let profiles = list_login_profiles(&conn).unwrap();
     assert_eq!(profiles.len(), 1);
@@ -1295,3 +1305,963 @@ fn login_profiles_avatar_and_settings_roundtrip() {
     assert_eq!(loaded_win.width, 1440);
     assert!(!loaded_win.maximized);
 }
+
+#[test]
+fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_feb_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("feb.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let xlsx_path = tmp_dir.join("febrero_ficticio.xlsx");
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("FEBRERO 2026").unwrap();
+
+    // Encabezado doble estilo FEBRERO A-AA (columnas I-L y R-S sin texto, G/O/T/W/X ocultas)
+    ws.write_string(0, 0, "PLANILLA FICTICIA INSTITUCIÓN DEMO")
+        .unwrap();
+    let hdr_row1 = [
+        (0_u16, "Nombre y Apellidos"),
+        (1, "Cat."),
+        (2, "Grupo"),
+        (3, "CI"),
+        (4, "Cargo"),
+        (5, "Sal. Escala"),
+        (7, "Antigüedad"),
+        (12, "CLA"),
+        (13, "Noct."),
+        (15, "Maestría"),
+        (16, "Cat. Docente"),
+        (20, "Pac. Hosp"),
+        (21, "C. Espc"),
+        (24, "Guayabo"),
+        (25, "Total"),
+        (26, "Auxiliar AA"),
+        (27, "Bono Guardias"),
+    ];
+    for (c, lbl) in hdr_row1 {
+        ws.write_string(1, c, lbl).unwrap();
+    }
+    ws.write_string(2, 6, "Años").unwrap();
+    ws.write_string(2, 14, "SIUM").unwrap();
+    for hidden_col in [6_u16, 14, 19, 22, 23] {
+        ws.set_column_hidden(hidden_col).unwrap();
+    }
+
+    let mut r = 3_u32;
+    ws.write_string(r, 0, "CUADROS (2)").unwrap();
+    r += 1;
+    for i in 0..2_u32 {
+        ws.write_string(r, 0, format!("Dirigente Ficticio {i}"))
+            .unwrap();
+        ws.write_string(r, 1, "C").unwrap();
+        ws.write_string(r, 2, "XIX").unwrap();
+        ws.write_string(r, 3, format!("810101000{:02}", i))
+            .unwrap();
+        ws.write_string(r, 4, "Director Ficticio").unwrap();
+        ws.write_number(r, 5, 5000.0).unwrap();
+        ws.write_number(r, 6, 12.0).unwrap(); // G oculta: años, no suma
+        ws.write_number(r, 8, 50.0).unwrap(); // I sin texto
+        ws.write_number(r, 9, 25.0).unwrap(); // J sin texto
+        ws.write_number(r, 10, 15.0).unwrap(); // K sin texto
+        ws.write_number(r, 11, 10.0).unwrap(); // L sin texto
+        ws.write_number(r, 14, 100.0).unwrap(); // O (SIUM) oculta, suma
+        ws.write_number(r, 17, 20.0).unwrap(); // R sin texto
+        ws.write_number(r, 18, 30.0).unwrap(); // S sin texto
+        ws.write_number(r, 19, 40.0).unwrap(); // T (AS DOC) oculta, suma
+        ws.write_number(r, 22, 12.0).unwrap(); // W (G. ELEC) oculta, suma
+        ws.write_number(r, 23, 8.0).unwrap(); // X (Ptes. Hosp X) oculta, suma
+        ws.write_number(r, 25, 5310.0).unwrap(); // Total exacto
+        ws.write_string(r, 26, "No importar AA").unwrap();
+        ws.write_number(r, 27, 150.5).unwrap(); // AB extra dinero
+        r += 1;
+    }
+
+    ws.write_string(r, 0, "MÉDICOS (402)").unwrap();
+    r += 1;
+    for i in 0..402_u32 {
+        ws.write_string(r, 0, format!("Médico Ficticio {i}"))
+            .unwrap();
+        ws.write_string(r, 1, "T").unwrap();
+        ws.write_string(r, 2, "X").unwrap();
+        ws.write_string(r, 3, format!("850202{:05}", i)).unwrap();
+        ws.write_string(r, 4, "Médico Especialista").unwrap();
+        ws.write_number(r, 5, 4500.0).unwrap();
+        ws.write_number(r, 25, 4500.0).unwrap();
+        ws.write_number(r, 27, 80.0).unwrap();
+        r += 1;
+    }
+    for _ in 0..2_u32 {
+        ws.write_string(r, 0, "VACANTE").unwrap();
+        ws.write_string(r, 1, "T").unwrap();
+        ws.write_string(r, 2, "XV").unwrap();
+        ws.write_string(r, 4, "Médico Especialista").unwrap();
+        ws.write_number(r, 5, 4500.0).unwrap();
+        ws.write_number(r, 25, 4500.0).unwrap();
+        r += 1;
+    }
+    ws.write_string(r, 0, "SUBTOTAL MÉDICOS").unwrap();
+    r += 1;
+    ws.write_string(r, 0, "TOTAL GENERAL").unwrap();
+    wb.save(&xlsx_path).unwrap();
+
+    let mut targets = BTreeMap::new();
+    targets.insert("FEBRERO 2026".to_string(), "2026-09".to_string());
+    let analysis = analyze_xlsx_with_db(&conn, &xlsx_path, None, Some(&targets)).unwrap();
+    assert_eq!(analysis.len(), 1);
+    let a = &analysis[0];
+    assert_eq!(a.estimated_workers, 406);
+    assert_eq!(a.vacant_count, 2);
+    assert_eq!(a.cuadros_count, 2);
+    assert_eq!(a.legacy_cuadro_rows, 2);
+    assert_eq!(a.diff_vs_db.as_ref().unwrap().period, "2026-09");
+    assert_eq!(a.preview_workers[0].estamento, "Sin clasificar");
+    assert_eq!(a.preview_workers[0].calculated_total_cents.0, 531_000);
+
+    // El análisis debe detectar AB como FieldType::Money
+    let ab_col = a
+        .detected_columns
+        .iter()
+        .find(|c| c.letter == "AB")
+        .unwrap();
+    assert_eq!(ab_col.inferred_type, Some(FieldType::Money));
+
+    // SHA-256 obsoleto se rechaza explícitamente
+    let stale_err = import_workbook_with_options(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        vec![ImportSheetMapping {
+            sheet_name: "FEBRERO 2026".into(),
+            target_period: "2026-09".into(),
+            selected: true,
+            replace_existing: true,
+            column_overrides: BTreeMap::new(),
+        }],
+        ImportExecutionOptions {
+            import_month: true,
+            import_catalogs: true,
+            import_scales: false,
+            import_schema: true,
+            strategy: "replace".into(),
+            legacy_cuadro_area: None,
+            expected_file_sha256: Some("hash_incorrecto".into()),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(stale_err, RhError::Conflict(_)));
+
+    // Confirmar con SHA-256 vigente y legacy_cuadro_area = None -> "Sin clasificar"
+    let summary = import_workbook_with_options(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        vec![ImportSheetMapping {
+            sheet_name: "FEBRERO 2026".into(),
+            target_period: "2026-09".into(),
+            selected: true,
+            replace_existing: true,
+            column_overrides: BTreeMap::new(),
+        }],
+        ImportExecutionOptions {
+            import_month: true,
+            import_catalogs: true,
+            import_scales: false,
+            import_schema: true,
+            strategy: "replace".into(),
+            legacy_cuadro_area: None,
+            expected_file_sha256: Some(a.file_sha256.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary[0].imported_workers, 406);
+    assert!(summary[0].backup_path.is_some());
+
+    let schema = get_schema(&conn).unwrap();
+    let ab_schema = schema.iter().find(|c| c.key == "imp_bono_guardias").unwrap();
+    assert_eq!(ab_schema.field_type, FieldType::Money);
+    assert!(!schema.iter().any(|c| c.excel_col.as_deref() == Some("AA")));
+
+    let page = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: summary[0].month_id.clone(),
+            search: Some("Dirigente Ficticio 0".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.items[0].estamento, "Sin clasificar");
+    assert_eq!(page.items[0].calculated_total_cents.0, 531_000);
+    // Grupo "X" en médicos no genera hallazgo de normalización
+    let med_x = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: summary[0].month_id.clone(),
+            search: Some("Médico Ficticio 0".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(med_x.items[0].grupo, "X");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn idempotent_double_merge_preserves_vacants_card_ids_and_audit() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_mrg_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("merge.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let xlsx_path = tmp_dir.join("planilla_merge.xlsx");
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("ENERO 2026").unwrap();
+    ws.write_string(0, 0, "PLANTILLA FICTICIA").unwrap();
+    ws.write_string(1, 0, "Nombre y Apellidos").unwrap();
+    ws.write_string(1, 3, "CI").unwrap();
+    ws.write_string(1, 5, "Sal. Escala").unwrap();
+    ws.write_string(1, 25, "Total").unwrap();
+    ws.write_string(2, 0, "MÉDICOS (4)").unwrap();
+
+    // Trabajador 1 con grupo X1 (auditoría corregible)
+    ws.write_string(3, 0, "Persona Merge Uno").unwrap();
+    ws.write_string(3, 1, "T").unwrap();
+    ws.write_string(3, 2, "X1").unwrap();
+    ws.write_string(3, 3, "90010112345").unwrap();
+    ws.write_string(3, 4, "Médico").unwrap();
+    ws.write_number(3, 5, 4500.0).unwrap();
+    ws.write_number(3, 25, 4500.0).unwrap();
+
+    // Trabajador 2 con total descuadrado (auditoría para ignorar)
+    ws.write_string(4, 0, "Persona Merge Dos").unwrap();
+    ws.write_string(4, 1, "T").unwrap();
+    ws.write_string(4, 2, "XV").unwrap();
+    ws.write_string(4, 3, "91020254321").unwrap();
+    ws.write_string(4, 4, "Médico").unwrap();
+    ws.write_number(4, 5, 4500.0).unwrap();
+    ws.write_number(4, 25, 4900.0).unwrap();
+
+    // Dos plazas vacantes con CI vacío
+    for r in [5_u32, 6_u32] {
+        ws.write_string(r, 0, "VACANTE").unwrap();
+        ws.write_string(r, 1, "T").unwrap();
+        ws.write_string(r, 2, "XV").unwrap();
+        ws.write_string(r, 4, "Médico").unwrap();
+        ws.write_number(r, 5, 4500.0).unwrap();
+        ws.write_number(r, 25, 4500.0).unwrap();
+    }
+    wb.save(&xlsx_path).unwrap();
+
+    let mappings = vec![ImportSheetMapping {
+        sheet_name: "ENERO 2026".into(),
+        target_period: "2026-01".into(),
+        selected: true,
+        replace_existing: false,
+        column_overrides: BTreeMap::new(),
+    }];
+    let opts = ImportExecutionOptions {
+        import_month: true,
+        import_catalogs: false,
+        import_scales: false,
+        import_schema: false,
+        strategy: "merge".into(),
+        legacy_cuadro_area: None,
+        expected_file_sha256: None,
+    };
+
+    let s1 = import_workbook_with_options(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        mappings.clone(),
+        opts.clone(),
+    )
+    .unwrap();
+    let mid = s1[0].month_id.clone();
+
+    let p1 = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: mid.clone(),
+            include_vacantes: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(p1.total_count, 4);
+    let cid_uno = p1
+        .items
+        .iter()
+        .find(|w| w.ci == "90010112345")
+        .unwrap()
+        .id_tarjeta;
+    assert!(cid_uno.is_some());
+
+    // Aplicar 1 hallazgo e ignorar 1 hallazgo
+    let auds = crate::audit::list_audit_items(&conn, Some(&mid)).unwrap();
+    let grp_aud = auds
+        .iter()
+        .find(|a| a.kind == "group_normalized")
+        .unwrap()
+        .id
+        .clone();
+    let mis_aud = auds
+        .iter()
+        .find(|a| a.kind == "total_mismatch")
+        .unwrap()
+        .id
+        .clone();
+    update_audit_status(&mut conn, &admin, &[grp_aud.clone()], AuditStatus::Applied).unwrap();
+    update_audit_status(&mut conn, &admin, &[mis_aud.clone()], AuditStatus::Ignored).unwrap();
+
+    // Segundo merge idéntico: NO duplica vacantes, conserva id_tarjeta y estados de auditoría
+    import_workbook_with_options(&mut conn, &db_path, &admin, &xlsx_path, mappings, opts).unwrap();
+    let p2 = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: mid.clone(),
+            include_vacantes: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(p2.total_count, 4);
+    assert_eq!(
+        p2.items
+            .iter()
+            .find(|w| w.ci == "90010112345")
+            .unwrap()
+            .id_tarjeta,
+        cid_uno
+    );
+    let auds_after = crate::audit::list_audit_items(&conn, Some(&mid)).unwrap();
+    assert_eq!(
+        auds_after
+            .iter()
+            .find(|a| a.id == grp_aud)
+            .unwrap()
+            .status,
+        AuditStatus::Applied
+    );
+    assert_eq!(
+        auds_after
+            .iter()
+            .find(|a| a.id == mis_aud)
+            .unwrap()
+            .status,
+        AuditStatus::Ignored
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn column_overrides_validation_and_mode_scale_diffs() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_scl_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("scales.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let xlsx_path = tmp_dir.join("escalas_moda.xlsx");
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("MARZO 2026").unwrap();
+    ws.write_string(0, 0, "ESCALAS FICTICIAS").unwrap();
+    ws.write_string(1, 0, "Nombre y Apellidos").unwrap();
+    ws.write_string(1, 3, "CI").unwrap();
+    ws.write_string(1, 5, "Sal. Escala").unwrap();
+    ws.write_string(1, 25, "Total").unwrap();
+    ws.write_string(2, 0, "MÉDICOS (5)").unwrap();
+
+    // 4 filas con 5200 (moda) y 1 outlier con 9900
+    for i in 0..5_u32 {
+        let sal = if i < 4 { 5200.0 } else { 9900.0 };
+        ws.write_string(3 + i, 0, format!("Doc Moda {i}"))
+            .unwrap();
+        ws.write_string(3 + i, 1, "T").unwrap();
+        ws.write_string(3 + i, 2, "XV").unwrap();
+        ws.write_string(3 + i, 3, format!("880101{:05}", i))
+            .unwrap();
+        ws.write_string(3 + i, 4, "Médico").unwrap();
+        ws.write_number(3 + i, 5, sal).unwrap();
+        ws.write_number(3 + i, 25, sal).unwrap();
+    }
+    wb.save(&xlsx_path).unwrap();
+
+    // Override inválido (no letra de columna) debe rechazarse
+    let mut bad_ov = BTreeMap::new();
+    let mut bad_sheet = BTreeMap::new();
+    bad_sheet.insert("nombre".to_string(), "1A".to_string());
+    bad_ov.insert("MARZO 2026".to_string(), bad_sheet);
+    assert!(matches!(
+        analyze_xlsx_with_db(&conn, &xlsx_path, Some(&bad_ov), None),
+        Err(RhError::Validation(_))
+    ));
+
+    let analysis = analyze_xlsx_with_db(&conn, &xlsx_path, None, None).unwrap();
+    let xv_diff = analysis[0]
+        .scale_diffs
+        .iter()
+        .find(|s| s.grupo == "XV")
+        .unwrap();
+    assert_eq!(xv_diff.detected_cents.0, 520_000);
+    assert_eq!(xv_diff.conflict_values_cents.len(), 2);
+
+    import_workbook_with_options(
+        &mut conn,
+        &db_path,
+        &admin,
+        &xlsx_path,
+        vec![ImportSheetMapping {
+            sheet_name: "MARZO 2026".into(),
+            target_period: "2026-03".into(),
+            selected: true,
+            replace_existing: true,
+            column_overrides: BTreeMap::new(),
+        }],
+        ImportExecutionOptions {
+            import_month: false,
+            import_catalogs: false,
+            import_scales: true,
+            import_schema: false,
+            strategy: "replace".into(),
+            legacy_cuadro_area: None,
+            expected_file_sha256: Some(analysis[0].file_sha256.clone()),
+        },
+    )
+    .unwrap();
+
+    let scales = crate::service::get_salary_scales(&conn).unwrap();
+    let xv = scales.iter().find(|s| s.grupo == "XV").unwrap();
+    assert_eq!(xv.salario_escala_cents.0, 520_000);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn closed_months_danger_confirmations_and_cross_year_card_isolation() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_cls_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("closed.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let m25 = create_empty_month(&conn, &admin, "2025-12", "Diciembre 2025").unwrap();
+    let w_a = save_worker(
+        &mut conn,
+        &admin,
+        sample_worker("", &m25.month_id, "80010112345", "Plantilla", "Plantilla"),
+    )
+    .unwrap();
+    assert_eq!(w_a.id_tarjeta, Some(1));
+
+    // Mes 2026-01 ocupado con otro ID, luego cerrado
+    let m26_jan = create_empty_month(&conn, &admin, "2026-01", "Enero 2026").unwrap();
+    let w_jan = save_worker(
+        &mut conn,
+        &admin,
+        sample_worker("", &m26_jan.month_id, "81010154321", "Plantilla", "Plantilla"),
+    )
+    .unwrap();
+    assert_eq!(w_jan.id_tarjeta, Some(1));
+
+    let tx = conn.transaction().unwrap();
+    save_audit_items(
+        &tx,
+        &[AuditItem {
+            id: "aud-closed-1".into(),
+            month_id: m26_jan.month_id.clone(),
+            worker_id: Some(w_jan.id.clone()),
+            worker_name: w_jan.nombre.clone(),
+            ci: w_jan.ci.clone(),
+            kind: "group_normalized".into(),
+            severity: AuditSeverity::Warning,
+            message: "X1 -> XI".into(),
+            field_key: Some("grupo".into()),
+            current_value: "X1".into(),
+            suggested_value: Some("XI".into()),
+            status: AuditStatus::Open,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        }],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    set_month_closed(&conn, &admin, &m26_jan.month_id, true).unwrap();
+
+    // Auditoría en mes cerrado bloqueada incluso para ignorar o reabrir
+    let ig_closed = update_audit_status(
+        &mut conn,
+        &admin,
+        &["aud-closed-1".into()],
+        AuditStatus::Ignored,
+    )
+    .unwrap();
+    assert_eq!(ig_closed.error_count, 1);
+    assert_eq!(ig_closed.ignored_count, 0);
+
+    // Copiar 2025-12 hacia 2026-02 no debe chocar con ID #1 de 2026-01 (re-asigna #2)
+    let m26_feb =
+        copy_month(&mut conn, &admin, &m25.month_id, "2026-02", "Febrero 2026").unwrap();
+    let feb_rows = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m26_feb.month_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(feb_rows.items[0].id_tarjeta, Some(2));
+
+    // resequence_card_ids_for_year respeta el ID #1 del mes cerrado 2026-01
+    resequence_card_ids_for_year(&mut conn, &admin, 2026).unwrap();
+    let feb_reseq = list_workers_paginated(
+        &conn,
+        WorkerQuery {
+            month_id: m26_feb.month_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(feb_reseq.items[0].id_tarjeta, Some(2));
+
+    // save_worker no puede reescribir un ID perteneciente a otro mes
+    let mut cross_month = feb_reseq.items[0].clone();
+    cross_month.month_id = m25.month_id.clone();
+    assert!(matches!(
+        save_worker(&mut conn, &admin, cross_month),
+        Err(RhError::Conflict(_))
+    ));
+
+    // Confirmaciones escritas obligatorias y bloqueo de mes cerrado en Zona Peligrosa
+    assert!(matches!(
+        delete_month_with_backup(&mut conn, &db_path, &admin, &m26_feb.month_id, "borrar"),
+        Err(RhError::Validation(_))
+    ));
+    assert!(matches!(
+        delete_month_with_backup(
+            &mut conn,
+            &db_path,
+            &admin,
+            &m26_jan.month_id,
+            "ELIMINAR MES"
+        ),
+        Err(RhError::MonthClosed(_))
+    ));
+    assert!(matches!(
+        clear_month_with_backup(&mut conn, &db_path, &admin, &m26_jan.month_id, "VACIAR MES"),
+        Err(RhError::MonthClosed(_))
+    ));
+    clear_month_with_backup(&mut conn, &db_path, &admin, &m26_feb.month_id, "VACIAR MES")
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    // Registrar "Cuadros" como área de catálogo debe rechazarse
+    assert!(matches!(
+        save_catalog_item(
+            &mut conn,
+            &admin,
+            CatalogItem {
+                id: String::new(),
+                catalog_key: "estamentos".into(),
+                code: "CUA".into(),
+                label: "Cuadros".into(),
+                sort_order: 99,
+                active: true,
+            }
+        ),
+        Err(RhError::Validation(_))
+    ));
+
+    // Crear área temporal y usarla en mes abierto + plazas aprobadas
+    let cats = save_catalog_item(
+        &mut conn,
+        &admin,
+        CatalogItem {
+            id: "cat-exp-area".into(),
+            catalog_key: "estamentos".into(),
+            code: "AEXP".into(),
+            label: "Área Temporal".into(),
+            sort_order: 90,
+            active: true,
+        },
+    )
+    .unwrap();
+    assert!(cats.iter().any(|c| c.id == "cat-exp-area"));
+
+    let m_open = create_empty_month(&conn, &admin, "2026-04", "Abril 2026").unwrap();
+    let mut w_exp = sample_worker("", &m_open.month_id, "83030312345", "Plantilla", "Plantilla");
+    w_exp.estamento = "Área Temporal".into();
+    w_exp.es_cuadro = true;
+    save_worker(&mut conn, &admin, w_exp).unwrap();
+
+    save_approved_position(
+        &conn,
+        &admin,
+        ApprovedPosition {
+            id: String::new(),
+            year: 2026,
+            area_label: "Área Temporal".into(),
+            cargo_label: "".into(),
+            approved_count: 5,
+            note: "Cuota de prueba".into(),
+            updated_at: String::new(),
+        },
+    )
+    .unwrap();
+
+    // Eliminar área usada en plazas aprobadas falla incluso sin workers? aquí tiene ambos
+    assert!(matches!(
+        delete_catalog_item(&conn, &admin, "cat-exp-area"),
+        Err(RhError::Conflict(_))
+    ));
+
+    // Renombrar en mes abierto propaga atómicamente a workers y approved_positions
+    save_catalog_item(
+        &mut conn,
+        &admin,
+        CatalogItem {
+            id: "cat-exp-area".into(),
+            catalog_key: "estamentos".into(),
+            code: "AEXP".into(),
+            label: "Área Experimental".into(),
+            sort_order: 90,
+            active: true,
+        },
+    )
+    .unwrap();
+
+    // En mes cerrado el renombre queda bloqueado
+    set_month_closed(&conn, &admin, &m_open.month_id, true).unwrap();
+    assert!(matches!(
+        save_catalog_item(
+            &mut conn,
+            &admin,
+            CatalogItem {
+                id: "cat-exp-area".into(),
+                catalog_key: "estamentos".into(),
+                code: "AEXP".into(),
+                label: "Área Bloqueada".into(),
+                sort_order: 90,
+                active: true,
+            }
+        ),
+        Err(RhError::MonthClosed(_))
+    ));
+
+    // Plazas aprobadas: cuota específica + cuota general de área sin doble conteo + exclusión de vacantes
+    let m_may = create_empty_month(&conn, &admin, "2026-05", "Mayo 2026").unwrap();
+    save_approved_position(
+        &conn,
+        &admin,
+        ApprovedPosition {
+            id: String::new(),
+            year: 2026,
+            area_label: "Médicos".into(),
+            cargo_label: "Médico Especialista I Grado".into(),
+            approved_count: 4,
+            note: "Específica".into(),
+            updated_at: String::new(),
+        },
+    )
+    .unwrap();
+    save_approved_position(
+        &conn,
+        &admin,
+        ApprovedPosition {
+            id: String::new(),
+            year: 2026,
+            area_label: "Médicos".into(),
+            cargo_label: "".into(),
+            approved_count: 3,
+            note: "Resto Médicos".into(),
+            updated_at: String::new(),
+        },
+    )
+    .unwrap();
+    for ci in ["84010111111", "84010122222"] {
+        let mut w = sample_worker("", &m_may.month_id, ci, "Plantilla", "Plantilla");
+        w.es_cuadro = true;
+        save_worker(&mut conn, &admin, w).unwrap();
+    }
+    let mut other_cargo = sample_worker(
+        "",
+        &m_may.month_id,
+        "84010133333",
+        "Plantilla",
+        "Plantilla",
+    );
+    other_cargo.cargo = "Médico General".into();
+    save_worker(&mut conn, &admin, other_cargo).unwrap();
+    let mut vac = sample_worker("", &m_may.month_id, "", "Plantilla", "Plantilla");
+    vac.nombre = "Vacante".into();
+    vac.plaza_ocupada = false;
+    save_worker(&mut conn, &admin, vac).unwrap();
+
+    let ov = get_approved_positions_overview(&conn, 2026, Some(&m_may.month_id)).unwrap();
+    // 5 (Área Experimental) + 4 (específica) + 3 (general Médicos) = 12 aprobadas; 3 ocupadas reales en mayo
+    assert_eq!(ov.total_approved, 12);
+    assert_eq!(ov.total_occupied, 3);
+    assert_eq!(ov.total_vacant_registered, 1);
+
+    // Dashboard excluye vacante de count y agrupa cuadros con estamento_con_cuadros
+    let mut widgets = crate::service::get_dashboard_widgets(&conn).unwrap();
+    widgets.push(DashboardWidget {
+        id: "chart-cuadros-test".into(),
+        kind: "chart".into(),
+        title: "Con Cuadros".into(),
+        subtitle: String::new(),
+        metric: "count".into(),
+        column_key: "total_calculado".into(),
+        group_by: Some("estamento_con_cuadros".into()),
+        chart_type: Some("bar".into()),
+        sort_order: 99,
+        filter_key: None,
+        filter_value: None,
+    });
+    save_dashboard_widgets(&mut conn, &admin, widgets).unwrap();
+    let dash = compute_dashboard_summary(&conn, &m_may.month_id, None).unwrap();
+    let c_kpi = dash.kpis.iter().find(|k| k.widget_id == "kpi-trab").unwrap();
+    assert_eq!(c_kpi.value, 3);
+    let ch = dash
+        .charts
+        .iter()
+        .find(|c| c.widget_id == "chart-cuadros-test")
+        .unwrap();
+    let cuadros_pt = ch.points.iter().find(|p| p.label == "Cuadros").unwrap();
+    assert_eq!(cuadros_pt.raw_value, 2);
+
+    // Columna custom usada por widget o en mes cerrado no puede eliminarse
+    save_schema_column(
+        &mut conn,
+        &admin,
+        SchemaColumn {
+            key: "ext_bono_cierre".into(),
+            label: "Bono Cierre".into(),
+            field_type: FieldType::Integer,
+            note: String::new(),
+            sort_order: 350,
+            visible: true,
+            sums_to_total: false,
+            excel_col: None,
+            required: false,
+            unique_in_month: false,
+            default_value: None,
+            catalog_key: None,
+            formula: None,
+            format: None,
+            width: 120,
+            editable_by_role: "admin".into(),
+            exportable: true,
+            locked_base: false,
+        },
+    )
+    .unwrap();
+    let m_closed = create_empty_month(&conn, &admin, "2026-07", "Julio 2026").unwrap();
+    let mut wc = sample_worker("", &m_closed.month_id, "87010112345", "Plantilla", "Plantilla");
+    wc.fields
+        .insert("ext_bono_cierre".into(), serde_json::json!(7));
+    save_worker(&mut conn, &admin, wc).unwrap();
+    set_month_closed(&conn, &admin, &m_closed.month_id, true).unwrap();
+    assert!(matches!(
+        delete_schema_column(&mut conn, &admin, "ext_bono_cierre"),
+        Err(RhError::Conflict(_))
+    ));
+}
+
+#[test]
+fn migration_v5_dedups_card_ids_and_locks_base_schema() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (
+             version INTEGER PRIMARY KEY,
+             description TEXT NOT NULL DEFAULT '',
+             applied_at TEXT NOT NULL
+         );
+         CREATE TABLE users (
+             id TEXT PRIMARY KEY,
+             username TEXT NOT NULL UNIQUE,
+             display_name TEXT NOT NULL,
+             role TEXT NOT NULL,
+             password_hash TEXT NOT NULL,
+             recovery_code_hash TEXT,
+             can_export INTEGER NOT NULL DEFAULT 0,
+             must_change_password INTEGER NOT NULL DEFAULT 0,
+             active INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL,
+             avatar_data TEXT
+         );
+         CREATE TABLE months (
+             month_id TEXT PRIMARY KEY,
+             period TEXT NOT NULL UNIQUE,
+             label TEXT NOT NULL,
+             closed INTEGER NOT NULL DEFAULT 0,
+             source_note TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE workers (
+             id TEXT PRIMARY KEY,
+             month_id TEXT NOT NULL,
+             row_order INTEGER NOT NULL DEFAULT 0,
+             id_tarjeta INTEGER,
+             estamento TEXT NOT NULL,
+             nombre TEXT NOT NULL,
+             categoria TEXT NOT NULL DEFAULT '',
+             grupo TEXT NOT NULL DEFAULT '',
+             ci TEXT NOT NULL DEFAULT '',
+             plaza TEXT NOT NULL DEFAULT 'Plantilla',
+             cargo TEXT NOT NULL DEFAULT '',
+             vinculo TEXT NOT NULL DEFAULT 'Plantilla',
+             plaza_ocupada INTEGER NOT NULL DEFAULT 1,
+             en_mision INTEGER NOT NULL DEFAULT 0,
+             es_cuadro INTEGER NOT NULL DEFAULT 0,
+             certificado_medico INTEGER NOT NULL DEFAULT 0,
+             licencia_maternidad INTEGER NOT NULL DEFAULT 0,
+             excel_total_cents INTEGER,
+             fields_json TEXT NOT NULL DEFAULT '{}',
+             calculated_total_cents INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE schema_columns (
+             key TEXT PRIMARY KEY,
+             label TEXT NOT NULL,
+             field_type TEXT NOT NULL,
+             note TEXT NOT NULL DEFAULT '',
+             sort_order INTEGER NOT NULL DEFAULT 0,
+             visible INTEGER NOT NULL DEFAULT 1,
+             sums_to_total INTEGER NOT NULL DEFAULT 0,
+             excel_col TEXT,
+             required INTEGER NOT NULL DEFAULT 0,
+             unique_in_month INTEGER NOT NULL DEFAULT 0,
+             default_value TEXT,
+             catalog_key TEXT,
+             formula TEXT,
+             format TEXT,
+             width INTEGER NOT NULL DEFAULT 120,
+             editable_by_role TEXT NOT NULL DEFAULT 'admin',
+             exportable INTEGER NOT NULL DEFAULT 1,
+             locked_base INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO schema_migrations VALUES (1, 'v1', '2025-01-01T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (2, 'v2', '2025-01-02T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (3, 'v3', '2025-01-03T00:00:00Z');
+         INSERT INTO schema_migrations VALUES (4, 'v4', '2025-01-04T00:00:00Z');
+         INSERT INTO months VALUES ('m1', '2026-01', 'Enero', 0, '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+         INSERT INTO workers (id, month_id, row_order, id_tarjeta, estamento, nombre, ci, plaza, updated_at)
+         VALUES
+             ('w1', 'm1', 1, 7, 'Médicos', 'Primero', '80010112345', 'Plantilla', '2026-01-01T00:00:00Z'),
+             ('w2', 'm1', 2, 7, 'Médicos', 'Duplicado', '80020254321', 'Plantilla', '2026-01-01T00:00:00Z');
+         INSERT INTO schema_columns (key, label, field_type, excel_col, locked_base)
+         VALUES ('sal_escala', 'Sal. Escala', 'money', 'F', 0);",
+    )
+    .unwrap();
+
+    run_migrations(&conn).unwrap();
+
+    let card1: Option<i64> = conn
+        .query_row(
+            "SELECT id_tarjeta FROM workers WHERE id = 'w1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let card2: Option<i64> = conn
+        .query_row(
+            "SELECT id_tarjeta FROM workers WHERE id = 'w2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(card1, Some(7));
+    assert_eq!(card2, None);
+
+    let locked: i64 = conn
+        .query_row(
+            "SELECT locked_base FROM schema_columns WHERE key = 'sal_escala'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(locked, 1);
+
+    let dup_insert = conn.execute(
+        "INSERT INTO workers (id, month_id, row_order, id_tarjeta, estamento, nombre, ci, plaza, updated_at)
+         VALUES ('w3', 'm1', 3, 7, 'Médicos', 'Tercero', '80030399999', 'Plantilla', '2026-01-01T00:00:00Z')",
+        [],
+    );
+    assert!(dup_insert.is_err());
+}
+
+#[test]
+fn export_experimental_area_hidden_col_and_formulas_roundtrip() {
+    let tmp_dir = std::env::temp_dir().join(format!("rh_exp_rt_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("export_rt.sqlite");
+    let mut conn = open_database(&db_path).unwrap();
+    let admin = bootstrap_admin(&mut conn, "root", "Admin", "ClaveSegura2025")
+        .unwrap()
+        .session
+        .user;
+
+    let m = create_empty_month(&conn, &admin, "2026-08", "Agosto 2026").unwrap();
+    let mut w = sample_worker("", &m.month_id, "86060612345", "Plantilla", "Plantilla");
+    w.estamento = "Área Experimental".into();
+    w.fields.insert("sium".into(), serde_json::json!(42_500));
+    save_worker(&mut conn, &admin, w).unwrap();
+
+    let out_xlsx = tmp_dir.join("experimental_formulas.xlsx");
+    let count = export_workbook_from_db(
+        &conn,
+        &admin,
+        &out_xlsx,
+        ExportScope::SingleMonth {
+            month_id: m.month_id,
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+
+    let analysis = analyze_xlsx_with_db(&conn, &out_xlsx, None, None).unwrap();
+    assert_eq!(analysis.len(), 1);
+    assert_eq!(analysis[0].estimated_workers, 1);
+    assert_eq!(analysis[0].total_calculated_cents.0, 492_500);
+    assert_eq!(analysis[0].total_excel_cents.0, 492_500);
+    assert_eq!(analysis[0].reconciliation_diff_cents.0, 0);
+    assert_eq!(analysis[0].preview_workers[0].estamento, "Área Experimental");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+

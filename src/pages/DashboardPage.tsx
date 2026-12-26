@@ -647,6 +647,7 @@ export function DashboardPage({ effectiveMode }: { effectiveMode: 'light' | 'dar
                         }
                       >
                         <Option value="estamento">Área</Option>
+                        <Option value="estamento_con_cuadros">Área (Cuadros separados)</Option>
                         <Option value="categoria">Categoría</Option>
                         <Option value="grupo">Grupo</Option>
                         <Option value="vinculo">Vínculo</Option>

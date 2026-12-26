@@ -49,11 +49,11 @@ impl Ci11 {
     }
 }
 
-/// Normaliza un grupo de escala salarial romano (IV–XXV) detectando variantes históricas `X1`/`x`.
+/// Normaliza un grupo de escala salarial romano (IV–XXV) detectando variantes históricas `X1`.
 pub fn normalize_grupo(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim().to_uppercase();
     match trimmed.as_str() {
-        "X1" | "X" => (
+        "X1" => (
             "XI".to_string(),
             Some(format!(
                 "Grupo '{raw}' normalizado automáticamente a 'XI'. Verifique escala."

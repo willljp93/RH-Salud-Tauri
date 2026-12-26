@@ -197,10 +197,30 @@ function createMockBackup(reason: string): BackupInfo {
 }
 
 function computePreviewMetric(widget: DashboardWidget, workers: WorkerRecord[]): number {
-  if (widget.metric === 'count') return workers.length;
-  if (widget.metric === 'vacantes') return workers.filter((w) => !w.plazaOcupada).length;
-  if (widget.metric === 'pluriempleo') return workers.filter((w) => w.vinculo === 'Pluriempleo').length;
-  if (widget.metric === 'mision') return workers.filter((w) => w.enMision || w.vinculo === 'Misión').length;
+  const scoped =
+    widget.filterKey && widget.filterValue !== undefined && widget.filterValue !== ''
+      ? workers.filter((w) => {
+          const fk = widget.filterKey!;
+          if (fk === 'estamento') return w.estamento === widget.filterValue;
+          if (fk === 'vinculo') return w.vinculo === widget.filterValue;
+          if (fk === 'grupo') return w.grupo === widget.filterValue;
+          if (fk === 'categoria') return w.categoria === widget.filterValue;
+          if (fk === 'cargo') return w.cargo === widget.filterValue;
+          if (fk === 'plaza') return w.plaza === widget.filterValue;
+          if (fk === 'plazaOcupada') return String(w.plazaOcupada) === widget.filterValue;
+          if (fk === 'esCuadro') return String(w.esCuadro) === widget.filterValue;
+          return String(w.fields[fk] ?? '') === widget.filterValue;
+        })
+      : workers;
+
+  if (widget.metric === 'count') return scoped.filter((w) => w.plazaOcupada).length;
+  if (widget.metric === 'vacantes') return scoped.filter((w) => !w.plazaOcupada).length;
+  if (widget.metric === 'pluriempleo') {
+    return scoped.filter((w) => w.plazaOcupada && w.vinculo === 'Pluriempleo').length;
+  }
+  if (widget.metric === 'mision') {
+    return scoped.filter((w) => w.plazaOcupada && (w.enMision || w.vinculo === 'Misión')).length;
+  }
 
   const getVal = (w: WorkerRecord) =>
     widget.columnKey === 'total_calculado'
@@ -209,11 +229,12 @@ function computePreviewMetric(widget: DashboardWidget, workers: WorkerRecord[]):
         ? (w.fields[widget.columnKey] as number)
         : 0;
 
-  if (widget.metric === 'sum') return workers.reduce((acc, w) => acc + getVal(w), 0);
+  if (widget.metric === 'sum') return scoped.reduce((acc, w) => acc + getVal(w), 0);
   if (widget.metric === 'avg') {
-    return workers.length === 0
+    const occupied = scoped.filter((w) => w.plazaOcupada);
+    return occupied.length === 0
       ? 0
-      : Math.round(workers.reduce((acc, w) => acc + getVal(w), 0) / workers.length);
+      : Math.round(occupied.reduce((acc, w) => acc + getVal(w), 0) / occupied.length);
   }
   return 0;
 }
@@ -618,14 +639,22 @@ export const dataAdapter = {
     return [...db.months].sort((a, b) => b.period.localeCompare(a.period));
   },
 
-  async deleteMonth(monthId: string, typedConfirmation?: string): Promise<BackupInfo> {
+  async deleteMonth(monthId: string, typedConfirmation: string): Promise<BackupInfo> {
     if (IS_TAURI_RUNTIME) {
       return tauriInvoke<BackupInfo>('cmd_delete_month', {
         monthId,
-        typedConfirmation: typedConfirmation ?? null,
+        typedConfirmation,
       });
     }
+    if (typedConfirmation.trim() !== 'ELIMINAR MES') {
+      throw new Error('Debe escribir exactamente: ELIMINAR MES');
+    }
     const db = loadPreviewDb();
+    const target = db.months.find((m) => m.monthId === monthId);
+    if (!target) throw new Error('Mes no encontrado.');
+    if (target.closed) {
+      throw new Error(`El mes "${target.label}" está cerrado. Reábralo antes de eliminarlo.`);
+    }
     const backup = createMockBackup(`delete-month-${monthId}`);
     db.backups.unshift(backup);
     db.months = db.months.filter((m) => m.monthId !== monthId);
@@ -673,6 +702,42 @@ export const dataAdapter = {
     const db = loadPreviewDb();
     const all = db.workersByMonth[query.monthId] ?? [];
     const filtered = all.filter((w) => previewWorkerMatches(w, query));
+    if (query.sortBy) {
+      const dir = query.sortDir === 'desc' ? -1 : 1;
+      const key = query.sortBy;
+      filtered.sort((a, b) => {
+        let cmp = 0;
+        if (key === 'id_tarjeta') {
+          cmp = (a.idTarjeta ?? Number.MAX_SAFE_INTEGER) - (b.idTarjeta ?? Number.MAX_SAFE_INTEGER);
+        } else if (key === 'total_calculado' || key === 'calculatedTotalCents') {
+          cmp = a.calculatedTotalCents - b.calculatedTotalCents;
+        } else if (key === 'nombre') {
+          cmp = (a.plazaOcupada ? a.nombre : 'Vacante').localeCompare(
+            b.plazaOcupada ? b.nombre : 'Vacante',
+            'es'
+          );
+        } else if (
+          key === 'categoria' ||
+          key === 'grupo' ||
+          key === 'ci' ||
+          key === 'plaza' ||
+          key === 'cargo' ||
+          key === 'estamento' ||
+          key === 'vinculo'
+        ) {
+          cmp = String(a[key]).localeCompare(String(b[key]), 'es');
+        } else {
+          const av = a.fields[key];
+          const bv = b.fields[key];
+          if (typeof av === 'number' || typeof bv === 'number') {
+            cmp = (typeof av === 'number' ? av : 0) - (typeof bv === 'number' ? bv : 0);
+          } else {
+            cmp = String(av ?? '').localeCompare(String(bv ?? ''), 'es');
+          }
+        }
+        return cmp !== 0 ? cmp * dir : a.rowOrder - b.rowOrder;
+      });
+    }
     const grandTotalCents = filtered.reduce((acc, w) => acc + w.calculatedTotalCents, 0);
     const groupSummaries = computePreviewGroupSummaries(filtered, query.groupBy ?? 'estamento');
     const page = Math.max(1, query.page ?? 1);
@@ -680,6 +745,7 @@ export const dataAdapter = {
     const start = (page - 1) * pageSize;
     return {
       items: filtered.slice(start, start + pageSize),
+      filteredIds: filtered.map((w) => w.id),
       totalCount: all.length,
       filteredCount: filtered.length,
       grandTotalCents,
@@ -700,8 +766,18 @@ export const dataAdapter = {
     }
     const db = loadPreviewDb();
     const month = db.months.find((m) => m.monthId === worker.monthId);
-    if (month?.closed) {
+    if (!month) {
+      throw new Error('Mes destino no encontrado.');
+    }
+    if (month.closed) {
       throw new Error(`El mes "${month.label}" está cerrado y no admite ediciones.`);
+    }
+    if (worker.id) {
+      for (const [mId, list] of Object.entries(db.workersByMonth)) {
+        if (mId !== worker.monthId && list.some((w) => w.id === worker.id)) {
+          throw new Error('El ID del registro pertenece a otro mes.');
+        }
+      }
     }
     const cleanCi = worker.plazaOcupada ? worker.ci.trim() : '';
     if (cleanCi && !isValidCi11(cleanCi)) {
@@ -786,22 +862,41 @@ export const dataAdapter = {
       return tauriInvoke<number>('cmd_resequence_card_ids', { year });
     }
     const db = loadPreviewDb();
-    const yearMonths = db.months
+    const reservedIds = new Set<number>();
+    const assigned = new Map<string, number>();
+
+    const closedYearMonths = db.months
+      .filter((m) => m.closed && m.period.startsWith(`${year}-`))
+      .sort((a, b) => a.period.localeCompare(b.period));
+    for (const m of closedYearMonths) {
+      for (const w of db.workersByMonth[m.monthId] ?? []) {
+        if (w.plazaOcupada && w.idTarjeta != null && w.idTarjeta > 0) {
+          reservedIds.add(w.idTarjeta);
+          if (w.ci.trim()) {
+            const key = `${w.ci.trim()}::${w.plaza.trim().toLowerCase()}`;
+            if (!assigned.has(key)) assigned.set(key, w.idTarjeta);
+          }
+        }
+      }
+    }
+
+    const openYearMonths = db.months
       .filter((m) => !m.closed && m.period.startsWith(`${year}-`))
       .sort((a, b) => a.period.localeCompare(b.period));
     let seq = 1;
     let updated = 0;
-    const assigned = new Map<string, number>();
-    for (const m of yearMonths) {
+    for (const m of openYearMonths) {
       for (const w of db.workersByMonth[m.monthId] ?? []) {
         if (!w.plazaOcupada) {
           w.idTarjeta = null;
           continue;
         }
-        const key = w.ci ? `${w.ci}::${w.plaza}` : w.id;
+        const key = w.ci.trim() ? `${w.ci.trim()}::${w.plaza.trim().toLowerCase()}` : w.id;
         let cid = assigned.get(key);
         if (!cid) {
+          while (reservedIds.has(seq)) seq++;
           cid = seq++;
+          reservedIds.add(cid);
           assigned.set(key, cid);
         }
         w.idTarjeta = cid;
@@ -883,27 +978,15 @@ export const dataAdapter = {
     }
 
     const consumed = new Set<string>();
-    const rows: ApprovedPositionSummaryRow[] = approved.map((ap) => {
-      let occ = 0;
-      let vac = 0;
-      if (!ap.cargoLabel) {
-        for (const [k, v] of counts.entries()) {
-          if (v.area.toLowerCase() === ap.areaLabel.toLowerCase()) {
-            occ += v.occ;
-            vac += v.vac;
-            consumed.add(k);
-          }
-        }
-      } else {
-        const k = `${ap.areaLabel}::${ap.cargoLabel}`;
-        consumed.add(k);
-        const match = counts.get(k);
-        if (match) {
-          occ = match.occ;
-          vac = match.vac;
-        }
-      }
-      return {
+    const rows: ApprovedPositionSummaryRow[] = [];
+
+    for (const ap of approved.filter((a) => a.cargoLabel.trim() !== '')) {
+      const k = `${ap.areaLabel}::${ap.cargoLabel}`;
+      consumed.add(k);
+      const match = counts.get(k);
+      const occ = match?.occ ?? 0;
+      const vac = match?.vac ?? 0;
+      rows.push({
         id: ap.id,
         year,
         areaLabel: ap.areaLabel,
@@ -914,8 +997,33 @@ export const dataAdapter = {
         missingCount: ap.approvedCount - occ,
         registeredGap: ap.approvedCount - (occ + vac),
         note: ap.note,
-      };
-    });
+      });
+    }
+
+    for (const ap of approved.filter((a) => a.cargoLabel.trim() === '')) {
+      let occ = 0;
+      let vac = 0;
+      for (const [k, v] of counts.entries()) {
+        if (consumed.has(k)) continue;
+        if (v.area.toLowerCase() === ap.areaLabel.toLowerCase()) {
+          occ += v.occ;
+          vac += v.vac;
+          consumed.add(k);
+        }
+      }
+      rows.push({
+        id: ap.id,
+        year,
+        areaLabel: ap.areaLabel,
+        cargoLabel: ap.cargoLabel,
+        approvedCount: ap.approvedCount,
+        occupiedCount: occ,
+        vacantCount: vac,
+        missingCount: ap.approvedCount - occ,
+        registeredGap: ap.approvedCount - (occ + vac),
+        note: ap.note,
+      });
+    }
 
     for (const [k, v] of counts.entries()) {
       if (consumed.has(k)) continue;
@@ -1005,8 +1113,58 @@ export const dataAdapter = {
       throw new Error('«Cuadros» ya no es un Área; se registra con el indicador Sí/No en cada trabajador.');
     }
     const idx = db.catalogs.findIndex((c) => c.id === item.id);
-    if (idx >= 0) db.catalogs[idx] = item;
-    else db.catalogs.push({ ...item, id: uid('cat') });
+    if (idx >= 0) {
+      const prev = db.catalogs[idx];
+      const nextLabel = item.label.trim();
+      const nextCode = item.code.trim();
+      const labelChanged = prev.label !== nextLabel;
+      const codeChanged = prev.code !== nextCode;
+      if (labelChanged || codeChanged) {
+        const colField =
+          prev.catalogKey === 'estamentos'
+            ? 'estamento'
+            : prev.catalogKey === 'categorias'
+              ? 'categoria'
+              : prev.catalogKey === 'grupos'
+                ? 'grupo'
+                : prev.catalogKey === 'vinculos'
+                  ? 'vinculo'
+                  : 'cargo';
+        const usedClosed = db.months
+          .filter((m) => m.closed)
+          .some((m) =>
+            (db.workersByMonth[m.monthId] ?? []).some(
+              (w) => w[colField] === prev.label || (prev.code && w[colField] === prev.code)
+            )
+          );
+        if (usedClosed) {
+          throw new Error(
+            `No se puede renombrar '${prev.label}' porque existen meses cerrados que referencian este valor.`
+          );
+        }
+        for (const m of db.months.filter((m) => !m.closed)) {
+          for (const w of db.workersByMonth[m.monthId] ?? []) {
+            if (prev.catalogKey === 'categorias' && w.categoria === prev.code && codeChanged) {
+              w.categoria = nextCode;
+            } else if (w[colField] === prev.label && labelChanged) {
+              (w[colField] as string) = nextLabel;
+            }
+          }
+        }
+        if (labelChanged && prev.catalogKey === 'estamentos') {
+          for (const ap of db.approvedPositions) {
+            if (ap.areaLabel === prev.label) ap.areaLabel = nextLabel;
+          }
+        } else if (labelChanged && prev.catalogKey === 'cargos') {
+          for (const ap of db.approvedPositions) {
+            if (ap.cargoLabel === prev.label) ap.cargoLabel = nextLabel;
+          }
+        }
+      }
+      db.catalogs[idx] = { ...item, code: nextCode, label: nextLabel };
+    } else {
+      db.catalogs.push({ ...item, id: uid('cat'), code: item.code.trim(), label: item.label.trim() });
+    }
     savePreviewDb(db);
     return db.catalogs;
   },
@@ -1031,9 +1189,15 @@ export const dataAdapter = {
       const usedCount = Object.values(db.workersByMonth)
         .flat()
         .filter((w) => w[colField] === target.label || (target.code && w[colField] === target.code)).length;
-      if (usedCount > 0) {
+      const aprCount =
+        target.catalogKey === 'estamentos'
+          ? db.approvedPositions.filter((a) => a.areaLabel === target.label).length
+          : target.catalogKey === 'cargos'
+            ? db.approvedPositions.filter((a) => a.cargoLabel === target.label).length
+            : 0;
+      if (usedCount + aprCount > 0) {
         throw new Error(
-          `No se puede eliminar '${target.label}' porque está en uso por ${usedCount} registro(s). Desactívelo en lugar de eliminarlo.`
+          `No se puede eliminar '${target.label}' porque está en uso por ${usedCount} registro(s) y ${aprCount} cuota(s) aprobada(s). Desactívelo en lugar de eliminarlo.`
         );
       }
     }
@@ -1112,6 +1276,12 @@ export const dataAdapter = {
         outcomes.push({ id, status: 'error', reason: 'Hallazgo no encontrado.' });
         continue;
       }
+      const month = db.months.find((m) => m.monthId === item.monthId);
+      if (month?.closed) {
+        notAppliedCount++;
+        outcomes.push({ id, status: 'not_applied', reason: 'El mes está cerrado.' });
+        continue;
+      }
       if (status === 'open') {
         item.status = 'open';
         reopenedCount++;
@@ -1131,12 +1301,6 @@ export const dataAdapter = {
           status: 'not_applied',
           reason: `Ya está '${item.status}'; reábralo antes de volver a aplicar.`,
         });
-        continue;
-      }
-      const month = db.months.find((m) => m.monthId === item.monthId);
-      if (month?.closed) {
-        notAppliedCount++;
-        outcomes.push({ id, status: 'not_applied', reason: 'El mes está cerrado.' });
         continue;
       }
       const list = db.workersByMonth[item.monthId] ?? [];
@@ -1218,7 +1382,12 @@ export const dataAdapter = {
         const groupKey = w.groupBy ?? 'estamento';
         const buckets = new Map<string, WorkerRecord[]>();
         for (const worker of workers) {
-          const k = String(worker[groupKey] || 'Sin clasificar');
+          const k =
+            groupKey === 'estamento_con_cuadros'
+              ? worker.esCuadro
+                ? 'Cuadros'
+                : worker.estamento || 'Sin clasificar'
+              : String(worker[groupKey] || 'Sin clasificar');
           const arr = buckets.get(k) ?? [];
           arr.push(worker);
           buckets.set(k, arr);
@@ -1262,10 +1431,15 @@ export const dataAdapter = {
     const targetByKey = new Map<string, WorkerRecord>();
     let baseTotalCents = 0;
     let targetTotalCents = 0;
+    let baseOccupied = 0;
+    let targetOccupied = 0;
 
     for (const w of baseWorkers) {
       baseTotalCents += w.calculatedTotalCents;
-      if (w.ci.trim()) baseByKey.set(`${w.ci}::${w.plaza}`, w);
+      if (w.plazaOcupada) {
+        baseOccupied++;
+        if (w.ci.trim()) baseByKey.set(`${w.ci}::${w.plaza}`, w);
+      }
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -1275,14 +1449,17 @@ export const dataAdapter = {
         targetTotalCents: 0,
         deltaTotalCents: 0,
       };
-      cur.baseCount += 1;
+      if (w.plazaOcupada) cur.baseCount += 1;
       cur.baseTotalCents += w.calculatedTotalCents;
       estMap.set(w.estamento, cur);
     }
 
     for (const w of targetWorkers) {
       targetTotalCents += w.calculatedTotalCents;
-      if (w.ci.trim()) targetByKey.set(`${w.ci}::${w.plaza}`, w);
+      if (w.plazaOcupada) {
+        targetOccupied++;
+        if (w.ci.trim()) targetByKey.set(`${w.ci}::${w.plaza}`, w);
+      }
       const cur = estMap.get(w.estamento) ?? {
         estamento: w.estamento,
         baseCount: 0,
@@ -1292,7 +1469,7 @@ export const dataAdapter = {
         targetTotalCents: 0,
         deltaTotalCents: 0,
       };
-      cur.targetCount += 1;
+      if (w.plazaOcupada) cur.targetCount += 1;
       cur.targetTotalCents += w.calculatedTotalCents;
       estMap.set(w.estamento, cur);
     }
@@ -1359,8 +1536,8 @@ export const dataAdapter = {
     return {
       baseMonthId,
       targetMonthId,
-      baseCount: baseWorkers.length,
-      targetCount: targetWorkers.length,
+      baseCount: baseOccupied,
+      targetCount: targetOccupied,
       baseTotalCents,
       targetTotalCents,
       estamentos,
@@ -1369,7 +1546,9 @@ export const dataAdapter = {
   },
 
   // --- Excel real y Asistente 5 pasos ---
-  async pickAndAnalyzeExcel(): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] } | null> {
+  async pickAndAnalyzeExcel(
+    targetPeriodsBySheet?: Record<string, string>
+  ): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] } | null> {
     if (!IS_TAURI_RUNTIME) {
       return null;
     }
@@ -1384,32 +1563,41 @@ export const dataAdapter = {
     const analyses = await tauriInvoke<ExcelSheetAnalysis[]>('cmd_analyze_excel', {
       filePath: chosen,
       overridesBySheet: null,
+      targetPeriodsBySheet: targetPeriodsBySheet ?? null,
     });
     return { filePath: chosen, analyses };
   },
 
   async analyzeExcel(
     filePath: string,
-    overridesBySheet?: Record<string, Record<string, string>>
+    overridesBySheet?: Record<string, Record<string, string>>,
+    targetPeriodsBySheet?: Record<string, string>
   ): Promise<ExcelSheetAnalysis[]> {
     if (IS_TAURI_RUNTIME) {
       return tauriInvoke<ExcelSheetAnalysis[]>('cmd_analyze_excel', {
         filePath,
         overridesBySheet: overridesBySheet ?? null,
+        targetPeriodsBySheet: targetPeriodsBySheet ?? null,
       });
     }
-    throw new Error('El análisis profundo de archivos locales .xlsx se ejecuta en la aplicación Windows.');
+    return (await this.buildPreviewMockAnalysis(overridesBySheet, targetPeriodsBySheet)).analyses;
   },
 
-  async buildPreviewMockAnalysis(): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] }> {
+  async buildPreviewMockAnalysis(
+    _overridesBySheet?: Record<string, Record<string, string>>,
+    targetPeriodsBySheet?: Record<string, string>
+  ): Promise<{ filePath: string; analyses: ExcelSheetAnalysis[] }> {
     const db = loadPreviewDb();
     const feb = db.workersByMonth['m-2025-02'] ?? [];
     const totalCalc = feb.reduce((s, w) => s + w.calculatedTotalCents, 0);
+    const chosenPeriod = targetPeriodsBySheet?.['FEBRERO 2025'] ?? '2025-02';
+    const existing = db.months.find((m) => m.period === chosenPeriod);
     return {
       filePath: 'C:\\Plantillas\\FEBRERO_2025_DEMO.xlsx',
       analyses: [
         {
           sheetName: 'FEBRERO 2025',
+          fileSha256: 'preview-sha256-ficticio',
           detectedPeriod: '2025-02',
           estimatedWorkers: feb.length,
           vacantCount: feb.filter((w) => !w.plazaOcupada).length,
@@ -1418,28 +1606,32 @@ export const dataAdapter = {
           separatorsSkipped: 11,
           detectedSeparators: ['MÉDICOS (24)', 'ESTOMATÓLOGOS (8)', 'ENFERMERÍA SUPERIOR (18)', 'PLURIEMPLEO'],
           detectedColumns: [
-            { index: 0, letter: 'A', headerText: 'Nombre y apellidos', mappedKey: 'nombre' },
-            { index: 1, letter: 'B', headerText: 'Cat.', mappedKey: 'categoria' },
-            { index: 2, letter: 'C', headerText: 'Grupo', mappedKey: 'grupo' },
-            { index: 3, letter: 'D', headerText: 'CI', mappedKey: 'ci' },
-            { index: 4, letter: 'E', headerText: 'Cargo actual', mappedKey: 'cargo' },
-            { index: 5, letter: 'F', headerText: 'Sal. Escala', mappedKey: 'sal_escala' },
-            { index: 14, letter: 'O', headerText: 'SIUM', mappedKey: 'sium' },
-            { index: 25, letter: 'Z', headerText: 'Total a cobrar', mappedKey: 'total_calculado' },
+            { index: 0, letter: 'A', headerText: 'Nombre y apellidos', mappedKey: 'nombre', inferredType: 'text' },
+            { index: 1, letter: 'B', headerText: 'Cat.', mappedKey: 'categoria', inferredType: 'catalog' },
+            { index: 2, letter: 'C', headerText: 'Grupo', mappedKey: 'grupo', inferredType: 'catalog' },
+            { index: 3, letter: 'D', headerText: 'CI', mappedKey: 'ci', inferredType: 'ci11' },
+            { index: 4, letter: 'E', headerText: 'Cargo actual', mappedKey: 'cargo', inferredType: 'catalog' },
+            { index: 5, letter: 'F', headerText: 'Sal. Escala', mappedKey: 'sal_escala', inferredType: 'money' },
+            { index: 14, letter: 'O', headerText: 'SIUM', mappedKey: 'sium', inferredType: 'money' },
+            { index: 25, letter: 'Z', headerText: 'Total a cobrar', mappedKey: 'total_calculado', inferredType: 'calculated' },
           ],
           totalCalculatedCents: totalCalc,
           totalExcelCents: totalCalc,
           reconciliationDiffCents: 0,
           auditWarnings: 3,
           rowErrors: [],
+          scaleDiffs: [
+            { grupo: 'XV', currentCents: 441000, detectedCents: 441000, conflictValuesCents: [441000], workerCount: 18 },
+            { grupo: 'XIX', currentCents: 531000, detectedCents: 531000, conflictValuesCents: [531000], workerCount: 24 },
+          ],
           diffVsDb: {
-            period: '2025-02',
-            existingMonthId: 'm-2025-02',
-            existingMonthLabel: 'Febrero 2025',
-            existingClosed: false,
-            newWorkersCount: 2,
-            updatedWorkersCount: 4,
-            unchangedWorkersCount: Math.max(0, feb.length - 6),
+            period: chosenPeriod,
+            existingMonthId: existing?.monthId ?? null,
+            existingMonthLabel: existing?.label ?? null,
+            existingClosed: existing?.closed ?? false,
+            newWorkersCount: existing ? 2 : feb.length,
+            updatedWorkersCount: existing ? 4 : 0,
+            unchangedWorkersCount: existing ? Math.max(0, feb.length - 6) : 0,
             removedWorkersCount: 0,
             vacantCount: feb.filter((w) => !w.plazaOcupada).length,
             cuadrosCount: feb.filter((w) => w.esCuadro).length,
@@ -1448,10 +1640,13 @@ export const dataAdapter = {
             newCargos: ['Coordinador de Guardia'],
             newGrupos: [],
             newCategorias: [],
-            sampleDiffs: [
-              'Alta simulada: Dr. Mateo Ejemplo Nuevo (Plantilla)',
-              'Cambio salarial en 4 plazas médicas',
-            ],
+            sampleDiffs: existing
+              ? [
+                  `Comparado contra ${existing.label} (${existing.period})`,
+                  'Alta simulada: Dr. Mateo Ejemplo Nuevo (Plantilla)',
+                  'Cambio salarial en 4 plazas médicas',
+                ]
+              : [`Periodo nuevo ${chosenPeriod}: todas las filas ingresarán como altas.`],
           },
           previewWorkers: feb.slice(0, 60).map((w, i) => ({
             rowNumber: i + 3,

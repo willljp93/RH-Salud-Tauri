@@ -50,7 +50,7 @@ export const DEFAULT_INDICATOR_DISPLAY: Record<IndicatorKey, IndicatorDisplayMod
 };
 
 export interface TablePreferences {
-  hiddenColumns: string[];
+  hiddenColumns: string[] | null;
   columnWidths: Record<string, number>;
   columnAligns: Record<string, ColumnAlign>;
   groupBy: string; // 'estamento' | 'estamento_con_cuadros' | 'categoria' | 'grupo' | 'cargo' | 'vinculo' | 'none'
@@ -58,6 +58,17 @@ export interface TablePreferences {
   showVacantes: boolean;
   groupCuadrosAsArea: boolean;
   indicatorDisplay: Record<IndicatorKey, IndicatorDisplayMode>;
+}
+
+export interface UserVisualPrefs {
+  themeMode: ThemeMode;
+  accentPreset: AccentPreset;
+  reduceTransparency: boolean;
+  zebraRows: boolean;
+  notificationTimeoutMs: number;
+  dashboardColorPreset: DashboardColorPreset;
+  sidebarCollapsed: boolean;
+  tablePrefs: Record<string, TablePreferences>;
 }
 
 export interface BannerNotice {
@@ -105,6 +116,7 @@ interface AppStoreState {
 
   tablePrefs: Record<string, TablePreferences>;
   updateTablePrefs: (tableId: string, patch: Partial<TablePreferences>) => void;
+  visualPrefsByUser: Record<string, UserVisualPrefs>;
 
   banners: BannerNotice[];
   dismissBanner: (id: string) => void;
@@ -112,7 +124,7 @@ interface AppStoreState {
 }
 
 export const DEFAULT_TABLE_PREFS: TablePreferences = {
-  hiddenColumns: [],
+  hiddenColumns: null,
   columnWidths: {},
   columnAligns: {},
   groupBy: 'estamento',
@@ -121,6 +133,54 @@ export const DEFAULT_TABLE_PREFS: TablePreferences = {
   groupCuadrosAsArea: false,
   indicatorDisplay: { ...DEFAULT_INDICATOR_DISPLAY },
 };
+
+const DEFAULT_USER_VISUAL_PREFS: UserVisualPrefs = {
+  themeMode: 'system',
+  accentPreset: 'system',
+  reduceTransparency: false,
+  zebraRows: true,
+  notificationTimeoutMs: 5000,
+  dashboardColorPreset: 'accent',
+  sidebarCollapsed: false,
+  tablePrefs: {
+    plantilla: { ...DEFAULT_TABLE_PREFS },
+  },
+};
+
+function getUserPrefsKey(user: UserAccount | null): string {
+  return user?.id || 'guest';
+}
+
+function snapshotVisualPrefs(s: AppStoreState): UserVisualPrefs {
+  return {
+    themeMode: s.themeMode,
+    accentPreset: s.accentPreset,
+    reduceTransparency: s.reduceTransparency,
+    zebraRows: s.zebraRows,
+    notificationTimeoutMs: s.notificationTimeoutMs,
+    dashboardColorPreset: s.dashboardColorPreset,
+    sidebarCollapsed: s.sidebarCollapsed,
+    tablePrefs: s.tablePrefs,
+  };
+}
+
+function applyVisualPatch(
+  s: AppStoreState,
+  patch: Partial<UserVisualPrefs>
+): Partial<AppStoreState> {
+  const key = getUserPrefsKey(s.sessionUser);
+  const nextVisual: UserVisualPrefs = {
+    ...snapshotVisualPrefs(s),
+    ...patch,
+  };
+  return {
+    ...patch,
+    visualPrefsByUser: {
+      ...s.visualPrefsByUser,
+      [key]: nextVisual,
+    },
+  };
+}
 
 function makeBannerId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -136,37 +196,76 @@ export const useAppStore = create<AppStoreState>()(
       sessionToken: null,
       sessionExpiresAt: null,
       setSessionUser: (user) =>
-        set((s) => ({
-          sessionUser: user,
-          sessionToken: user ? s.sessionToken : null,
-          sessionExpiresAt: user ? s.sessionExpiresAt : null,
-        })),
+        set((s) => {
+          const prevKey = getUserPrefsKey(s.sessionUser);
+          const nextKey = getUserPrefsKey(user);
+          const nextByUser: Record<string, UserVisualPrefs> = {
+            ...s.visualPrefsByUser,
+            [prevKey]: snapshotVisualPrefs(s),
+          };
+          const loaded =
+            prevKey === nextKey
+              ? snapshotVisualPrefs(s)
+              : nextByUser[nextKey] ?? {
+                  ...DEFAULT_USER_VISUAL_PREFS,
+                  tablePrefs: { plantilla: { ...DEFAULT_TABLE_PREFS } },
+                };
+          return {
+            sessionUser: user,
+            sessionToken: user ? s.sessionToken : null,
+            sessionExpiresAt: user ? s.sessionExpiresAt : null,
+            ...loaded,
+            visualPrefsByUser: nextByUser,
+          };
+        }),
       setSession: (session) =>
-        set({
-          sessionUser: session?.user ?? null,
-          sessionToken: session?.token ?? null,
-          sessionExpiresAt: session?.expiresAt ?? null,
+        set((s) => {
+          const nextUser = session?.user ?? null;
+          const prevKey = getUserPrefsKey(s.sessionUser);
+          const nextKey = getUserPrefsKey(nextUser);
+          const nextByUser: Record<string, UserVisualPrefs> = {
+            ...s.visualPrefsByUser,
+            [prevKey]: snapshotVisualPrefs(s),
+          };
+          const loaded =
+            prevKey === nextKey
+              ? snapshotVisualPrefs(s)
+              : nextByUser[nextKey] ?? {
+                  ...DEFAULT_USER_VISUAL_PREFS,
+                  tablePrefs: { plantilla: { ...DEFAULT_TABLE_PREFS } },
+                };
+          return {
+            sessionUser: nextUser,
+            sessionToken: session?.token ?? null,
+            sessionExpiresAt: session?.expiresAt ?? null,
+            ...loaded,
+            visualPrefsByUser: nextByUser,
+          };
         }),
 
       themeMode: 'system',
-      setThemeMode: (themeMode) => set({ themeMode }),
+      setThemeMode: (themeMode) => set((s) => applyVisualPatch(s, { themeMode })),
       accentPreset: 'system',
-      setAccentPreset: (accentPreset) => set({ accentPreset }),
+      setAccentPreset: (accentPreset) => set((s) => applyVisualPatch(s, { accentPreset })),
       reduceTransparency: false,
-      setReduceTransparency: (reduceTransparency) => set({ reduceTransparency }),
+      setReduceTransparency: (reduceTransparency) =>
+        set((s) => applyVisualPatch(s, { reduceTransparency })),
       zebraRows: true,
-      setZebraRows: (zebraRows) => set({ zebraRows }),
+      setZebraRows: (zebraRows) => set((s) => applyVisualPatch(s, { zebraRows })),
       notificationTimeoutMs: 5000,
-      setNotificationTimeoutMs: (notificationTimeoutMs) => set({ notificationTimeoutMs }),
+      setNotificationTimeoutMs: (notificationTimeoutMs) =>
+        set((s) => applyVisualPatch(s, { notificationTimeoutMs })),
       dashboardColorPreset: 'accent',
-      setDashboardColorPreset: (dashboardColorPreset) => set({ dashboardColorPreset }),
+      setDashboardColorPreset: (dashboardColorPreset) =>
+        set((s) => applyVisualPatch(s, { dashboardColorPreset })),
 
       activeRoute: 'dashboard',
       setActiveRoute: (activeRoute) => set({ activeRoute }),
       adminSection: 'catalogos',
       setAdminSection: (adminSection) => set({ adminSection }),
       sidebarCollapsed: false,
-      toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+      toggleSidebar: () =>
+        set((s) => applyVisualPatch(s, { sidebarCollapsed: !s.sidebarCollapsed })),
 
       activeMonthId: IS_TAURI_WEBVIEW ? '' : 'm-2025-02',
       setActiveMonthId: (activeMonthId) => set({ activeMonthId }),
@@ -182,22 +281,22 @@ export const useAppStore = create<AppStoreState>()(
       updateTablePrefs: (tableId, patch) =>
         set((s) => {
           const prev = s.tablePrefs[tableId] ?? DEFAULT_TABLE_PREFS;
-          return {
-            tablePrefs: {
-              ...s.tablePrefs,
-              [tableId]: {
-                ...DEFAULT_TABLE_PREFS,
-                ...prev,
-                ...patch,
-                indicatorDisplay: {
-                  ...DEFAULT_INDICATOR_DISPLAY,
-                  ...(prev.indicatorDisplay ?? {}),
-                  ...(patch.indicatorDisplay ?? {}),
-                },
+          const nextTablePrefs = {
+            ...s.tablePrefs,
+            [tableId]: {
+              ...DEFAULT_TABLE_PREFS,
+              ...prev,
+              ...patch,
+              indicatorDisplay: {
+                ...DEFAULT_INDICATOR_DISPLAY,
+                ...(prev.indicatorDisplay ?? {}),
+                ...(patch.indicatorDisplay ?? {}),
               },
             },
           };
+          return applyVisualPatch(s, { tablePrefs: nextTablePrefs });
         }),
+      visualPrefsByUser: {},
 
       banners: IS_TAURI_WEBVIEW
         ? []
@@ -218,6 +317,17 @@ export const useAppStore = create<AppStoreState>()(
     }),
     {
       name: 'rh_salud_ui_prefs_v2',
+      version: 3,
+      migrate: (persistedState: unknown, fromVersion: number) => {
+        const st = (persistedState ?? {}) as Partial<AppStoreState>;
+        if (fromVersion < 3 && st.tablePrefs?.plantilla) {
+          const hc = st.tablePrefs.plantilla.hiddenColumns;
+          if (Array.isArray(hc) && hc.length === 0) {
+            st.tablePrefs.plantilla.hiddenColumns = null;
+          }
+        }
+        return st as AppStoreState;
+      },
       partialize: (state) => ({
         themeMode: state.themeMode,
         accentPreset: state.accentPreset,
@@ -227,6 +337,7 @@ export const useAppStore = create<AppStoreState>()(
         dashboardColorPreset: state.dashboardColorPreset,
         sidebarCollapsed: state.sidebarCollapsed,
         tablePrefs: state.tablePrefs,
+        visualPrefsByUser: state.visualPrefsByUser,
         activeMonthId: state.activeMonthId,
         dashboardMonthId: state.dashboardMonthId,
       }),

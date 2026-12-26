@@ -90,6 +90,7 @@ export function MesesPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [copySource, setCopySource] = useState<MonthRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MonthRecord | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [period, setPeriod] = useState(() => nextPeriod());
   const [label, setLabel] = useState(() => formatPeriodLabel(nextPeriod()));
 
@@ -218,8 +219,13 @@ export function MesesPage() {
                       <Button
                         size="small"
                         appearance="subtle"
+                        disabled={m.closed}
+                        title={m.closed ? 'Reabra el mes antes de eliminarlo' : 'Eliminar mes'}
                         icon={<DeleteRegular style={{ color: tokens.colorPaletteRedForeground1 }} />}
-                        onClick={() => setDeleteTarget(m)}
+                        onClick={() => {
+                          setDeleteConfirmText('');
+                          setDeleteTarget(m);
+                        }}
                         aria-label="Eliminar mes"
                       />
                     </>
@@ -306,26 +312,61 @@ export function MesesPage() {
         </DialogSurface>
       </Dialog>
 
-      <Dialog open={Boolean(deleteTarget)} onOpenChange={(_, d) => !d.open && setDeleteTarget(null)}>
-        <DialogSurface style={{ maxWidth: '420px' }}>
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(_, d) => {
+          if (!d.open) {
+            setDeleteTarget(null);
+            setDeleteConfirmText('');
+          }
+        }}
+      >
+        <DialogSurface style={{ maxWidth: '440px' }}>
           <DialogBody>
             <DialogTitle>Eliminar mes {deleteTarget?.label}</DialogTitle>
-            <DialogContent>
-              Se creará y verificará un respaldo SQLite completo antes de eliminar todos los registros de {deleteTarget?.period}.
+            <DialogContent style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <Text size={200}>
+                Se creará y verificará un respaldo SQLite completo antes de eliminar todos los registros de {deleteTarget?.period}.
+              </Text>
+              {deleteTarget?.closed ? (
+                <Text size={200} style={{ color: tokens.colorPaletteRedForeground1 }}>
+                  Este mes está cerrado. Debe reabrirlo antes de poder eliminarlo.
+                </Text>
+              ) : (
+                <Field label='Escriba exactamente "ELIMINAR MES" para confirmar'>
+                  <Input
+                    className="mono-num"
+                    value={deleteConfirmText}
+                    onChange={(_, d) => setDeleteConfirmText(d.value)}
+                    placeholder="ELIMINAR MES"
+                  />
+                </Field>
+              )}
             </DialogContent>
             <DialogActions>
-              <Button appearance="secondary" onClick={() => setDeleteTarget(null)}>
+              <Button
+                appearance="secondary"
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteConfirmText('');
+                }}
+              >
                 Cancelar
               </Button>
               <Button
                 appearance="primary"
+                disabled={Boolean(deleteTarget?.closed) || deleteConfirmText.trim() !== 'ELIMINAR MES'}
                 style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
                 onClick={async () => {
                   if (!deleteTarget) return;
                   try {
-                    const backup = await dataAdapter.deleteMonth(deleteTarget.monthId);
+                    const backup = await dataAdapter.deleteMonth(
+                      deleteTarget.monthId,
+                      deleteConfirmText.trim()
+                    );
                     refresh();
                     setDeleteTarget(null);
+                    setDeleteConfirmText('');
                     pushBanner({
                       intent: 'warning',
                       title: 'Mes eliminado tras respaldo verificado',

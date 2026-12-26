@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import {
   flexRender,
   type SortingState,
+  type Updater,
 } from '@tanstack/react-table';
 import {
   getCoreRowModel,
@@ -105,6 +106,9 @@ export interface DataTableProps<T extends { id: string }> {
   searchValue?: string;
   onSearchChange?: (val: string) => void;
   disableClientSearchFilter?: boolean;
+  sorting?: SortingState;
+  onSortingChange?: (next: SortingState) => void;
+  manualSorting?: boolean;
   footerLeftExtra?: React.ReactNode;
 }
 
@@ -372,6 +376,9 @@ export function DataTable<T extends { id: string }>({
   searchValue,
   onSearchChange,
   disableClientSearchFilter = false,
+  sorting: sortingProp,
+  onSortingChange: onSortingChangeProp,
+  manualSorting = false,
   footerLeftExtra,
 }: DataTableProps<T>) {
   const styles = useStyles();
@@ -379,9 +386,16 @@ export function DataTable<T extends { id: string }>({
   const storeZebraRows = useAppStore((s) => s.zebraRows);
   const zebraRows = zebraRowsProp ?? storeZebraRows;
 
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const [internalSorting, setInternalSorting] = useState<SortingState>([]);
   const [internalSearch, setInternalSearch] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  const sorting = sortingProp ?? internalSorting;
+  const handleSortingChange = (updater: Updater<SortingState>) => {
+    const next = typeof updater === 'function' ? updater(sorting) : updater;
+    if (onSortingChangeProp) onSortingChangeProp(next);
+    else setInternalSorting(next);
+  };
 
   const search = searchValue ?? internalSearch;
   const setSearch = onSearchChange ?? setInternalSearch;
@@ -408,7 +422,8 @@ export function DataTable<T extends { id: string }>({
     data: filteredRows,
     columns: visibleColumns,
     state: { sorting },
-    onSortingChange: setSorting,
+    onSortingChange: handleSortingChange,
+    manualSorting,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
   });

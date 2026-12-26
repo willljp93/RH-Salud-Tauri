@@ -35,7 +35,7 @@ import {
   WarningRegular,
 } from '@fluentui/react-icons';
 import { dataAdapter, IS_TAURI_RUNTIME } from '../api/adapter';
-import { useCatalogsQuery } from '../api/hooks';
+import { useCatalogsQuery, useSchemaQuery } from '../api/hooks';
 import type {
   ExcelPreviewWorker,
   ExcelSheetAnalysis,
@@ -166,13 +166,97 @@ const STEPS = [
   { num: 5, label: '5. Vista previa y confirmar' },
 ] as const;
 
-const OVERRIDE_KEYS = [
+const QUICK_OVERRIDE_KEYS = [
   { key: 'nombre', label: 'Nombre' },
   { key: 'ci', label: 'CI' },
   { key: 'cargo', label: 'Cargo' },
   { key: 'sal_escala', label: 'Sal. Escala' },
   { key: 'total_calculado', label: 'Total (Z)' },
 ] as const;
+
+const EXTRA_CORE_OVERRIDE_KEYS = [
+  { key: 'id_tarjeta', label: 'ID Tarjeta' },
+  { key: 'categoria', label: 'Categoría' },
+  { key: 'grupo', label: 'Grupo' },
+  { key: 'plaza', label: 'Plaza' },
+  { key: 'estamento', label: 'Área' },
+  { key: 'es_cuadro', label: 'Es Cuadro' },
+  { key: 'vinculo', label: 'Vínculo' },
+  { key: 'certificado_medico', label: 'Cert. Médico' },
+  { key: 'licencia_maternidad', label: 'Lic. Maternidad' },
+  { key: '__plaza_ocupada', label: 'Plaza cubierta' },
+  { key: '__en_mision', label: 'En misión' },
+] as const;
+
+function buildTargetPeriodsMap(forms: Record<string, SheetFormState>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [sheet, form] of Object.entries(forms)) {
+    const y = (form.year ?? '').trim();
+    const m = (form.month ?? '').trim().padStart(2, '0');
+    if (/^\d{4}$/.test(y) && /^(0[1-9]|1[0-2])$/.test(m)) {
+      out[sheet] = `${y}-${m}`;
+    }
+  }
+  return out;
+}
+
+function buildOverridesMap(
+  forms: Record<string, SheetFormState>
+): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const [sheet, form] of Object.entries(forms)) {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(form.columnOverrides ?? {})) {
+      const trimmed = v.trim().toUpperCase();
+      if (trimmed) clean[k] = trimmed;
+    }
+    if (Object.keys(clean).length > 0) out[sheet] = clean;
+  }
+  return out;
+}
+
+function validateSheetOverrides(
+  sheetName: string,
+  overrides: Record<string, string>
+): string | null {
+  const seenLetters = new Map<string, string>();
+  for (const [key, rawVal] of Object.entries(overrides)) {
+    const letter = rawVal.trim().toUpperCase();
+    if (!letter) continue;
+    if (!/^[A-Z]{1,2}$/.test(letter)) {
+      return `En "${sheetName}", la letra "${letter}" para "${key}" no es una columna Excel válida (A–ZZ).`;
+    }
+    const prevKey = seenLetters.get(letter);
+    if (prevKey && prevKey !== key) {
+      return `En "${sheetName}", la columna "${letter}" está asignada duplicadamente a "${prevKey}" y "${key}".`;
+    }
+    seenLetters.set(letter, key);
+  }
+  return null;
+}
+
+function buildAnalysisSignature(forms: Record<string, SheetFormState>): string {
+  const normalized = Object.keys(forms)
+    .sort()
+    .map((sheet) => {
+      const f = forms[sheet];
+      const ovKeys = Object.keys(f.columnOverrides ?? {}).sort();
+      const ov: Record<string, string> = {};
+      for (const k of ovKeys) {
+        const val = (f.columnOverrides[k] ?? '').trim().toUpperCase();
+        if (val) ov[k] = val;
+      }
+      return [
+        sheet,
+        {
+          year: (f.year ?? '').trim(),
+          month: (f.month ?? '').trim().padStart(2, '0'),
+          overrides: ov,
+        },
+      ];
+    });
+  return JSON.stringify(normalized);
+}
 
 export function ExcelImportWizardModal({
   open,
@@ -183,17 +267,33 @@ export function ExcelImportWizardModal({
   const qc = useQueryClient();
   const { pushBanner } = useAppStore();
   const { data: catalogs = [] } = useCatalogsQuery();
+  const { data: schema = [] } = useSchemaQuery();
 
   const areas = useMemo(
-    () => catalogs.filter((c) => c.catalogKey === 'estamentos' && c.active).map((c) => c.label),
+    () =>
+      catalogs
+        .filter((c) => c.catalogKey === 'estamentos' && c.active && c.label.toLowerCase() !== 'cuadros')
+        .map((c) => c.label),
     [catalogs]
   );
+
+  const advancedOverrideFields = useMemo(() => {
+    const quickSet = new Set<string>(QUICK_OVERRIDE_KEYS.map((k) => k.key));
+    const coreSet = new Set<string>(EXTRA_CORE_OVERRIDE_KEYS.map((k) => k.key));
+    const schemaFields = [...schema]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .filter((c) => !quickSet.has(c.key) && !coreSet.has(c.key))
+      .map((c) => ({ key: c.key, label: `${c.label}${c.excelCol ? ` (${c.excelCol})` : ''}` }));
+    return [...EXTRA_CORE_OVERRIDE_KEYS, ...schemaFields];
+  }, [schema]);
 
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [analyses, setAnalyses] = useState<ExcelSheetAnalysis[]>([]);
   const [sheetForms, setSheetForms] = useState<Record<string, SheetFormState>>({});
+  const [analyzedSignature, setAnalyzedSignature] = useState<string>('');
   const [activeSheet, setActiveSheet] = useState<string>('');
+  const [showAdvancedMapping, setShowAdvancedMapping] = useState<Record<string, boolean>>({});
   const [options, setOptions] = useState<ImportExecutionOptions>({
     importMonth: true,
     importCatalogs: true,
@@ -202,6 +302,8 @@ export function ExcelImportWizardModal({
     strategy: 'merge',
     legacyCuadroArea: null,
   });
+  // 'unset' | 'unclassified' | '<nombre de área>'
+  const [cuadroDecision, setCuadroDecision] = useState<string>('unset');
   const [collapsedAreas, setCollapsedAreas] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -219,14 +321,18 @@ export function ExcelImportWizardModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const applyAnalysisResult = (path: string, list: ExcelSheetAnalysis[]) => {
+  const applyAnalysisResult = (
+    path: string,
+    list: ExcelSheetAnalysis[],
+    preserveExistingForms = false
+  ) => {
     setFilePath(path);
     setAnalyses(list);
     const defaultYear = String(new Date().getFullYear());
     const nextForms: Record<string, SheetFormState> = {};
     for (const sh of list) {
       const [detY, detM] = (sh.detectedPeriod ?? '').split('-');
-      const prev = sheetForms[sh.sheetName];
+      const prev = preserveExistingForms ? sheetForms[sh.sheetName] : undefined;
       nextForms[sh.sheetName] = {
         selected: prev?.selected ?? sh.estimatedWorkers > 0,
         year: prev?.year || (detY && /^\d{4}$/.test(detY) ? detY : defaultYear),
@@ -236,10 +342,27 @@ export function ExcelImportWizardModal({
       };
     }
     setSheetForms(nextForms);
+    setAnalyzedSignature(buildAnalysisSignature(nextForms));
+    if (!preserveExistingForms) {
+      setCuadroDecision('unset');
+    }
     if (list.length > 0 && (!activeSheet || !list.some((s) => s.sheetName === activeSheet))) {
       setActiveSheet(list[0].sheetName);
     }
   };
+
+  const overrideValidationError = useMemo(() => {
+    for (const sh of analyses) {
+      const form = sheetForms[sh.sheetName];
+      if (!form) continue;
+      const errMsg = validateSheetOverrides(sh.sheetName, form.columnOverrides);
+      if (errMsg) return errMsg;
+    }
+    return null;
+  }, [analyses, sheetForms]);
+
+  const currentSignature = useMemo(() => buildAnalysisSignature(sheetForms), [sheetForms]);
+  const isAnalysisDirty = analyses.length > 0 && currentSignature !== analyzedSignature;
 
   const handlePickFile = async () => {
     setError(null);
@@ -247,12 +370,12 @@ export function ExcelImportWizardModal({
     try {
       if (!IS_TAURI_RUNTIME) {
         const mock = await dataAdapter.buildPreviewMockAnalysis();
-        applyAnalysisResult(mock.filePath, mock.analyses);
+        applyAnalysisResult(mock.filePath, mock.analyses, false);
         return;
       }
       const res = await dataAdapter.pickAndAnalyzeExcel();
       if (!res) return;
-      applyAnalysisResult(res.filePath, res.analyses);
+      applyAnalysisResult(res.filePath, res.analyses, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo analizar el archivo Excel.');
     } finally {
@@ -261,20 +384,22 @@ export function ExcelImportWizardModal({
   };
 
   const handleReanalyze = async () => {
-    if (!filePath || !IS_TAURI_RUNTIME) return;
+    if (!filePath) return;
+    if (overrideValidationError) {
+      setError(overrideValidationError);
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
-      const overridesBySheet: Record<string, Record<string, string>> = {};
-      for (const [sheet, form] of Object.entries(sheetForms)) {
-        const clean: Record<string, string> = {};
-        for (const [k, v] of Object.entries(form.columnOverrides)) {
-          if (v.trim()) clean[k] = v.trim().toUpperCase();
-        }
-        if (Object.keys(clean).length > 0) overridesBySheet[sheet] = clean;
-      }
-      const updated = await dataAdapter.analyzeExcel(filePath, overridesBySheet);
-      applyAnalysisResult(filePath, updated);
+      const overridesBySheet = buildOverridesMap(sheetForms);
+      const targetPeriodsBySheet = buildTargetPeriodsMap(sheetForms);
+      const updated = await dataAdapter.analyzeExcel(
+        filePath,
+        overridesBySheet,
+        targetPeriodsBySheet
+      );
+      applyAnalysisResult(filePath, updated, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error re-analizando columnas.');
     } finally {
@@ -294,23 +419,29 @@ export function ExcelImportWizardModal({
     null;
 
   const hasLegacyCuadros = selectedAnalyses.some((s) => s.legacyCuadroRows > 0);
+  const cuadroNeedsDecision = hasLegacyCuadros && cuadroDecision === 'unset';
   const hasSelectionFlag =
     options.importMonth || options.importCatalogs || options.importScales || options.importSchema;
 
   const previewGroupedByArea = useMemo(() => {
     if (!inspectedSheet) return [];
     const map = new Map<string, ExcelPreviewWorker[]>();
+    const resolvedCuadroArea =
+      cuadroDecision !== 'unset' && cuadroDecision !== 'unclassified'
+        ? cuadroDecision
+        : 'Sin clasificar';
     for (const w of inspectedSheet.previewWorkers) {
-      const area =
-        w.estamento === 'Cuadros' && options.legacyCuadroArea
-          ? options.legacyCuadroArea
-          : w.estamento || 'Administrativos';
+      const isUnclassifiedCuadro =
+        w.estamento === 'Cuadros' || (w.esCuadro && w.estamento === 'Sin clasificar');
+      const area = isUnclassifiedCuadro
+        ? resolvedCuadroArea
+        : w.estamento || 'Sin clasificar';
       const arr = map.get(area) ?? [];
       arr.push(w);
       map.set(area, arr);
     }
     return Array.from(map.entries());
-  }, [inspectedSheet, options.legacyCuadroArea]);
+  }, [inspectedSheet, cuadroDecision]);
 
   const validatePeriods = (): boolean => {
     if (selectedAnalyses.length === 0) {
@@ -335,6 +466,18 @@ export function ExcelImportWizardModal({
 
   const handleConfirmImport = async () => {
     if (!filePath || !hasSelectionFlag || !validatePeriods()) return;
+    if (overrideValidationError) {
+      setError(overrideValidationError);
+      return;
+    }
+    if (isAnalysisDirty) {
+      setError('Debe pulsar «Re-analizar archivo» tras modificar periodo o mapeo antes de confirmar.');
+      return;
+    }
+    if (cuadroNeedsDecision) {
+      setError('Elija explícitamente qué hacer con las filas de «CUADROS» sin Área en el Paso 4.');
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
@@ -342,19 +485,27 @@ export function ExcelImportWizardModal({
         const f = sheetForms[sh.sheetName];
         const y = f.year.trim() || String(new Date().getFullYear());
         const m = (f.month.trim() || '01').padStart(2, '0');
+        const cleanOv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(f.columnOverrides ?? {})) {
+          if (v.trim()) cleanOv[k] = v.trim().toUpperCase();
+        }
         return {
           sheetName: sh.sheetName,
           targetPeriod: `${y}-${m}`,
           selected: true,
           replaceExisting: options.strategy === 'replace' || f.replaceExisting,
-          columnOverrides: f.columnOverrides,
+          columnOverrides: cleanOv,
         };
       });
 
+      const resolvedLegacyArea =
+        cuadroDecision !== 'unset' && cuadroDecision !== 'unclassified' ? cuadroDecision : null;
+
       const finalOptions: ImportExecutionOptions = {
         ...options,
-        legacyCuadroArea:
-          options.legacyCuadroArea || (hasLegacyCuadros ? areas[0] ?? 'Administrativos' : null),
+        legacyCuadroArea: resolvedLegacyArea,
+        expectedFileSha256:
+          inspectedSheet?.fileSha256 ?? selectedAnalyses[0]?.fileSha256 ?? null,
       };
 
       const summaries = await dataAdapter.importExcelWithOptions(filePath, mappings, finalOptions);
@@ -365,11 +516,18 @@ export function ExcelImportWizardModal({
       const totalSchema = summaries.reduce((s, x) => s + x.schemaAdded, 0);
       const totalAudit = summaries.reduce((s, x) => s + x.auditItemsCreated, 0);
       const allErrors = summaries.flatMap((x) => x.rowErrors);
+      const backupPath = summaries.find((x) => x.backupPath)?.backupPath;
 
       pushBanner({
         intent: allErrors.length > 0 ? 'warning' : 'success',
-        title: 'Importación Excel ejecutada correctamente',
-        body: `${totalWorkers} trabajadores · ${totalCats} catálogos · ${totalScales} escalas · ${totalSchema} columnas · ${totalAudit} avisos auditoría.`,
+        title:
+          allErrors.length > 0
+            ? `Importación completada con ${allErrors.length} aviso(s) de fila`
+            : 'Importación Excel ejecutada correctamente',
+        body:
+          `${totalWorkers} trabajadores · ${totalCats} catálogos · ${totalScales} escalas · ${totalSchema} columnas · ${totalAudit} avisos auditoría.` +
+          (backupPath ? ` Respaldo: ${backupPath}.` : '') +
+          (allErrors.length > 0 ? ` Primer aviso: ${allErrors[0]}` : ''),
       });
       onCompleted?.();
       onClose();
@@ -392,7 +550,12 @@ export function ExcelImportWizardModal({
                   key={s.num}
                   type="button"
                   className={`${styles.stepBtn} ${step === s.num ? styles.stepBtnActive : ''}`}
-                  disabled={analyses.length === 0 && s.num > 1}
+                  disabled={
+                    (analyses.length === 0 && s.num > 1) ||
+                    (isAnalysisDirty && s.num > 1) ||
+                    (Boolean(overrideValidationError) && s.num > 1) ||
+                    (cuadroNeedsDecision && s.num === 5)
+                  }
                   onClick={() => setStep(s.num)}
                 >
                   <span>{s.label}</span>
@@ -403,6 +566,33 @@ export function ExcelImportWizardModal({
             {error && (
               <MessageBar intent="error" layout="multiline">
                 <MessageBarBody>{error}</MessageBarBody>
+              </MessageBar>
+            )}
+
+            {overrideValidationError && (
+              <MessageBar intent="error" layout="multiline">
+                <MessageBarBody>{overrideValidationError}</MessageBarBody>
+              </MessageBar>
+            )}
+
+            {isAnalysisDirty && filePath && (
+              <MessageBar intent="warning" layout="multiline">
+                <MessageBarBody>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                    <span>
+                      Cambió el periodo destino o el mapeo de columnas. Pulse «Re-analizar archivo» antes de revisar diferencias o confirmar.
+                    </span>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      icon={<ArrowSyncRegular />}
+                      disabled={busy || Boolean(overrideValidationError)}
+                      onClick={handleReanalyze}
+                    >
+                      Re-analizar archivo
+                    </Button>
+                  </div>
+                </MessageBarBody>
               </MessageBar>
             )}
 
@@ -420,14 +610,14 @@ export function ExcelImportWizardModal({
                       ? 'Seleccionar libro Excel (.xlsx)…'
                       : 'Cargar muestra simulada (.xlsx)'}
                   </Button>
-                  {IS_TAURI_RUNTIME && filePath && (
+                  {filePath && (
                     <Button
-                      appearance="outline"
+                      appearance={isAnalysisDirty ? 'primary' : 'outline'}
                       icon={<ArrowSyncRegular />}
                       onClick={handleReanalyze}
-                      disabled={busy}
+                      disabled={busy || Boolean(overrideValidationError)}
                     >
-                      Re-analizar columnas
+                      Re-analizar archivo
                     </Button>
                   )}
                   {filePath && (
@@ -443,13 +633,14 @@ export function ExcelImportWizardModal({
                       Seleccione un archivo .xlsx para iniciar el análisis
                     </Text>
                     <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                      El motor nativo calamine inspecciona encabezados, separadores de Área, vacantes, columna Z y diferencias contra SQLite sin modificar nada todavía.
+                      El motor nativo calamine inspecciona encabezados, separadores de Área, vacantes, columna Z, escalas y diferencias contra SQLite sin modificar nada todavía.
                     </Text>
                   </Card>
                 ) : (
                   analyses.map((sh) => {
                     const form = sheetForms[sh.sheetName];
                     const diffMoney = sh.reconciliationDiffCents;
+                    const advOpen = Boolean(showAdvancedMapping[sh.sheetName]);
                     return (
                       <Card key={sh.sheetName} style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
@@ -472,6 +663,11 @@ export function ExcelImportWizardModal({
                             <Badge appearance="outline">
                               {sh.separatorsSkipped} separadores omitidos
                             </Badge>
+                            {sh.fileSha256 && (
+                              <Badge appearance="outline" className="mono-num">
+                                SHA {sh.fileSha256.slice(0, 8)}
+                              </Badge>
+                            )}
                           </div>
                         </div>
 
@@ -502,7 +698,7 @@ export function ExcelImportWizardModal({
                               }
                             />
                           </Field>
-                          {OVERRIDE_KEYS.map((ov) => (
+                          {QUICK_OVERRIDE_KEYS.map((ov) => (
                             <Field key={ov.key} label={`Col. ${ov.label}`} style={{ width: '88px' }}>
                               <Input
                                 size="small"
@@ -524,7 +720,57 @@ export function ExcelImportWizardModal({
                               />
                             </Field>
                           ))}
+                          <Button
+                            size="small"
+                            appearance="subtle"
+                            icon={advOpen ? <ChevronDownRegular /> : <ChevronRightRegular />}
+                            onClick={() =>
+                              setShowAdvancedMapping((p) => ({
+                                ...p,
+                                [sh.sheetName]: !p[sh.sheetName],
+                              }))
+                            }
+                          >
+                            Mapeo avanzado ({advancedOverrideFields.length})
+                          </Button>
                         </div>
+
+                        {advOpen && (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))',
+                              gap: '8px',
+                              padding: '10px',
+                              borderRadius: '6px',
+                              backgroundColor: tokens.colorNeutralBackground2,
+                              border: `1px solid ${tokens.colorNeutralStroke2}`,
+                            }}
+                          >
+                            {advancedOverrideFields.map((ov) => (
+                              <Field key={ov.key} label={ov.label} size="small">
+                                <Input
+                                  size="small"
+                                  className="mono-num"
+                                  placeholder="Auto"
+                                  value={form?.columnOverrides?.[ov.key] ?? ''}
+                                  onChange={(_, d) =>
+                                    setSheetForms((prev) => ({
+                                      ...prev,
+                                      [sh.sheetName]: {
+                                        ...prev[sh.sheetName],
+                                        columnOverrides: {
+                                          ...prev[sh.sheetName].columnOverrides,
+                                          [ov.key]: d.value.trim().toUpperCase(),
+                                        },
+                                      },
+                                    }))
+                                  }
+                                />
+                              </Field>
+                            ))}
+                          </div>
+                        )}
 
                         <Text size={200} className="mono-num">
                           Calculado: {formatCubanCents(sh.totalCalculatedCents, true)} · Columna Z:{' '}
@@ -540,10 +786,30 @@ export function ExcelImportWizardModal({
                           <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                             {sh.detectedColumns.map((dc) => (
                               <Badge key={`${dc.letter}-${dc.index}`} appearance="outline">
-                                {dc.letter}: {dc.headerText || '—'} {dc.mappedKey ? `→ ${dc.mappedKey}` : ''}
+                                {dc.letter}: {dc.headerText || '—'}{' '}
+                                {dc.mappedKey ? `→ ${dc.mappedKey}` : ''}
+                                {dc.inferredType ? ` (${dc.inferredType})` : ''}
                               </Badge>
                             ))}
                           </div>
+                        )}
+
+                        {sh.rowErrors.length > 0 && (
+                          <MessageBar intent="warning" layout="multiline">
+                            <MessageBarBody>
+                              <MessageBarTitle>
+                                {sh.rowErrors.length} advertencia(s) de lectura de fila
+                              </MessageBarTitle>
+                              {sh.rowErrors.slice(0, 6).map((re, idx) => (
+                                <div key={idx} className="mono-num">
+                                  · {re}
+                                </div>
+                              ))}
+                              {sh.rowErrors.length > 6 && (
+                                <div>… y {sh.rowErrors.length - 6} aviso(s) adicional(es).</div>
+                              )}
+                            </MessageBarBody>
+                          </MessageBar>
                         )}
                       </Card>
                     );
@@ -626,6 +892,49 @@ export function ExcelImportWizardModal({
                       </Text>
                     </Card>
 
+                    {inspectedSheet.scaleDiffs && inspectedSheet.scaleDiffs.length > 0 && (
+                      <Card style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <Text weight="semibold" size={300}>
+                          Comparativa de Escalas Salariales (por moda estadística)
+                        </Text>
+                        {inspectedSheet.scaleDiffs.map((sd) => {
+                          const changed = sd.currentCents !== sd.detectedCents;
+                          const hasConflicts = sd.conflictValuesCents.length > 1;
+                          return (
+                            <div
+                              key={sd.grupo}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '8px',
+                                flexWrap: 'wrap',
+                                fontSize: '12px',
+                                borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+                                padding: '4px 0',
+                              }}
+                            >
+                              <span>
+                                <strong>Grupo {sd.grupo}</strong> ({sd.workerCount} plazas)
+                              </span>
+                              <span className="mono-num">
+                                Actual: {sd.currentCents != null ? formatCubanCents(sd.currentCents, true) : 'Nuevo'} → Detectado:{' '}
+                                {formatCubanCents(sd.detectedCents, true)}
+                              </span>
+                              <div style={{ display: 'flex', gap: '4px' }}>
+                                {changed && <Badge size="small" color="warning">Cambio</Badge>}
+                                {hasConflicts && (
+                                  <Badge size="small" color="important">
+                                    {sd.conflictValuesCents.length} valores distintos
+                                  </Badge>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </Card>
+                    )}
+
                     {inspectedSheet.diffVsDb.sampleDiffs.length > 0 && (
                       <Card style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
                         <Text weight="semibold" size={300}>
@@ -685,7 +994,7 @@ export function ExcelImportWizardModal({
                       onChange={(_, d) => setOptions((o) => ({ ...o, importScales: Boolean(d.checked) }))}
                     />
                     <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                      Actualiza o inserta el salario escala base (CUP) detectado para cada grupo romano.
+                      Actualiza o inserta el salario escala base (CUP) según la moda estadística detectada para cada grupo romano.
                     </Text>
                   </Card>
 
@@ -696,7 +1005,7 @@ export function ExcelImportWizardModal({
                       onChange={(_, d) => setOptions((o) => ({ ...o, importSchema: Boolean(d.checked) }))}
                     />
                     <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                      Registra columnas monetarias o de datos detectadas en el encabezado que aún no existan en el esquema.
+                      Registra columnas monetarias o de datos detectadas (con tipo inferido, omitiendo columna AA) que aún no existan en el esquema.
                     </Text>
                   </Card>
                 </div>
@@ -723,7 +1032,7 @@ export function ExcelImportWizardModal({
                   >
                     <Radio
                       value="merge"
-                      label="Fusionar (Recomendado): conserva plazas no tocadas, actualiza coincidencias por CI/Plaza e incorpora nuevas."
+                      label="Fusionar (Recomendado): conserva plazas no tocadas, actualiza coincidencias idempotentes sin duplicar vacantes ni borrar hallazgos aplicados/ignorados."
                     />
                     <Radio
                       value="replace"
@@ -745,21 +1054,30 @@ export function ExcelImportWizardModal({
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <WarningRegular style={{ color: tokens.colorPaletteMarigoldForeground1 }} />
                       <Text weight="semibold" size={400}>
-                        Se detectó un bloque heredado «CUADROS» en el archivo
+                        Decisión explícita requerida para el bloque «CUADROS» heredado
                       </Text>
                     </div>
                     <Text size={200} style={{ color: tokens.colorNeutralForeground2 }}>
-                      En el nuevo modelo, «Cuadro» es un indicador Sí/No y cada dirigente conserva su Área real. Elija a qué Área asignar por defecto estas filas (todas quedarán marcadas con Es Cuadro = Sí):
+                      En el nuevo modelo, «Cuadro» es un indicador Sí/No y cada dirigente conserva su Área real. Decida si asignar estas filas a un Área específica o mantenerlas en «Sin clasificar» para asignarlas después (todas quedarán con Es Cuadro = Sí):
                     </Text>
-                    <Field label="Área real para dirigentes del bloque heredado" style={{ maxWidth: '320px' }}>
+                    <Field label="Destino para dirigentes del bloque «CUADROS» *" style={{ maxWidth: '360px' }}>
                       <Dropdown
-                        value={options.legacyCuadroArea || areas[0] || 'Administrativos'}
-                        selectedOptions={[options.legacyCuadroArea || areas[0] || 'Administrativos']}
-                        onOptionSelect={(_, d) =>
-                          d.optionValue &&
-                          setOptions((o) => ({ ...o, legacyCuadroArea: d.optionValue }))
+                        placeholder="Seleccione una decisión…"
+                        value={
+                          cuadroDecision === 'unset'
+                            ? ''
+                            : cuadroDecision === 'unclassified'
+                              ? 'Mantener en «Sin clasificar»'
+                              : cuadroDecision
                         }
+                        selectedOptions={cuadroDecision === 'unset' ? [] : [cuadroDecision]}
+                        onOptionSelect={(_, d) => {
+                          if (d.optionValue) setCuadroDecision(d.optionValue);
+                        }}
                       >
+                        <Option value="unclassified">
+                          Mantener en «Sin clasificar» (decisión explícita)
+                        </Option>
                         {areas.map((a) => (
                           <Option key={a} value={a}>
                             {a}
@@ -767,6 +1085,13 @@ export function ExcelImportWizardModal({
                         ))}
                       </Dropdown>
                     </Field>
+                    {cuadroNeedsDecision && (
+                      <MessageBar intent="warning">
+                        <MessageBarBody>
+                          Debe elegir explícitamente un Área real o confirmar «Mantener en Sin clasificar» antes de continuar.
+                        </MessageBarBody>
+                      </MessageBar>
+                    )}
                   </Card>
                 )}
               </div>
@@ -777,11 +1102,27 @@ export function ExcelImportWizardModal({
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <MessageBar intent="info">
                   <MessageBarBody>
-                    Se creará automáticamente un respaldo SQLite SHA-256 antes de confirmar. Hojas:{' '}
+                    Se creará automáticamente un único respaldo SQLite SHA-256 atómico antes de confirmar todo el libro. Hojas:{' '}
                     <strong>{selectedAnalyses.map((s) => s.sheetName).join(', ')}</strong> · Estrategia:{' '}
                     <strong>{options.strategy === 'replace' ? 'Reemplazar mes' : 'Fusionar'}</strong>.
                   </MessageBarBody>
                 </MessageBar>
+
+                {selectedAnalyses.some((s) => s.rowErrors.length > 0) && (
+                  <MessageBar intent="warning" layout="multiline">
+                    <MessageBarBody>
+                      <MessageBarTitle>Avisos de validación en filas seleccionadas</MessageBarTitle>
+                      {selectedAnalyses
+                        .flatMap((s) => s.rowErrors.map((e) => `${s.sheetName}: ${e}`))
+                        .slice(0, 6)
+                        .map((msg, i) => (
+                          <div key={i} className="mono-num">
+                            · {msg}
+                          </div>
+                        ))}
+                    </MessageBarBody>
+                  </MessageBar>
+                )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {previewGroupedByArea.map(([areaName, list]) => {
@@ -868,15 +1209,26 @@ export function ExcelImportWizardModal({
                   disabled={
                     busy ||
                     analyses.length === 0 ||
-                    (step === 3 && !hasSelectionFlag)
+                    isAnalysisDirty ||
+                    Boolean(overrideValidationError) ||
+                    (step === 3 && !hasSelectionFlag) ||
+                    (step === 4 && cuadroNeedsDecision)
                   }
                   onClick={() => {
                     setError(null);
+                    if (isAnalysisDirty) {
+                      setError('Pulse «Re-analizar archivo» antes de continuar.');
+                      return;
+                    }
                     if (step === 1 && selectedAnalyses.length === 0) {
                       setError('Marque al menos una hoja para continuar.');
                       return;
                     }
                     if (step === 3 && !validatePeriods()) return;
+                    if (step === 4 && cuadroNeedsDecision) {
+                      setError('Elija explícitamente qué hacer con las filas de «CUADROS».');
+                      return;
+                    }
                     setStep((s) => (s < 5 ? ((s + 1) as 1 | 2 | 3 | 4 | 5) : s));
                   }}
                 >
@@ -886,7 +1238,14 @@ export function ExcelImportWizardModal({
                 <Button
                   appearance="primary"
                   icon={<CheckmarkCircleRegular />}
-                  disabled={busy || !hasSelectionFlag || selectedAnalyses.length === 0}
+                  disabled={
+                    busy ||
+                    !hasSelectionFlag ||
+                    selectedAnalyses.length === 0 ||
+                    isAnalysisDirty ||
+                    Boolean(overrideValidationError) ||
+                    cuadroNeedsDecision
+                  }
                   onClick={handleConfirmImport}
                 >
                   {busy ? 'Importando con respaldo…' : 'Confirmar importación'}

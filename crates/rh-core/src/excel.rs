@@ -2,20 +2,20 @@ use calamine::{open_workbook_auto, Data, Reader};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use uuid::Uuid;
 
 use crate::audit::{audit_month_workers, save_audit_items};
 use crate::auth::{record_auth_audit, require_admin, require_can_export};
 use crate::ci::{normalize_grupo, validate_period, Ci11};
-use crate::db::create_verified_backup;
+use crate::db::{create_verified_backup, sha256_hex};
 use crate::error::{RhError, RhResult};
 use crate::models::{
     AuditItem, AuditSeverity, AuditStatus, CatalogItem, ExcelDetectedColumn, ExcelDiffSummary,
-    ExcelPreviewWorker, ExcelSheetAnalysis, ExportScope, FieldType, ImportExecutionOptions,
-    ImportSheetMapping, ImportSummary, MonthRecord, SchemaColumn, SheetPreview, UserAccount,
-    WorkerRecord, ESTAMENTOS,
+    ExcelPreviewWorker, ExcelScaleDiff, ExcelSheetAnalysis, ExportScope, FieldType,
+    ImportExecutionOptions, ImportSheetMapping, ImportSummary, MonthRecord, SchemaColumn,
+    SheetPreview, UserAccount, WorkerRecord, ESTAMENTOS,
 };
 use crate::money::MoneyCents;
 use crate::service::{get_catalogs, get_schema, list_months, load_month_workers};
@@ -97,6 +97,34 @@ fn resolve_col_index(key: &str, default_idx: usize, overrides: &BTreeMap<String,
         .unwrap_or(default_idx)
 }
 
+pub fn validate_column_overrides(overrides: &BTreeMap<String, String>) -> RhResult<()> {
+    let mut seen: HashMap<usize, String> = HashMap::new();
+    for (key, letter) in overrides {
+        let trimmed = letter.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(idx) = excel_col_to_index(trimmed) else {
+            let msg = format!("Columna Excel inválida '{trimmed}' para el campo '{key}'.");
+            return Err(RhError::Validation(msg));
+        };
+        if idx > 701 {
+            let msg = format!(
+                "Columna Excel fuera de rango '{trimmed}' para '{key}' (máximo ZZ)."
+            );
+            return Err(RhError::Validation(msg));
+        }
+        if let Some(prev_key) = seen.insert(idx, key.clone()) {
+            let norm = index_to_excel_col(idx);
+            let msg = format!(
+                "La columna Excel '{norm}' está asignada simultáneamente a '{prev_key}' y '{key}'."
+            );
+            return Err(RhError::Validation(msg));
+        }
+    }
+    Ok(())
+}
+
 fn cell_to_text(cell: &Data) -> String {
     match cell {
         Data::String(s) => s.trim().to_string(),
@@ -150,14 +178,26 @@ fn is_edge_count_char(c: char) -> bool {
         || matches!(c, '(' | ')' | '[' | ']' | '-' | ':' | '.' | ',')
 }
 
-/// Detecta si una fila es separadora de área, sección heredada de cuadros, subsección de vínculo
-/// o fila de subtotal/resumen. Nunca convierte separadores ni totales en trabajadores.
-pub fn classify_separator(
+fn strip_trailing_count_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(open_pos) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') {
+            let inside = trimmed[open_pos + 1..trimmed.len() - 1].trim();
+            if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
+                return trimmed[..open_pos].trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn classify_separator_with_areas(
     col_a: &str,
     col_b: &str,
     col_d: &str,
     col_e: &str,
     col_f: &str,
+    known_areas: &[String],
 ) -> Option<SeparatorKind> {
     let a = col_a.trim();
     if a.is_empty() {
@@ -197,13 +237,35 @@ pub fn classify_separator(
     if cleaned == "cuadros" || cleaned == "cuadro" || cleaned.starts_with("cuadros ") {
         return Some(SeparatorKind::CuadroSection);
     }
+    for area in known_areas {
+        let area_norm = normalize_separator_text(area);
+        if !area_norm.is_empty() && cleaned.contains(&area_norm) {
+            return Some(SeparatorKind::Estamento(area.clone()));
+        }
+    }
     for est in ESTAMENTOS {
         let est_norm = normalize_separator_text(est);
         if cleaned.contains(&est_norm) {
             return Some(SeparatorKind::Estamento((*est).to_string()));
         }
     }
+    let custom_banner = strip_trailing_count_label(a);
+    if !custom_banner.is_empty() {
+        return Some(SeparatorKind::Estamento(custom_banner));
+    }
     None
+}
+
+/// Detecta si una fila es separadora de área, sección heredada de cuadros, subsección de vínculo
+/// o fila de subtotal/resumen. Nunca convierte separadores ni totales en trabajadores.
+pub fn classify_separator(
+    col_a: &str,
+    col_b: &str,
+    col_d: &str,
+    col_e: &str,
+    col_f: &str,
+) -> Option<SeparatorKind> {
+    classify_separator_with_areas(col_a, col_b, col_d, col_e, col_f, &[])
 }
 
 fn is_vacant_row(
@@ -374,7 +436,187 @@ fn match_header_alias(norm: &str) -> Option<&'static str> {
             Some("__plaza_ocupada")
         }
         "en mision" | "en_mision" => Some("__en_mision"),
+        "sal. escala" | "sal escala" | "salario escala" | "sal_escala" => Some("sal_escala"),
+        "antig. anos" | "antig anos" | "antiguedad anos" | "antig_anios" => Some("antig_anios"),
+        "antiguedad" | "antig" => Some("antiguedad"),
+        "antiguedad 1" | "antig 1" | "antig_1" => Some("antig_1"),
+        "antiguedad 2" | "antig 2" | "antig_2" => Some("antig_2"),
+        "antiguedad 3" | "antig 3" | "antig_3" => Some("antig_3"),
+        "antiguedad 4" | "antig 4" | "antig_4" => Some("antig_4"),
+        "cond. laborables" | "cond laborables" | "condiciones laborables" | "cond_laborables" => {
+            Some("cond_laborables")
+        }
+        "cond. especiales" | "cond especiales" | "condiciones especiales" | "cond_especiales" => {
+            Some("cond_especiales")
+        }
+        "sium" => Some("sium"),
+        "maestria" => Some("maestria"),
+        "cat. docente" | "cat docente" | "categoria docente" | "cat_docente" => {
+            Some("cat_docente")
+        }
+        "provisional r" | "prov r" | "prov_r" => Some("prov_r"),
+        "provisional s" | "prov s" | "prov_s" => Some("prov_s"),
+        "a.s. doc" | "as doc" | "a s doc" | "as_doc" => Some("as_doc"),
+        "pac. hospitalizados"
+        | "pac hospitalizados"
+        | "pacientes hospitalizados"
+        | "pac_hosp" => Some("pac_hosp"),
+        "c. espc" | "c espc" | "c_espc" => Some("c_espc"),
+        "g. elec" | "g elec" | "g_elec" => Some("g_elec"),
+        "ptes. hosp (x)" | "ptes hosp (x)" | "ptes hosp x" | "ptes_hosp_x" => {
+            Some("ptes_hosp_x")
+        }
+        "guayabo" => Some("guayabo"),
+        "total a cobrar" | "total cobrar" | "total calculado" | "total_calculado" | "total" => {
+            Some("total_calculado")
+        }
         _ => None,
+    }
+}
+
+fn infer_column_field_type(header_text: &str, cells: &[&Data]) -> FieldType {
+    let hdr_norm = normalize_separator_text(header_text);
+    let mut non_empty = 0_usize;
+    let mut ci_hits = 0_usize;
+    let mut bool_hits = 0_usize;
+    let mut date_hits = 0_usize;
+    let mut int_hits = 0_usize;
+    let mut dec_hits = 0_usize;
+    let mut money_hits = 0_usize;
+
+    for cell in cells {
+        let raw = cell_to_text(cell);
+        let trimmed = raw.trim();
+        let is_date = matches!(cell, Data::DateTime(_))
+            || (!trimmed.is_empty() && NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok());
+        if trimmed.is_empty() && !matches!(cell, Data::DateTime(_)) {
+            continue;
+        }
+        non_empty += 1;
+        if is_date {
+            date_hits += 1;
+            continue;
+        }
+        if matches!(cell, Data::Bool(_))
+            || matches!(
+                normalize_separator_text(trimmed).as_str(),
+                "si" | "no" | "true" | "false"
+            )
+        {
+            bool_hits += 1;
+            continue;
+        }
+        if trimmed.len() == 11 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            ci_hits += 1;
+        }
+        match cell {
+            Data::Int(_) => int_hits += 1,
+            Data::Float(f) if f.is_finite() => {
+                if f.fract() == 0.0 {
+                    int_hits += 1;
+                } else {
+                    dec_hits += 1;
+                    money_hits += 1;
+                }
+            }
+            Data::String(s) => {
+                let t = s.trim();
+                if t.parse::<i64>().is_ok() {
+                    int_hits += 1;
+                } else if t.replace(',', ".").parse::<f64>().is_ok() {
+                    dec_hits += 1;
+                    money_hits += 1;
+                } else if MoneyCents::parse_cuban(t).is_ok() {
+                    money_hits += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if hdr_norm.contains("ci") || hdr_norm.contains("carnet") {
+        return FieldType::Ci11;
+    }
+    if hdr_norm.contains("fecha") {
+        return FieldType::Date;
+    }
+    if non_empty == 0 {
+        return FieldType::Text;
+    }
+    if ci_hits == non_empty {
+        return FieldType::Ci11;
+    }
+    if date_hits == non_empty {
+        return FieldType::Date;
+    }
+    if bool_hits == non_empty {
+        return FieldType::Boolean;
+    }
+
+    let numeric_total = int_hits + dec_hits + money_hits;
+    if numeric_total == non_empty {
+        if hdr_norm.contains('%')
+            || hdr_norm.contains("porc")
+            || hdr_norm.contains("tasa")
+            || hdr_norm.contains("coef")
+        {
+            return FieldType::DecimalPercent;
+        }
+        if dec_hits > 0
+            || hdr_norm.contains("sal")
+            || hdr_norm.contains("monto")
+            || hdr_norm.contains("importe")
+            || hdr_norm.contains("bono")
+            || hdr_norm.contains("subsid")
+            || hdr_norm.contains("total")
+            || hdr_norm.contains("cup")
+            || hdr_norm.contains("pago")
+        {
+            return FieldType::Money;
+        }
+        if int_hits == non_empty
+            && (hdr_norm.contains("dia")
+                || hdr_norm.contains("ano")
+                || hdr_norm.contains("cant")
+                || hdr_norm.contains("num")
+                || hdr_norm.contains("tarjeta")
+                || hdr_norm.contains("id"))
+        {
+            return FieldType::Integer;
+        }
+        if money_hits > int_hits {
+            return FieldType::Money;
+        }
+        if int_hits == non_empty {
+            return FieldType::Integer;
+        }
+        return FieldType::DecimalPercent;
+    }
+    FieldType::Text
+}
+
+fn enrich_detected_column_types(
+    rows: &[Vec<Data>],
+    start_row: usize,
+    schema: &[SchemaColumn],
+    cols: &mut [ExcelDetectedColumn],
+) {
+    let type_by_key: HashMap<&str, FieldType> =
+        schema.iter().map(|c| (c.key.as_str(), c.field_type)).collect();
+    for col in cols.iter_mut() {
+        if let Some(ref k) = col.mapped_key {
+            if let Some(&ft) = type_by_key.get(k.as_str()) {
+                col.inferred_type = Some(ft);
+                continue;
+            }
+        }
+        let sample: Vec<&Data> = rows
+            .iter()
+            .skip(start_row)
+            .filter_map(|r| r.get(col.index))
+            .take(80)
+            .collect();
+        col.inferred_type = Some(infer_column_field_type(&col.header_text, &sample));
     }
 }
 
@@ -385,6 +627,12 @@ fn detect_header_row_and_map(
     if schema.is_empty() {
         return None;
     }
+    let money_keys: HashSet<&str> = schema
+        .iter()
+        .filter(|c| c.sums_to_total && c.field_type == FieldType::Money)
+        .map(|c| c.key.as_str())
+        .collect();
+
     for (row_idx, row) in rows.iter().enumerate().take(6) {
         let mut map: HashMap<String, usize> = HashMap::new();
         let mut detected_cols = Vec::new();
@@ -414,14 +662,79 @@ fn detect_header_row_and_map(
                     letter: index_to_excel_col(idx),
                     header_text: raw_text,
                     mapped_key,
+                    inferred_type: None,
                 });
             }
         }
-        if map.contains_key("nombre") && map.contains_key("ci") && map.len() >= 4 {
+
+        let mapped_money_count = map
+            .keys()
+            .filter(|k| money_keys.contains(k.as_str()))
+            .count();
+        let missing_il_or_rs = (8..=11)
+            .chain(17..=18)
+            .any(|idx| row.get(idx).map(cell_to_text).unwrap_or_default().is_empty());
+        let looks_like_febrero_positional = map.get("nombre") == Some(&0)
+            && map.get("ci") == Some(&3)
+            && map.get("sal_escala") == Some(&5)
+            && map.get("total_calculado") == Some(&25)
+            && missing_il_or_rs;
+
+        if map.contains_key("nombre")
+            && map.contains_key("ci")
+            && map.contains_key("sal_escala")
+            && map.contains_key("total_calculado")
+            && mapped_money_count >= 10
+            && !looks_like_febrero_positional
+        {
+            enrich_detected_column_types(rows, row_idx + 1, schema, &mut detected_cols);
             return Some((row_idx, map, detected_cols));
         }
     }
     None
+}
+
+fn is_header_hint_cell(raw: &str) -> bool {
+    let norm = normalize_separator_text(raw);
+    matches!(
+        norm.as_str(),
+        "nombre"
+            | "nombre y apellidos"
+            | "apellidos y nombre"
+            | "cat."
+            | "cat"
+            | "categoria"
+            | "grupo"
+            | "ci"
+            | "carnet"
+            | "cargo"
+            | "cargo actual"
+            | "sal. escala"
+            | "sal escala"
+            | "salario escala"
+            | "total"
+            | "total a cobrar"
+            | "total calculado"
+    )
+}
+
+fn detect_positional_start_row(rows: &[Vec<Data>]) -> usize {
+    let row_score = |idx: usize| -> usize {
+        rows.get(idx)
+            .map(|r| {
+                r.iter()
+                    .filter(|c| is_header_hint_cell(&cell_to_text(c)))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    if row_score(1) >= 2 {
+        return 2;
+    }
+    if row_score(0) >= 2 {
+        return 1;
+    }
+    2.min(rows.len())
 }
 
 fn build_positional_detected_columns(
@@ -429,7 +742,12 @@ fn build_positional_detected_columns(
     overrides: &BTreeMap<String, String>,
     schema: &[SchemaColumn],
 ) -> Vec<ExcelDetectedColumn> {
-    let header_row = rows.get(1).or_else(|| rows.first());
+    let start_row = detect_positional_start_row(rows);
+    let header_row = if start_row >= 2 {
+        rows.get(1).or_else(|| rows.first())
+    } else {
+        rows.first()
+    };
     let mut reverse_map: HashMap<usize, String> = HashMap::new();
     for (k, v) in overrides {
         if let Some(idx) = excel_col_to_index(v) {
@@ -443,21 +761,39 @@ fn build_positional_detected_columns(
             }
         }
     }
-    let max_len = header_row.map(|r| r.len()).unwrap_or(26).max(26);
-    (0..max_len)
+    let max_row_len = rows.iter().take(12).map(|r| r.len()).max().unwrap_or(26);
+    let max_override = reverse_map.keys().copied().max().map(|m| m + 1).unwrap_or(0);
+    let max_len = header_row
+        .map(|r| r.len())
+        .unwrap_or(26)
+        .max(max_row_len)
+        .max(max_override)
+        .max(26);
+    let mut cols: Vec<ExcelDetectedColumn> = (0..max_len)
         .map(|idx| {
-            let header_text = header_row
+            let h1 = header_row
                 .and_then(|r| r.get(idx))
                 .map(cell_to_text)
                 .unwrap_or_default();
+            let header_text = if !h1.is_empty() {
+                h1
+            } else {
+                rows.first()
+                    .and_then(|r| r.get(idx))
+                    .map(cell_to_text)
+                    .unwrap_or_default()
+            };
             ExcelDetectedColumn {
                 index: idx,
                 letter: index_to_excel_col(idx),
                 header_text,
                 mapped_key: reverse_map.get(&idx).cloned(),
+                inferred_type: None,
             }
         })
-        .collect()
+        .collect();
+    enrich_detected_column_types(rows, start_row, schema, &mut cols);
+    cols
 }
 
 fn is_base_field_key(key: &str) -> bool {
@@ -578,12 +914,20 @@ pub fn preview_xlsx(path: &Path) -> RhResult<Vec<SheetPreview>> {
 }
 
 /// Análisis profundo de libro `.xlsx` con contraste contra los datos actuales de SQLite
-/// (diferencias por mes, catálogos nuevos, vacantes, cuadros heredados y cuadre monetario).
+/// (diferencias por mes elegido, catálogos nuevos, escalas divergentes, vacantes, cuadros heredados y cuadre).
 pub fn analyze_xlsx_with_db(
     conn: &Connection,
     path: &Path,
     overrides_by_sheet: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+    target_periods_by_sheet: Option<&BTreeMap<String, String>>,
 ) -> RhResult<Vec<ExcelSheetAnalysis>> {
+    if let Some(ov_map) = overrides_by_sheet {
+        for sheet_ov in ov_map.values() {
+            validate_column_overrides(sheet_ov)?;
+        }
+    }
+    let file_bytes = std::fs::read(path)?;
+    let file_sha256 = sha256_hex(&file_bytes);
     let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
     let sheet_names = wb.sheet_names().to_vec();
     if sheet_names.is_empty() {
@@ -593,8 +937,16 @@ pub fn analyze_xlsx_with_db(
     let schema = get_schema(conn)?;
     let catalogs = get_catalogs(conn)?;
     let existing_months = list_months(conn)?;
+    let mut current_scales: HashMap<String, i64> = HashMap::new();
+    let mut s_stmt = conn.prepare("SELECT grupo, salario_escala_cents FROM salary_scales")?;
+    for row in s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (g, c) = row?;
+        current_scales.insert(g.trim().to_uppercase(), c);
+    }
+    drop(s_stmt);
 
     let mut known_areas: HashSet<String> = HashSet::new();
+    let mut known_area_labels: Vec<String> = Vec::new();
     let mut known_cargos: HashSet<String> = HashSet::new();
     let mut known_grupos: HashSet<String> = HashSet::new();
     let mut known_cats: HashSet<String> = HashSet::new();
@@ -604,6 +956,7 @@ pub fn analyze_xlsx_with_db(
         match item.catalog_key.as_str() {
             "estamentos" => {
                 known_areas.insert(norm);
+                known_area_labels.push(item.label.clone());
             }
             "cargos" => {
                 known_cargos.insert(norm);
@@ -635,8 +988,22 @@ pub fn analyze_xlsx_with_db(
         let sheet_ov = overrides_by_sheet
             .and_then(|m| m.get(&name))
             .unwrap_or(&empty_overrides);
-        let parsed = parse_sheet_rows_with_schema("preview", &rows, sheet_ov, &schema);
+        let parsed = parse_sheet_rows_with_areas(
+            "preview",
+            &rows,
+            sheet_ov,
+            &schema,
+            &known_area_labels,
+        );
         let detected_period = detect_month_from_sheet_name(&name);
+        let override_period = target_periods_by_sheet
+            .and_then(|m| m.get(&name))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref p) = override_period {
+            validate_period(p)?;
+        }
+        let diff_period = override_period.or_else(|| detected_period.clone());
 
         let vacant_count = parsed.workers.iter().filter(|w| !w.plaza_ocupada).count();
         let cuadros_count = parsed.workers.iter().filter(|w| w.es_cuadro).count();
@@ -650,6 +1017,8 @@ pub fn analyze_xlsx_with_db(
         let mut new_cargos = BTreeSet::new();
         let mut new_grupos = BTreeSet::new();
         let mut new_categorias = BTreeSet::new();
+        let mut scale_freq: BTreeMap<String, BTreeMap<i64, usize>> = BTreeMap::new();
+
         for w in &parsed.workers {
             let area = w.estamento.trim();
             if !area.is_empty()
@@ -663,9 +1032,23 @@ pub fn analyze_xlsx_with_db(
             if !cargo.is_empty() && !known_cargos.contains(&normalize_separator_text(cargo)) {
                 new_cargos.insert(cargo.to_string());
             }
-            let grp = w.grupo.trim();
-            if !grp.is_empty() && !known_grupos.contains(&normalize_separator_text(grp)) {
-                new_grupos.insert(grp.to_string());
+            let grp = w.grupo.trim().to_uppercase();
+            if !grp.is_empty() && !known_grupos.contains(&normalize_separator_text(&grp)) {
+                new_grupos.insert(grp.clone());
+            }
+            if !grp.is_empty() {
+                let sal = w
+                    .fields
+                    .get("sal_escala")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if sal > 0 {
+                    *scale_freq
+                        .entry(grp)
+                        .or_default()
+                        .entry(sal)
+                        .or_insert(0) += 1;
+                }
             }
             let cat = w.categoria.trim();
             if !cat.is_empty() && !known_cats.contains(&normalize_separator_text(cat)) {
@@ -673,7 +1056,28 @@ pub fn analyze_xlsx_with_db(
             }
         }
 
-        let diff_vs_db = if let Some(ref period) = detected_period {
+        let mut scale_diffs = Vec::new();
+        for (grupo, freq_map) in scale_freq {
+            let worker_count: usize = freq_map.values().sum();
+            let conflict_values_cents: Vec<i64> = freq_map.keys().copied().collect();
+            let detected_cents = freq_map
+                .iter()
+                .max_by_key(|(&val, &cnt)| (cnt, val))
+                .map(|(&val, _)| val)
+                .unwrap_or(0);
+            let current_cents = current_scales.get(&grupo).copied();
+            if current_cents != Some(detected_cents) || conflict_values_cents.len() > 1 {
+                scale_diffs.push(ExcelScaleDiff {
+                    grupo,
+                    current_cents,
+                    detected_cents,
+                    conflict_values_cents,
+                    worker_count,
+                });
+            }
+        }
+
+        let diff_vs_db = if let Some(ref period) = diff_period {
             let db_month = existing_months.iter().find(|m| &m.period == period);
             let mut new_workers_count = 0_usize;
             let mut updated_workers_count = 0_usize;
@@ -683,15 +1087,40 @@ pub fn analyze_xlsx_with_db(
 
             if let Some(m) = db_month {
                 let db_workers = load_month_workers(conn, &m.month_id)?;
+                type VacantSlotQueue<'a> =
+                    HashMap<(String, String, String), VecDeque<&'a WorkerRecord>>;
                 let mut db_by_slot: HashMap<(String, String), &WorkerRecord> = HashMap::new();
+                let mut db_vacant_queues: VacantSlotQueue<'_> = HashMap::new();
                 for dw in &db_workers {
                     if !dw.ci.trim().is_empty() {
                         db_by_slot.insert((dw.ci.clone(), dw.plaza.clone()), dw);
+                    } else if !dw.plaza_ocupada {
+                        db_vacant_queues
+                            .entry((
+                                dw.estamento.clone(),
+                                dw.cargo.clone(),
+                                dw.plaza.clone(),
+                            ))
+                            .or_default()
+                            .push_back(dw);
                     }
                 }
                 let mut matched_ids = HashSet::new();
                 for pw in &parsed.workers {
                     if pw.ci.trim().is_empty() {
+                        if !pw.plaza_ocupada {
+                            if let Some(q) = db_vacant_queues.get_mut(&(
+                                pw.estamento.clone(),
+                                pw.cargo.clone(),
+                                pw.plaza.clone(),
+                            )) {
+                                if let Some(dw) = q.pop_front() {
+                                    matched_ids.insert(dw.id.as_str());
+                                    unchanged_workers_count += 1;
+                                    continue;
+                                }
+                            }
+                        }
                         new_workers_count += 1;
                         continue;
                     }
@@ -807,6 +1236,7 @@ pub fn analyze_xlsx_with_db(
 
         analyses.push(ExcelSheetAnalysis {
             sheet_name: name,
+            file_sha256: file_sha256.clone(),
             detected_period,
             estimated_workers: parsed.workers.len(),
             vacant_count,
@@ -815,6 +1245,7 @@ pub fn analyze_xlsx_with_db(
             separators_skipped: parsed.separators_skipped,
             detected_separators: parsed.detected_separators,
             detected_columns: parsed.detected_columns,
+            scale_diffs,
             total_calculated_cents: parsed.total_calculated_cents,
             total_excel_cents: parsed.total_excel_cents,
             reconciliation_diff_cents,
@@ -855,13 +1286,28 @@ pub fn read_sheet_for_import_with_schema(
     overrides: &BTreeMap<String, String>,
     schema: &[SchemaColumn],
 ) -> RhResult<ParsedSheetResult> {
+    read_sheet_for_import_with_areas(path, sheet_name, month_id, overrides, schema, &[])
+}
+
+pub fn read_sheet_for_import_with_areas(
+    path: &Path,
+    sheet_name: &str,
+    month_id: &str,
+    overrides: &BTreeMap<String, String>,
+    schema: &[SchemaColumn],
+    known_areas: &[String],
+) -> RhResult<ParsedSheetResult> {
     let mut wb = open_workbook_auto(path).map_err(|e| RhError::ExcelRead(e.to_string()))?;
     let range = wb
         .worksheet_range(sheet_name)
         .map_err(|e| RhError::ExcelRead(format!("Hoja '{sheet_name}': {e}")))?;
     let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-    Ok(parse_sheet_rows_with_schema(
-        month_id, &rows, overrides, schema,
+    Ok(parse_sheet_rows_with_areas(
+        month_id,
+        &rows,
+        overrides,
+        schema,
+        known_areas,
     ))
 }
 
@@ -914,22 +1360,55 @@ pub fn parse_sheet_rows_with_schema(
     overrides: &BTreeMap<String, String>,
     schema: &[SchemaColumn],
 ) -> ParsedSheetResult {
-    if overrides.is_empty() {
-        if let Some((header_row_idx, header_map, detected_cols)) =
-            detect_header_row_and_map(rows, schema)
-        {
-            return parse_sheet_rows_by_headers(
-                month_id,
-                rows,
-                header_row_idx + 1,
-                schema,
-                &header_map,
-                detected_cols,
-            );
+    parse_sheet_rows_with_areas(month_id, rows, overrides, schema, &[])
+}
+
+pub fn parse_sheet_rows_with_areas(
+    month_id: &str,
+    rows: &[Vec<Data>],
+    overrides: &BTreeMap<String, String>,
+    schema: &[SchemaColumn],
+    known_areas: &[String],
+) -> ParsedSheetResult {
+    if let Some((header_row_idx, mut header_map, mut detected_cols)) =
+        detect_header_row_and_map(rows, schema)
+    {
+        for (k, letter) in overrides {
+            if let Some(idx) = excel_col_to_index(letter) {
+                header_map.insert(k.clone(), idx);
+                if let Some(dc) = detected_cols.iter_mut().find(|c| c.index == idx) {
+                    dc.mapped_key = Some(k.clone());
+                } else {
+                    detected_cols.push(ExcelDetectedColumn {
+                        index: idx,
+                        letter: index_to_excel_col(idx),
+                        header_text: String::new(),
+                        mapped_key: Some(k.clone()),
+                        inferred_type: None,
+                    });
+                }
+            }
         }
+        enrich_detected_column_types(rows, header_row_idx + 1, schema, &mut detected_cols);
+        return parse_sheet_rows_by_headers(
+            month_id,
+            rows,
+            header_row_idx + 1,
+            schema,
+            &header_map,
+            detected_cols,
+            known_areas,
+        );
     }
     let detected_cols = build_positional_detected_columns(rows, overrides, schema);
-    parse_sheet_rows_positional(month_id, rows, overrides, detected_cols)
+    parse_sheet_rows_positional(
+        month_id,
+        rows,
+        overrides,
+        schema,
+        detected_cols,
+        known_areas,
+    )
 }
 
 fn cell_at<'a>(
@@ -1037,6 +1516,7 @@ fn parse_sheet_rows_by_headers(
     schema: &[SchemaColumn],
     header_map: &HashMap<String, usize>,
     detected_columns: Vec<ExcelDetectedColumn>,
+    known_areas: &[String],
 ) -> ParsedSheetResult {
     let mut workers = Vec::new();
     let mut audit_items = Vec::new();
@@ -1074,7 +1554,9 @@ fn parse_sheet_rows_by_headers(
             continue;
         }
 
-        if let Some(sep) = classify_separator(&col_a, &col_b, &col_d_text, &col_e, &col_f) {
+        if let Some(sep) =
+            classify_separator_with_areas(&col_a, &col_b, &col_d_text, &col_e, &col_f, known_areas)
+        {
             separators_skipped += 1;
             match sep {
                 SeparatorKind::Estamento(est) => {
@@ -1259,10 +1741,35 @@ fn parse_sheet_rows_by_headers(
             }
         }
 
-        let excel_total_cents = cell_at(header_map, row, "total_calculado").and_then(|c| match c {
-            Data::Empty => None,
-            _ => parse_money_cell(c).ok(),
-        });
+        let excel_total_cents = match cell_at(header_map, row, "total_calculado") {
+            None | Some(Data::Empty) => None,
+            Some(c) => match parse_money_cell(c) {
+                Ok(v) => Some(v),
+                Err(err_msg) => {
+                    let row_num = idx + 1;
+                    let msg = format!(
+                        "Fila {row_num}: monto inválido en 'total_calculado' ({err_msg})."
+                    );
+                    row_errors.push(msg.clone());
+                    audit_items.push(AuditItem {
+                        id: Uuid::new_v4().to_string(),
+                        month_id: month_id.to_string(),
+                        worker_id: Some(worker_id.clone()),
+                        worker_name: worker_name.clone(),
+                        ci: ci_string.clone(),
+                        kind: "invalid_money".to_string(),
+                        severity: AuditSeverity::Error,
+                        message: msg,
+                        field_key: Some("total_calculado".to_string()),
+                        current_value: cell_to_text(c),
+                        suggested_value: None,
+                        status: AuditStatus::Open,
+                        created_at: now.clone(),
+                    });
+                    None
+                }
+            },
+        };
         if let Some(et) = excel_total_cents {
             total_excel = total_excel + et;
             if et != row_calc {
@@ -1391,7 +1898,9 @@ fn parse_sheet_rows_positional(
     month_id: &str,
     rows: &[Vec<Data>],
     overrides: &BTreeMap<String, String>,
+    schema: &[SchemaColumn],
     detected_columns: Vec<ExcelDetectedColumn>,
+    known_areas: &[String],
 ) -> ParsedSheetResult {
     let mut workers = Vec::new();
     let mut audit_items = Vec::new();
@@ -1405,12 +1914,14 @@ fn parse_sheet_rows_positional(
     let mut total_calc = MoneyCents::ZERO;
     let mut seen_slots: HashSet<(String, String)> = HashSet::new();
     let now = Utc::now().to_rfc3339();
+    let start_row = detect_positional_start_row(rows);
 
     let idx_nombre = resolve_col_index("nombre", 0, overrides);
     let idx_cat = resolve_col_index("categoria", 1, overrides);
     let idx_grupo = resolve_col_index("grupo", 2, overrides);
     let idx_ci = resolve_col_index("ci", 3, overrides);
     let idx_cargo = resolve_col_index("cargo", 4, overrides);
+    let idx_sal = resolve_col_index("sal_escala", 5, overrides);
     let idx_antig_anios = resolve_col_index("antig_anios", 6, overrides);
     let idx_total_z = resolve_col_index("total_calculado", 25, overrides);
     let opt_idx_card = overrides
@@ -1419,8 +1930,29 @@ fn parse_sheet_rows_positional(
     let opt_idx_cuadro = overrides
         .get("es_cuadro")
         .and_then(|s| excel_col_to_index(s));
+    let opt_idx_estamento = overrides
+        .get("estamento")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_vinculo = overrides
+        .get("vinculo")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_plaza = overrides.get("plaza").and_then(|s| excel_col_to_index(s));
+    let opt_idx_cert_med = overrides
+        .get("certificado_medico")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_lic_mat = overrides
+        .get("licencia_maternidad")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_plaza_occ = overrides
+        .get("__plaza_ocupada")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_en_mision = overrides
+        .get("__en_mision")
+        .and_then(|s| excel_col_to_index(s));
 
-    for (idx, row) in rows.iter().enumerate().skip(2) {
+    let money_map_keys: HashSet<&str> = MONEY_COLUMN_MAP.iter().map(|(_, k)| *k).collect();
+
+    for (idx, row) in rows.iter().enumerate().skip(start_row) {
         let get = |c: usize| row.get(c).unwrap_or(&Data::Empty);
         let col_a = cell_to_text(get(idx_nombre));
         let col_b = cell_to_text(get(idx_cat));
@@ -1428,14 +1960,15 @@ fn parse_sheet_rows_positional(
         let col_d_cell = get(idx_ci);
         let col_d_text = cell_to_text(col_d_cell);
         let col_e = cell_to_text(get(idx_cargo));
-        let idx_sal = resolve_col_index("sal_escala", 5, overrides);
         let col_f = cell_to_text(get(idx_sal));
 
         if col_a.is_empty() && col_b.is_empty() && col_d_text.is_empty() && col_e.is_empty() {
             continue;
         }
 
-        if let Some(sep) = classify_separator(&col_a, &col_b, &col_d_text, &col_e, &col_f) {
+        if let Some(sep) =
+            classify_separator_with_areas(&col_a, &col_b, &col_d_text, &col_e, &col_f, known_areas)
+        {
             separators_skipped += 1;
             match sep {
                 SeparatorKind::Estamento(est) => {
@@ -1466,7 +1999,8 @@ fn parse_sheet_rows_positional(
             continue;
         }
 
-        let vacant = is_vacant_row(None, &col_a, &col_d_text, &col_e);
+        let explicit_occ = opt_idx_plaza_occ.and_then(|c| parse_bool_cell(get(c)).ok().flatten());
+        let vacant = is_vacant_row(explicit_occ, &col_a, &col_d_text, &col_e);
         let plaza_ocupada = !vacant;
         let worker_name = if col_a.trim().is_empty() && vacant {
             "Vacante".to_string()
@@ -1531,8 +2065,9 @@ fn parse_sheet_rows_positional(
                 }
                 Err(err_msg) => {
                     let row_num = idx + 1;
-                    let msg =
-                        format!("Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero.");
+                    let msg = format!(
+                        "Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero."
+                    );
                     row_errors.push(msg.clone());
                     audit_items.push(AuditItem {
                         id: Uuid::new_v4().to_string(),
@@ -1553,9 +2088,147 @@ fn parse_sheet_rows_positional(
             }
         }
 
+        for col in schema {
+            if is_base_field_key(&col.key)
+                || col.key == "antig_anios"
+                || col.field_type == FieldType::Calculated
+                || money_map_keys.contains(col.key.as_str())
+            {
+                continue;
+            }
+            let extra_idx = overrides
+                .get(&col.key)
+                .and_then(|s| excel_col_to_index(s))
+                .or_else(|| {
+                    col.excel_col
+                        .as_deref()
+                        .and_then(excel_col_to_index)
+                        .filter(|&i| i >= 27)
+                });
+            let Some(c_idx) = extra_idx else {
+                continue;
+            };
+            let cell = get(c_idx);
+            match col.field_type {
+                FieldType::Money => match parse_money_cell(cell) {
+                    Ok(m) => {
+                        fields.insert(col.key.clone(), serde_json::json!(m.0));
+                        if col.sums_to_total {
+                            row_calc = row_calc + m;
+                        }
+                    }
+                    Err(err_msg) => {
+                        let key = &col.key;
+                        let row_num = idx + 1;
+                        let msg = format!(
+                            "Fila {row_num}: monto inválido en '{key}' ({err_msg}). Sin cero."
+                        );
+                        row_errors.push(msg.clone());
+                        audit_items.push(AuditItem {
+                            id: Uuid::new_v4().to_string(),
+                            month_id: month_id.to_string(),
+                            worker_id: Some(worker_id.clone()),
+                            worker_name: worker_name.clone(),
+                            ci: ci_string.clone(),
+                            kind: "invalid_money".to_string(),
+                            severity: AuditSeverity::Error,
+                            message: msg,
+                            field_key: Some(key.clone()),
+                            current_value: cell_to_text(cell),
+                            suggested_value: None,
+                            status: AuditStatus::Open,
+                            created_at: now.clone(),
+                        });
+                    }
+                },
+                FieldType::Integer => match parse_integer_cell(cell) {
+                    Ok(Some(i)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(i));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::DecimalPercent => match parse_decimal_cell(cell) {
+                    Ok(Some(f)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(f));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Boolean => match parse_bool_cell(cell) {
+                    Ok(Some(b)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(b));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Date => match parse_date_cell(cell) {
+                    Ok(Some(d)) => {
+                        fields.insert(col.key.clone(), serde_json::json!(d));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        row_errors.push(format!("Fila {}: '{}' ({e}).", idx + 1, col.label));
+                    }
+                },
+                FieldType::Ci11 => {
+                    let raw_ci = match cell {
+                        Data::Float(f) => Ci11::from_excel_numeric(*f)
+                            .map(|c| c.into_inner())
+                            .unwrap_or_else(|_| cell_to_text(cell)),
+                        Data::Int(i) => Ci11::from_excel_numeric(*i as f64)
+                            .map(|c| c.into_inner())
+                            .unwrap_or_else(|_| cell_to_text(cell)),
+                        _ => cell_to_text(cell),
+                    };
+                    if !raw_ci.is_empty() {
+                        fields.insert(col.key.clone(), serde_json::json!(raw_ci));
+                    }
+                }
+                FieldType::Text | FieldType::LongText | FieldType::Catalog => {
+                    let txt = cell_to_text(cell);
+                    if !txt.is_empty() {
+                        fields.insert(col.key.clone(), serde_json::json!(txt));
+                    }
+                }
+                FieldType::Calculated => {}
+            }
+        }
+
         let excel_total_cents = match get(idx_total_z) {
             Data::Empty => None,
-            cell => parse_money_cell(cell).ok(),
+            cell => match parse_money_cell(cell) {
+                Ok(v) => Some(v),
+                Err(err_msg) => {
+                    let row_num = idx + 1;
+                    let msg = format!(
+                        "Fila {row_num}: monto inválido en 'total_calculado' ({err_msg})."
+                    );
+                    row_errors.push(msg.clone());
+                    audit_items.push(AuditItem {
+                        id: Uuid::new_v4().to_string(),
+                        month_id: month_id.to_string(),
+                        worker_id: Some(worker_id.clone()),
+                        worker_name: worker_name.clone(),
+                        ci: ci_string.clone(),
+                        kind: "invalid_money".to_string(),
+                        severity: AuditSeverity::Error,
+                        message: msg,
+                        field_key: Some("total_calculado".to_string()),
+                        current_value: cell_to_text(cell),
+                        suggested_value: None,
+                        status: AuditStatus::Open,
+                        created_at: now.clone(),
+                    });
+                    None
+                }
+            },
         };
         if let Some(et) = excel_total_cents {
             total_excel = total_excel + et;
@@ -1583,20 +2256,50 @@ fn parse_sheet_rows_positional(
         }
 
         total_calc = total_calc + row_calc;
-        let is_mision = current_vinculo.to_lowercase().contains("misión")
-            || col_e.to_lowercase().contains("misión");
-        let es_cuadro = opt_idx_cuadro
-            .and_then(|c| parse_bool_cell(get(c)).ok().flatten())
-            .unwrap_or(in_cuadro_section || col_b.eq_ignore_ascii_case("C"));
-
-        let mut plaza = if current_vinculo == "Pluriempleo" {
-            "Pluriempleo".to_string()
+        let raw_estamento = opt_idx_estamento
+            .map(|c| cell_to_text(get(c)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_estamento.clone());
+        let legacy_cuadro_est = raw_estamento.eq_ignore_ascii_case("cuadros");
+        let estamento = if legacy_cuadro_est {
+            "Sin clasificar".to_string()
         } else {
-            "Plantilla".to_string()
+            raw_estamento
         };
 
+        let vinculo = opt_idx_vinculo
+            .map(|c| cell_to_text(get(c)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_vinculo.clone());
+
+        let is_mision = opt_idx_en_mision
+            .and_then(|c| parse_bool_cell(get(c)).ok().flatten())
+            .unwrap_or_else(|| {
+                vinculo.to_lowercase().contains("misión") || col_e.to_lowercase().contains("misión")
+            });
+        let es_cuadro = opt_idx_cuadro
+            .and_then(|c| parse_bool_cell(get(c)).ok().flatten())
+            .unwrap_or(in_cuadro_section || legacy_cuadro_est || col_b.eq_ignore_ascii_case("C"));
+        let certificado_medico = opt_idx_cert_med
+            .and_then(|c| parse_bool_cell(get(c)).ok().flatten())
+            .unwrap_or(false);
+        let licencia_maternidad = opt_idx_lic_mat
+            .and_then(|c| parse_bool_cell(get(c)).ok().flatten())
+            .unwrap_or(false);
+
+        let mut plaza = opt_idx_plaza
+            .map(|c| cell_to_text(get(c)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if vinculo == "Pluriempleo" {
+                    "Pluriempleo".to_string()
+                } else {
+                    "Plantilla".to_string()
+                }
+            });
+
         if !ci_string.trim().is_empty() && !seen_slots.insert((ci_string.clone(), plaza.clone())) {
-            if current_vinculo == "Pluriempleo" {
+            if vinculo == "Pluriempleo" {
                 let mut seq = 2_usize;
                 loop {
                     let cand = format!("Pluriempleo #{seq}");
@@ -1628,19 +2331,19 @@ fn parse_sheet_rows_positional(
             month_id: month_id.to_string(),
             row_order: idx as i64,
             id_tarjeta,
-            estamento: current_estamento.clone(),
+            estamento,
             nombre: worker_name,
             categoria: col_b,
             grupo: grupo_norm,
             ci: ci_string,
             plaza,
             cargo: col_e,
-            vinculo: current_vinculo.clone(),
+            vinculo,
             plaza_ocupada,
             en_mision: is_mision,
             es_cuadro,
-            certificado_medico: false,
-            licencia_maternidad: false,
+            certificado_medico,
+            licencia_maternidad,
             excel_total_cents,
             fields,
             calculated_total_cents: row_calc,
@@ -1679,6 +2382,7 @@ pub fn import_sheets_from_xlsx(
             "merge".to_string()
         },
         legacy_cuadro_area: None,
+        expected_file_sha256: None,
     };
     import_workbook_with_options(conn, db_path, actor, excel_path, mappings, options)
 }
@@ -1742,7 +2446,7 @@ fn upsert_scales_from_workers(
     workers: &[WorkerRecord],
     replace_existing: bool,
 ) -> RhResult<usize> {
-    let mut best_by_group: BTreeMap<String, i64> = BTreeMap::new();
+    let mut freq_by_group: BTreeMap<String, BTreeMap<i64, usize>> = BTreeMap::new();
     for w in workers {
         let g = w.grupo.trim().to_uppercase();
         if g.is_empty() {
@@ -1756,14 +2460,7 @@ fn upsert_scales_from_workers(
         if sal <= 0 {
             continue;
         }
-        best_by_group
-            .entry(g)
-            .and_modify(|prev| {
-                if sal > *prev {
-                    *prev = sal;
-                }
-            })
-            .or_insert(sal);
+        *freq_by_group.entry(g).or_default().entry(sal).or_insert(0) += 1;
     }
 
     let mut ord: i64 = tx.query_row(
@@ -1772,30 +2469,58 @@ fn upsert_scales_from_workers(
         |r| r.get(0),
     )?;
     let mut changed = 0_usize;
-    for (grupo, cents) in best_by_group {
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM salary_scales WHERE grupo = ?1",
-            params![grupo],
-            |r| r.get(0),
-        )?;
-        if exists == 0 {
-            ord += 10;
-            tx.execute(
-                "INSERT INTO salary_scales (
-                    grupo, salario_escala_cents, description, sort_order, effective_from
-                 ) VALUES (?1, ?2, 'Detectado en Excel', ?3, NULL)",
-                params![grupo, cents, ord],
-            )?;
-            changed += 1;
-        } else if replace_existing {
-            tx.execute(
-                "UPDATE salary_scales SET salario_escala_cents = ?1 WHERE grupo = ?2",
-                params![cents, grupo],
-            )?;
-            changed += 1;
+    for (grupo, freq_map) in freq_by_group {
+        let Some(cents) = freq_map
+            .iter()
+            .max_by_key(|(&val, &cnt)| (cnt, val))
+            .map(|(&val, _)| val)
+        else {
+            continue;
+        };
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT salario_escala_cents FROM salary_scales WHERE grupo = ?1",
+                params![grupo],
+                |r| r.get(0),
+            )
+            .ok();
+        match current {
+            None => {
+                ord += 10;
+                tx.execute(
+                    "INSERT INTO salary_scales (
+                        grupo, salario_escala_cents, description, sort_order, effective_from
+                     ) VALUES (?1, ?2, 'Detectado en Excel', ?3, NULL)",
+                    params![grupo, cents, ord],
+                )?;
+                changed += 1;
+            }
+            Some(prev) if replace_existing && prev != cents => {
+                tx.execute(
+                    "UPDATE salary_scales SET salario_escala_cents = ?1 WHERE grupo = ?2",
+                    params![cents, grupo],
+                )?;
+                changed += 1;
+            }
+            _ => {}
         }
     }
     Ok(changed)
+}
+
+fn field_type_to_str(ft: FieldType) -> &'static str {
+    match ft {
+        FieldType::Money => "money",
+        FieldType::Text => "text",
+        FieldType::Integer => "integer",
+        FieldType::Ci11 => "ci11",
+        FieldType::Catalog => "catalog",
+        FieldType::Boolean => "boolean",
+        FieldType::Date => "date",
+        FieldType::DecimalPercent => "decimal_percent",
+        FieldType::LongText => "long_text",
+        FieldType::Calculated => "calculated",
+    }
 }
 
 fn upsert_schema_from_detected_columns(
@@ -1811,7 +2536,7 @@ fn upsert_schema_from_detected_columns(
     let mut next_ord = max_ord + 10;
 
     for col in detected_cols {
-        if col.mapped_key.is_some() {
+        if col.mapped_key.is_some() || col.index == 26 || col.letter.eq_ignore_ascii_case("AA") {
             continue;
         }
         let header = col.header_text.trim();
@@ -1833,15 +2558,16 @@ fn upsert_schema_from_detected_columns(
             |r| r.get(0),
         )?;
         if exists == 0 {
+            let ft_str = field_type_to_str(col.inferred_type.unwrap_or(FieldType::Text));
             tx.execute(
                 "INSERT OR IGNORE INTO schema_columns (
                     key, label, field_type, note, sort_order, visible, sums_to_total,
                     excel_col, required, unique_in_month, catalog_key, width,
                     exportable, locked_base
                 ) VALUES (
-                    ?1, ?2, 'text', 'Importado desde Excel', ?3, 1, 0, ?4, 0, 0, NULL, 120, 1, 0
+                    ?1, ?2, ?3, 'Importado desde Excel', ?4, 1, 0, ?5, 0, 0, NULL, 120, 1, 0
                 )",
-                params![key, header, next_ord, col.letter],
+                params![key, header, ft_str, next_ord, col.letter],
             )?;
             next_ord += 10;
             added += 1;
@@ -1938,6 +2664,21 @@ pub fn import_workbook_with_options(
         return Err(RhError::Validation(msg.into()));
     }
 
+    for map in &selected {
+        validate_column_overrides(&map.column_overrides)?;
+    }
+
+    let file_bytes = std::fs::read(excel_path)?;
+    let actual_sha256 = sha256_hex(&file_bytes);
+    if let Some(ref expected) = options.expected_file_sha256 {
+        let trimmed = expected.trim();
+        if !trimmed.is_empty() && trimmed != actual_sha256 {
+            let msg = "El archivo Excel cambió desde el último análisis. \
+                       Re-analiza el libro antes de confirmar.";
+            return Err(RhError::Conflict(msg.into()));
+        }
+    }
+
     let is_replace = options.strategy == "replace";
 
     if options.import_month {
@@ -1968,29 +2709,36 @@ pub fn import_workbook_with_options(
 
     let backup = create_verified_backup(conn, db_path)?;
     let mut schema = get_schema(conn)?;
+    let mut known_area_labels: Vec<String> = get_catalogs(conn)?
+        .into_iter()
+        .filter(|c| c.catalog_key == "estamentos")
+        .map(|c| c.label)
+        .collect();
+
+    let tx = conn.transaction()?;
     let mut summaries = Vec::new();
+    let mut audit_logs: Vec<String> = Vec::new();
 
     for map in selected {
         let mut schema_added = 0_usize;
         if options.import_schema {
-            let initial_parse = read_sheet_for_import_with_schema(
+            let initial_parse = read_sheet_for_import_with_areas(
                 excel_path,
                 &map.sheet_name,
                 "schema-scan",
                 &map.column_overrides,
                 &schema,
+                &known_area_labels,
             )?;
-            let tx = conn.transaction()?;
             schema_added =
                 upsert_schema_from_detected_columns(&tx, &initial_parse.detected_columns)?;
-            tx.commit()?;
             if schema_added > 0 {
-                schema = get_schema(conn)?;
+                schema = get_schema(&tx)?;
             }
         }
 
         let existing_month_id: Option<String> = if options.import_month {
-            conn.query_row(
+            tx.query_row(
                 "SELECT month_id FROM months WHERE period = ?1",
                 params![map.target_period],
                 |r| r.get(0),
@@ -2008,12 +2756,13 @@ pub fn import_workbook_with_options(
             format!("m-{}", Uuid::new_v4())
         };
 
-        let mut parsed = read_sheet_for_import_with_schema(
+        let mut parsed = read_sheet_for_import_with_areas(
             excel_path,
             &map.sheet_name,
             &target_month_id,
             &map.column_overrides,
             &schema,
+            &known_area_labels,
         )?;
 
         if let Some(area) = options
@@ -2030,29 +2779,32 @@ pub fn import_workbook_with_options(
         }
 
         if options.import_month {
-            assign_missing_card_ids_for_import(conn, &map.target_period, &mut parsed.workers)?;
+            assign_missing_card_ids_for_import(&tx, &map.target_period, &mut parsed.workers)?;
         }
 
         let mut catalogs_added = 0_usize;
         let mut scales_updated = 0_usize;
-        if options.import_catalogs || options.import_scales {
-            let tx = conn.transaction()?;
-            if options.import_catalogs {
-                catalogs_added = upsert_catalog_entries_from_workers(&tx, &parsed.workers)?;
+        if options.import_catalogs {
+            catalogs_added = upsert_catalog_entries_from_workers(&tx, &parsed.workers)?;
+            if catalogs_added > 0 {
+                known_area_labels = get_catalogs(&tx)?
+                    .into_iter()
+                    .filter(|c| c.catalog_key == "estamentos")
+                    .map(|c| c.label)
+                    .collect();
             }
-            if options.import_scales {
-                scales_updated = upsert_scales_from_workers(&tx, &parsed.workers, is_replace)?;
-            }
-            tx.commit()?;
+        }
+        if options.import_scales {
+            scales_updated = upsert_scales_from_workers(&tx, &parsed.workers, is_replace)?;
         }
 
-        let catalogs = get_catalogs(conn)?;
+        let catalogs = get_catalogs(&tx)?;
         let now = Utc::now().to_rfc3339();
         let mut imported_workers = 0_usize;
-        let mut combined_audit = Vec::new();
+        let mut audit_count = 0_usize;
 
         if options.import_month {
-            combined_audit = parsed.audit_items;
+            let mut combined_audit = parsed.audit_items;
             let extra_audit = audit_month_workers(&target_month_id, &parsed.workers);
             for item in extra_audit {
                 if item.kind == "duplicate_ci" || item.kind == "duplicate_card_id" {
@@ -2063,7 +2815,6 @@ pub fn import_workbook_with_options(
                 find_unknown_catalog_items(&target_month_id, &parsed.workers, &catalogs);
             combined_audit.extend(cat_audit);
 
-            let tx = conn.transaction()?;
             if is_replace {
                 tx.execute(
                     "DELETE FROM months WHERE period = ?1",
@@ -2085,6 +2836,8 @@ pub fn import_workbook_with_options(
                     insert_worker_row(&tx, &target_month_id, w, &now)?;
                     imported_workers += 1;
                 }
+                audit_count = combined_audit.len();
+                save_audit_items(&tx, &combined_audit)?;
             } else if let Some(ref existing_mid) = existing_month_id {
                 tx.execute(
                     "UPDATE months SET updated_at = ?1, source_note = ?2 WHERE month_id = ?3",
@@ -2094,31 +2847,142 @@ pub fn import_workbook_with_options(
                         existing_mid
                     ],
                 )?;
+
+                let mut preserved_keys: HashSet<(Option<String>, String, Option<String>)> =
+                    HashSet::new();
+                {
+                    let mut p_stmt = tx.prepare(
+                        "SELECT worker_id, kind, field_key
+                         FROM audit_items
+                         WHERE month_id = ?1 AND status IN ('applied', 'ignored')",
+                    )?;
+                    for row in p_stmt.query_map(params![existing_mid], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })? {
+                        preserved_keys.insert(row?);
+                    }
+                }
                 tx.execute(
-                    "DELETE FROM audit_items WHERE month_id = ?1",
+                    "DELETE FROM audit_items WHERE month_id = ?1 AND status = 'open'",
                     params![existing_mid],
                 )?;
+
+                let mut vacant_queues: HashMap<(String, String, String), VecDeque<String>> =
+                    HashMap::new();
+                let mut occ_no_ci_queues: HashMap<
+                    (String, String, String, String),
+                    VecDeque<(String, Option<i64>)>,
+                > = HashMap::new();
+                {
+                    let mut v_stmt = tx.prepare(
+                        "SELECT id, nombre, estamento, cargo, plaza, plaza_ocupada, id_tarjeta
+                         FROM workers
+                         WHERE month_id = ?1 AND trim(ci) = ''
+                         ORDER BY row_order ASC",
+                    )?;
+                    for row in v_stmt.query_map(params![existing_mid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                            r.get::<_, Option<i64>>(6)?,
+                        ))
+                    })? {
+                        let (id, nombre, est, cargo, plaza, occ, cid) = row?;
+                        if !occ {
+                            vacant_queues
+                                .entry((est, cargo, plaza))
+                                .or_default()
+                                .push_back(id);
+                        } else {
+                            occ_no_ci_queues
+                                .entry((nombre, est, cargo, plaza))
+                                .or_default()
+                                .push_back((id, cid));
+                        }
+                    }
+                }
+
+                let mut id_remap: HashMap<String, String> = HashMap::new();
                 for w in &parsed.workers {
-                    let match_id: Option<String> = if !w.ci.trim().is_empty() {
-                        tx.query_row(
-                            "SELECT id FROM workers
-                             WHERE month_id = ?1 AND ci = ?2 AND plaza = ?3",
-                            params![existing_mid, w.ci, w.plaza],
-                            |r| r.get(0),
-                        )
-                        .ok()
+                    if !w.ci.trim().is_empty() {
+                        let match_id: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM workers
+                                 WHERE month_id = ?1 AND ci = ?2 AND plaza = ?3",
+                                params![existing_mid, w.ci, w.plaza],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if let Some(eid) = match_id {
+                            id_remap.insert(w.id.clone(), eid.clone());
+                            let mut updated_w = w.clone();
+                            updated_w.id = eid;
+                            insert_worker_row(&tx, existing_mid, &updated_w, &now)?;
+                        } else {
+                            insert_worker_row(&tx, existing_mid, w, &now)?;
+                        }
+                    } else if !w.plaza_ocupada {
+                        let matched_vac = vacant_queues
+                            .get_mut(&(w.estamento.clone(), w.cargo.clone(), w.plaza.clone()))
+                            .and_then(|q| q.pop_front());
+                        if let Some(eid) = matched_vac {
+                            id_remap.insert(w.id.clone(), eid.clone());
+                            let mut updated_w = w.clone();
+                            updated_w.id = eid;
+                            insert_worker_row(&tx, existing_mid, &updated_w, &now)?;
+                        } else {
+                            insert_worker_row(&tx, existing_mid, w, &now)?;
+                        }
                     } else {
-                        None
-                    };
-                    if let Some(eid) = match_id {
-                        let mut updated_w = w.clone();
-                        updated_w.id = eid;
-                        insert_worker_row(&tx, existing_mid, &updated_w, &now)?;
-                    } else {
-                        insert_worker_row(&tx, existing_mid, w, &now)?;
+                        let matched_occ = occ_no_ci_queues
+                            .get_mut(&(
+                                w.nombre.clone(),
+                                w.estamento.clone(),
+                                w.cargo.clone(),
+                                w.plaza.clone(),
+                            ))
+                            .and_then(|q| q.pop_front());
+                        if let Some((eid, prev_cid)) = matched_occ {
+                            id_remap.insert(w.id.clone(), eid.clone());
+                            let mut updated_w = w.clone();
+                            updated_w.id = eid;
+                            if let Some(pcid) = prev_cid {
+                                updated_w.id_tarjeta = Some(pcid);
+                            }
+                            insert_worker_row(&tx, existing_mid, &updated_w, &now)?;
+                        } else {
+                            insert_worker_row(&tx, existing_mid, w, &now)?;
+                        }
                     }
                     imported_workers += 1;
                 }
+
+                let mut filtered_audit = Vec::new();
+                for mut item in combined_audit {
+                    if let Some(ref wid) = item.worker_id {
+                        if let Some(mapped_id) = id_remap.get(wid) {
+                            item.worker_id = Some(mapped_id.clone());
+                        }
+                    }
+                    let key = (
+                        item.worker_id.clone(),
+                        item.kind.clone(),
+                        item.field_key.clone(),
+                    );
+                    if !preserved_keys.contains(&key) {
+                        filtered_audit.push(item);
+                    }
+                }
+                audit_count = filtered_audit.len();
+                save_audit_items(&tx, &filtered_audit)?;
             } else {
                 tx.execute(
                     "INSERT INTO months (
@@ -2136,9 +3000,9 @@ pub fn import_workbook_with_options(
                     insert_worker_row(&tx, &target_month_id, w, &now)?;
                     imported_workers += 1;
                 }
+                audit_count = combined_audit.len();
+                save_audit_items(&tx, &combined_audit)?;
             }
-            save_audit_items(&tx, &combined_audit)?;
-            tx.commit()?;
         }
 
         let detail = format!(
@@ -2150,14 +3014,7 @@ pub fn import_workbook_with_options(
             scales_updated,
             schema_added
         );
-        record_auth_audit(
-            conn,
-            "excel_import",
-            &actor.username,
-            Some(&actor.id),
-            true,
-            &detail,
-        )?;
+        audit_logs.push(detail);
 
         summaries.push(ImportSummary {
             month_id: target_month_id,
@@ -2167,10 +3024,22 @@ pub fn import_workbook_with_options(
             scales_updated,
             schema_added,
             separators_skipped: parsed.separators_skipped,
-            audit_items_created: combined_audit.len(),
+            audit_items_created: audit_count,
             backup_path: Some(backup.path.clone()),
             row_errors: parsed.row_errors,
         });
+    }
+
+    tx.commit()?;
+    for detail in audit_logs {
+        record_auth_audit(
+            conn,
+            "excel_import",
+            &actor.username,
+            Some(&actor.id),
+            true,
+            &detail,
+        )?;
     }
 
     Ok(summaries)
@@ -2332,6 +3201,104 @@ pub fn export_workbook_from_db(
     Ok(exported_count)
 }
 
+fn build_horizontal_sum_formula(row_1based: u32, sum_cols: &[u16]) -> Option<String> {
+    if sum_cols.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut i = 0_usize;
+    while i < sum_cols.len() {
+        let start = sum_cols[i];
+        let mut end = start;
+        while i + 1 < sum_cols.len() && sum_cols[i + 1] == end + 1 {
+            i += 1;
+            end = sum_cols[i];
+        }
+        let start_col = index_to_excel_col(start as usize);
+        if start == end {
+            parts.push(format!("{start_col}{row_1based}"));
+        } else {
+            let end_col = index_to_excel_col(end as usize);
+            parts.push(format!("{start_col}{row_1based}:{end_col}{row_1based}"));
+        }
+        i += 1;
+    }
+    Some(format!("=SUM({})", parts.join(",")))
+}
+
+fn build_vertical_sum_formula(col_idx: u16, rows_1based: &[u32]) -> Option<String> {
+    if rows_1based.is_empty() {
+        return None;
+    }
+    let col_letter = index_to_excel_col(col_idx as usize);
+    let mut parts = Vec::new();
+    let mut i = 0_usize;
+    while i < rows_1based.len() {
+        let start = rows_1based[i];
+        let mut end = start;
+        while i + 1 < rows_1based.len() && rows_1based[i + 1] == end + 1 {
+            i += 1;
+            end = rows_1based[i];
+        }
+        if start == end {
+            parts.push(format!("{col_letter}{start}"));
+        } else {
+            parts.push(format!("{col_letter}{start}:{col_letter}{end}"));
+        }
+        i += 1;
+    }
+    Some(format!("=SUM({})", parts.join(",")))
+}
+
+struct AreaSubtotalParams<'a> {
+    area_name: &'a str,
+    worker_rows_1based: &'a [u32],
+    total: MoneyCents,
+    last_col_idx: u16,
+    total_col_idx: Option<u16>,
+    label_fmt: &'a Format,
+    money_fmt: &'a Format,
+}
+
+fn write_area_subtotal_row(
+    sheet: &mut rust_xlsxwriter::Worksheet,
+    cursor: &mut u32,
+    p: &AreaSubtotalParams<'_>,
+) -> RhResult<Option<u32>> {
+    let count = p.worker_rows_1based.len();
+    if count == 0 || p.area_name.is_empty() {
+        return Ok(None);
+    }
+    for c in 0..=p.last_col_idx {
+        sheet
+            .write_blank(*cursor, c, p.label_fmt)
+            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+    }
+    let lbl = format!("SUBTOTAL {} ({} plazas)", p.area_name.to_uppercase(), count);
+    sheet
+        .write_string_with_format(*cursor, 0, &lbl, p.label_fmt)
+        .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+    if let Some(tot_col) = p.total_col_idx {
+        if let Some(formula) = build_vertical_sum_formula(tot_col, p.worker_rows_1based) {
+            sheet
+                .write_formula_with_format(*cursor, tot_col, formula.as_str(), p.money_fmt)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?
+                .set_formula_result(
+                    *cursor,
+                    tot_col,
+                    &format!("{:.2}", p.total.to_excel_f64()),
+                );
+        } else {
+            sheet
+                .write_number_with_format(*cursor, tot_col, p.total.to_excel_f64(), p.money_fmt)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+        }
+    }
+    let written_row_1based = *cursor + 1;
+    *cursor += 1;
+    Ok(Some(written_row_1based))
+}
+
 /// Exporta libro `.xlsx` profesional con AutoFiltros, paneles inmovilizados, filas zebra,
 /// filas grises para vacantes, subtotales por Área y round-trip 100% lossless.
 pub fn export_months_with_schema_to_xlsx(
@@ -2459,6 +3426,17 @@ pub fn export_months_with_schema_to_xlsx(
     let extra_cols = [EXPORT_COL_PLAZA_OCUPADA, EXPORT_COL_EN_MISION];
     let total_cols = schema.len() + extra_cols.len();
     let last_col_idx = total_cols.saturating_sub(1) as u16;
+    let sum_col_indices: Vec<u16> = schema
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.sums_to_total && c.field_type == FieldType::Money)
+        .map(|(idx, _)| idx as u16)
+        .collect();
+    let total_col_idx: Option<u16> = schema
+        .iter()
+        .position(|c| c.key == "total_calculado")
+        .map(|i| i as u16);
+
     let mut used_names: HashSet<String> = HashSet::new();
 
     for (idx, (month, workers)) in sheets.iter().enumerate() {
@@ -2488,6 +3466,9 @@ pub fn export_months_with_schema_to_xlsx(
         sheet
             .set_name(&tab_name)
             .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+        sheet.set_landscape();
+        sheet.set_print_fit_to_pages(1, 0);
+        sheet.set_screen_gridlines(true);
 
         let title = format!(
             "PLANTILLA Y NÓMINA — {} ({})",
@@ -2503,79 +3484,71 @@ pub fn export_months_with_schema_to_xlsx(
                 .write_string_with_format(0, 0, &title, &title_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
         }
-        sheet.set_row_height(0, 24.0).ok();
-        sheet.set_row_height(1, 22.0).ok();
+        sheet
+            .set_row_height(0, 24.0)
+            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+        sheet
+            .set_row_height(1, 22.0)
+            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
 
         for (c, col) in schema.iter().enumerate() {
             sheet
                 .write_string_with_format(1, c as u16, &col.label, &header_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
             let width_chars = ((col.width as f64) / 7.2).clamp(11.0, 44.0);
-            sheet.set_column_width(c as u16, width_chars).ok();
+            sheet
+                .set_column_width(c as u16, width_chars)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+            if !col.visible {
+                sheet
+                    .set_column_hidden(c as u16)
+                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+            }
         }
         for (offset, label) in extra_cols.iter().enumerate() {
             let c = (schema.len() + offset) as u16;
             sheet
                 .write_string_with_format(1, c, *label, &header_fmt)
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-            sheet.set_column_width(c, 15.0).ok();
+            sheet
+                .set_column_width(c, 15.0)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
         }
 
         let freeze_cols = (schema.len().min(3)) as u16;
-        sheet.set_freeze_panes(2, freeze_cols).ok();
+        sheet
+            .set_freeze_panes(2, freeze_cols)
+            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
 
         let mut row_cursor: u32 = 2;
         let mut last_estamento = String::new();
-        let mut area_count = 0_usize;
+        let mut area_worker_rows_1based: Vec<u32> = Vec::new();
+        let mut subtotal_rows_1based: Vec<u32> = Vec::new();
         let mut area_total = MoneyCents::ZERO;
         let mut grand_total = MoneyCents::ZERO;
         let mut data_row_parity = 0_usize;
 
-        let write_area_subtotal = |sheet: &mut rust_xlsxwriter::Worksheet,
-                                   cursor: &mut u32,
-                                   area_name: &str,
-                                   count: usize,
-                                   total: MoneyCents|
-         -> RhResult<()> {
-            if count == 0 || area_name.is_empty() {
-                return Ok(());
-            }
-            for c in 0..=last_col_idx {
-                sheet.write_blank(*cursor, c, &subtotal_label_fmt).ok();
-            }
-            let lbl = format!("SUBTOTAL {} ({} plazas)", area_name.to_uppercase(), count);
-            sheet
-                .write_string_with_format(*cursor, 0, &lbl, &subtotal_label_fmt)
-                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-            for (c, col) in schema.iter().enumerate() {
-                if col.key == "total_calculado" {
-                    sheet
-                        .write_number_with_format(
-                            *cursor,
-                            c as u16,
-                            total.to_excel_f64(),
-                            &subtotal_money_fmt,
-                        )
-                        .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-                }
-            }
-            *cursor += 1;
-            Ok(())
-        };
-
         for w in workers {
             if w.estamento != last_estamento {
                 if !last_estamento.is_empty() {
-                    write_area_subtotal(
+                    if let Some(sub_row) = write_area_subtotal_row(
                         sheet,
                         &mut row_cursor,
-                        &last_estamento,
-                        area_count,
-                        area_total,
-                    )?;
+                        &AreaSubtotalParams {
+                            area_name: &last_estamento,
+                            worker_rows_1based: &area_worker_rows_1based,
+                            total: area_total,
+                            last_col_idx,
+                            total_col_idx,
+                            label_fmt: &subtotal_label_fmt,
+                            money_fmt: &subtotal_money_fmt,
+                        },
+                    )? {
+                        subtotal_rows_1based.push(sub_row);
+                    }
                 }
                 last_estamento = w.estamento.clone();
-                area_count = 0;
+                area_worker_rows_1based.clear();
                 area_total = MoneyCents::ZERO;
                 data_row_parity = 0;
                 let count = workers
@@ -2604,7 +3577,7 @@ pub fn export_months_with_schema_to_xlsx(
             };
             data_row_parity += 1;
 
-            area_count += 1;
+            area_worker_rows_1based.push(row_cursor + 1);
             area_total = area_total + w.calculated_total_cents;
             grand_total = grand_total + w.calculated_total_cents;
 
@@ -2615,9 +3588,11 @@ pub fn export_months_with_schema_to_xlsx(
                         if let Some(cid) = w.id_tarjeta {
                             sheet
                                 .write_number_with_format(row_cursor, col_u16, cid as f64, int_fmt)
-                                .ok();
+                                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                         } else {
-                            sheet.write_blank(row_cursor, col_u16, text_fmt).ok();
+                            sheet
+                                .write_blank(row_cursor, col_u16, text_fmt)
+                                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                         }
                     }
                     "nombre" => {
@@ -2628,65 +3603,87 @@ pub fn export_months_with_schema_to_xlsx(
                     "categoria" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.categoria, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "grupo" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.grupo, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "ci" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.ci, ci_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "plaza" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.plaza, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "cargo" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.cargo, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "estamento" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.estamento, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "es_cuadro" => {
                         let txt = if w.es_cuadro { "Sí" } else { "No" };
                         sheet
                             .write_string_with_format(row_cursor, col_u16, txt, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "vinculo" => {
                         sheet
                             .write_string_with_format(row_cursor, col_u16, &w.vinculo, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "certificado_medico" => {
                         let txt = if w.certificado_medico { "Sí" } else { "No" };
                         sheet
                             .write_string_with_format(row_cursor, col_u16, txt, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "licencia_maternidad" => {
-                        let txt = if w.licencia_maternidad { "Sí" } else { "No" };
+                        let txt = if w.licencia_maternidad {
+                            "Sí"
+                        } else {
+                            "No"
+                        };
                         sheet
                             .write_string_with_format(row_cursor, col_u16, txt, text_fmt)
-                            .ok();
+                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                     }
                     "total_calculado" => {
-                        sheet
-                            .write_number_with_format(
-                                row_cursor,
-                                col_u16,
-                                w.calculated_total_cents.to_excel_f64(),
-                                money_fmt,
-                            )
-                            .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+                        if let Some(formula) =
+                            build_horizontal_sum_formula(row_cursor + 1, &sum_col_indices)
+                        {
+                            sheet
+                                .write_formula_with_format(
+                                    row_cursor,
+                                    col_u16,
+                                    formula.as_str(),
+                                    money_fmt,
+                                )
+                                .map_err(|e| RhError::ExcelWrite(e.to_string()))?
+                                .set_formula_result(
+                                    row_cursor,
+                                    col_u16,
+                                    &format!("{:.2}", w.calculated_total_cents.to_excel_f64()),
+                                );
+                        } else {
+                            sheet
+                                .write_number_with_format(
+                                    row_cursor,
+                                    col_u16,
+                                    w.calculated_total_cents.to_excel_f64(),
+                                    money_fmt,
+                                )
+                                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
+                        }
                     }
                     _ => match col.field_type {
                         FieldType::Money => {
@@ -2706,18 +3703,22 @@ pub fn export_months_with_schema_to_xlsx(
                                 let num = n as f64;
                                 sheet
                                     .write_number_with_format(row_cursor, col_u16, num, int_fmt)
-                                    .ok();
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             } else {
-                                sheet.write_blank(row_cursor, col_u16, text_fmt).ok();
+                                sheet
+                                    .write_blank(row_cursor, col_u16, text_fmt)
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             }
                         }
                         FieldType::DecimalPercent => {
                             if let Some(f) = w.fields.get(&col.key).and_then(|v| v.as_f64()) {
                                 sheet
                                     .write_number_with_format(row_cursor, col_u16, f, dec_fmt)
-                                    .ok();
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             } else {
-                                sheet.write_blank(row_cursor, col_u16, text_fmt).ok();
+                                sheet
+                                    .write_blank(row_cursor, col_u16, text_fmt)
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             }
                         }
                         FieldType::Boolean => {
@@ -2725,9 +3726,11 @@ pub fn export_months_with_schema_to_xlsx(
                                 let txt = if b { "Sí" } else { "No" };
                                 sheet
                                     .write_string_with_format(row_cursor, col_u16, txt, text_fmt)
-                                    .ok();
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             } else {
-                                sheet.write_blank(row_cursor, col_u16, text_fmt).ok();
+                                sheet
+                                    .write_blank(row_cursor, col_u16, text_fmt)
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             }
                         }
                         FieldType::Ci11 => {
@@ -2739,9 +3742,11 @@ pub fn export_months_with_schema_to_xlsx(
                             if !val_str.is_empty() {
                                 sheet
                                     .write_string_with_format(row_cursor, col_u16, val_str, ci_fmt)
-                                    .ok();
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             } else {
-                                sheet.write_blank(row_cursor, col_u16, ci_fmt).ok();
+                                sheet
+                                    .write_blank(row_cursor, col_u16, ci_fmt)
+                                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                             }
                         }
                         _ => {
@@ -2756,7 +3761,7 @@ pub fn export_months_with_schema_to_xlsx(
                                 .unwrap_or_default();
                             sheet
                                 .write_string_with_format(row_cursor, col_u16, &val_str, text_fmt)
-                                .ok();
+                                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
                         }
                     },
                 }
@@ -2766,27 +3771,39 @@ pub fn export_months_with_schema_to_xlsx(
             let mis_txt = if w.en_mision { "Sí" } else { "No" };
             sheet
                 .write_string_with_format(row_cursor, base_extra, occ_txt, text_fmt)
-                .ok();
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
             sheet
                 .write_string_with_format(row_cursor, base_extra + 1, mis_txt, text_fmt)
-                .ok();
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
             row_cursor += 1;
         }
 
         if !last_estamento.is_empty() {
-            write_area_subtotal(
+            if let Some(sub_row) = write_area_subtotal_row(
                 sheet,
                 &mut row_cursor,
-                &last_estamento,
-                area_count,
-                area_total,
-            )?;
+                &AreaSubtotalParams {
+                    area_name: &last_estamento,
+                    worker_rows_1based: &area_worker_rows_1based,
+                    total: area_total,
+                    last_col_idx,
+                    total_col_idx,
+                    label_fmt: &subtotal_label_fmt,
+                    money_fmt: &subtotal_money_fmt,
+                },
+            )? {
+                subtotal_rows_1based.push(sub_row);
+            }
         }
 
         if !workers.is_empty() {
-            sheet.autofilter(1, 0, row_cursor - 1, last_col_idx).ok();
+            sheet
+                .autofilter(1, 0, row_cursor - 1, last_col_idx)
+                .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
             for c in 0..=last_col_idx {
-                sheet.write_blank(row_cursor, c, &total_label_fmt).ok();
+                sheet
+                    .write_blank(row_cursor, c, &total_label_fmt)
+                    .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
             }
             sheet
                 .write_string_with_format(
@@ -2796,12 +3813,26 @@ pub fn export_months_with_schema_to_xlsx(
                     &total_label_fmt,
                 )
                 .map_err(|e| RhError::ExcelWrite(e.to_string()))?;
-            for (c, col) in schema.iter().enumerate() {
-                if col.key == "total_calculado" {
+            if let Some(tot_col) = total_col_idx {
+                if let Some(formula) = build_vertical_sum_formula(tot_col, &subtotal_rows_1based) {
+                    sheet
+                        .write_formula_with_format(
+                            row_cursor,
+                            tot_col,
+                            formula.as_str(),
+                            &total_fmt,
+                        )
+                        .map_err(|e| RhError::ExcelWrite(e.to_string()))?
+                        .set_formula_result(
+                            row_cursor,
+                            tot_col,
+                            &format!("{:.2}", grand_total.to_excel_f64()),
+                        );
+                } else {
                     sheet
                         .write_number_with_format(
                             row_cursor,
-                            c as u16,
+                            tot_col,
                             grand_total.to_excel_f64(),
                             &total_fmt,
                         )

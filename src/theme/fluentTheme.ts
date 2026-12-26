@@ -165,9 +165,9 @@ function buildRampFromRgb(r: number, g: number, b: number): BrandVariants {
   };
 }
 
-function detectSystemAccentBrand(): BrandVariants {
+function detectSystemAccentRgbTuple(): [number, number, number] | null {
   if (typeof document === 'undefined' || !document.body) {
-    return FALLBACK_SYSTEM_BRAND;
+    return null;
   }
   try {
     const probe = document.createElement('span');
@@ -178,18 +178,23 @@ function detectSystemAccentBrand(): BrandVariants {
     probe.remove();
 
     const m = computed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-    if (!m) return FALLBACK_SYSTEM_BRAND;
+    if (!m) return null;
     const r = Number(m[1]);
     const g = Number(m[2]);
     const b = Number(m[3]);
     // Ignorar negro/blanco puros si el motor web no expone acento real
     if ((r === 0 && g === 0 && b === 0) || (r === 255 && g === 255 && b === 255)) {
-      return FALLBACK_SYSTEM_BRAND;
+      return null;
     }
-    return buildRampFromRgb(r, g, b);
+    return [r, g, b];
   } catch {
-    return FALLBACK_SYSTEM_BRAND;
+    return null;
   }
+}
+
+function detectSystemAccentBrand(): BrandVariants {
+  const rgb = detectSystemAccentRgbTuple();
+  return rgb ? buildRampFromRgb(rgb[0], rgb[1], rgb[2]) : FALLBACK_SYSTEM_BRAND;
 }
 
 export function buildFluentTheme(mode: 'light' | 'dark', accent: AccentPreset): Theme {
@@ -198,18 +203,26 @@ export function buildFluentTheme(mode: 'light' | 'dark', accent: AccentPreset): 
   return {
     ...base,
     fontFamilyBase:
-      '"Segoe UI Variable", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif',
-    fontFamilyMonospace: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
+      '"Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif',
+    fontFamilyMonospace: '"Cascadia Mono", Consolas, ui-monospace, monospace',
     borderRadiusMedium: '6px',
     borderRadiusLarge: '8px',
   };
 }
 
 export function resolveAccentSwatch(accent: AccentPreset): string {
+  if (accent === 'system') {
+    const rgb = detectSystemAccentRgbTuple();
+    if (rgb) return rgbToHex(rgb[0], rgb[1], rgb[2]);
+  }
   return ACCENT_LABELS[accent]?.swatch ?? '#0e7490';
 }
 
 export function resolveAccentRgb(accent: AccentPreset): string {
+  if (accent === 'system') {
+    const rgb = detectSystemAccentRgbTuple();
+    if (rgb) return `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`;
+  }
   const hex = resolveAccentSwatch(accent).replace('#', '');
   const r = Number.parseInt(hex.slice(0, 2), 16) || 14;
   const g = Number.parseInt(hex.slice(2, 4), 16) || 116;

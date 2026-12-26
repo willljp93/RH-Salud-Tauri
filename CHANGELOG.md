@@ -20,8 +20,21 @@
   - Controlado por `systemUiSettings` (`loginPickerEnabled`, `showAvatarsInLogin`, `institutionName`), con cambio fluido a inicio manual, recuperación de código único y primer arranque.
 - **Validación y pendiente documentado**:
   - Auditoría IPC completada: 53/53 comandos invocados por `adapter.ts` coinciden en nombre y argumentos (`camelCase` ↔ `snake_case`) con `src-tauri/src/lib.rs`.
-  - Se ajustaron 3 firmas en `src-tauri/src/lib.rs` y 4 líneas en `crates/rh-core/src/excel.rs` para respetar `max_width = 100` de `rustfmt`.
   - Este entorno Linux no dispone de toolchain Rust (`cargo`/`rustc`), por lo que `cargo fmt`, `cargo clippy`, `cargo test` y el build nativo de Windows/WebView2 quedan pendientes de ejecutar en `windows-latest` o una estación Windows.
+
+### Correcciones de auditoría completa (`0.4.0`)
+- **Motor Excel (`crates/rh-core/src/excel.rs`, `ExcelImportWizardModal.tsx`, `src/utils/xlsxWriter.ts`)**:
+  - Detección automática entre modo por encabezados (con alias ampliados y exigencia de cobertura monetaria completa) y mapa posicional heredado `FEBRERO` A–AA de doble encabezado sin perder silenciosamente `I–L`, `R–S` ni columnas ocultas `G/O/T/W/X`.
+  - Validación completa de `columnOverrides` para todos los campos, re-análisis obligatorio antes de confirmar cuando cambian periodo u overrides, y enlace criptográfico (`fileSha256` / `expectedFileSha256`) frente a cambios del archivo en disco.
+  - Diferencias (`targetPeriodsBySheet`) y vista previa siempre contrastadas contra el mes destino elegido; Cuadros heredados sin área forzada por defecto (`Sin clasificar` coherente entre análisis e importación); importación multi-hoja atómica en transacción única con un respaldo verificado; `merge` idempotente que no duplica vacantes sin CI y conserva `id_tarjeta` y estados `applied`/`ignored` de auditoría; `rowErrors` y `backupPath` visibles en el asistente.
+  - Escalas salariales calculadas por moda (evitando elegir máximos atípicos) con `scaleDiffs` visibles antes de reemplazar; inferencia automática de tipo en columnas extra (`AB+`) omitiendo `AA`.
+  - Exportación `.xlsx` (Rust y vista previa web) con fórmulas `=SUM(...)` horizontales/verticales y resultados cacheados, columnas ocultas (`!visible`), diseño apaisado y estilos OOXML válidos.
+- **Dominio, SQLite `v5` y seguridad IPC (`ci.rs`, `db.rs`, `service.rs`, `audit.rs`, `auth.rs`, `src-tauri/src/lib.rs`)**:
+  - Normalización de grupo romano: solo `X1` normaliza a `XI`; el grupo válido `X` se conserva intacto sin falsos avisos.
+  - Migración `v5`: deduplicación e índice único mensual `idx_workers_month_card_id`, además de blindaje `locked_base = 1` para todas las columnas base `A–Z`.
+  - Confirmaciones escritas verificadas directamente en Rust (`ELIMINAR MES`, `VACIAR MES`, `RESTABLECER BASE`), inmutabilidad de meses cerrados en auditoría/catálogos/esquema/`save_worker`/reajuste de tarjetas, aislamiento anual de `id_tarjeta` al copiar entre años y transacciones explícitas en mutaciones de auth y catálogos.
+  - `get_approved_positions_overview` sin doble conteo entre cuotas específicas y generales por área; exclusión de vacantes en métricas de Dashboard/Comparativo y ordenación real en servidor (`sortBy`/`sortDir`) más selección completa multi-página (`filteredIds`).
+  - Ventana de instancia única (`tauri-plugin-single-instance`), validación de rutas en comandos de archivo, lectura de acento real del sistema sin fuentes remotas y preferencias visuales aisladas por usuario (`visualPrefsByUser`).
 
 ## 0.3.0 — 2026-12-25
 

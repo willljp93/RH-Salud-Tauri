@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, PathBuf};
 use std::sync::Mutex;
 
 use rh_core::audit::{list_audit_items, update_audit_status};
@@ -37,13 +38,11 @@ use rh_core::service::{
     save_window_state, save_worker, set_month_closed,
 };
 use rusqlite::Connection;
-use std::collections::BTreeMap;
 use tauri::{Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WindowEvent};
 
 pub struct AppState {
     pub db_path: PathBuf,
     pub conn: Mutex<Connection>,
-    pub active_token: Mutex<Option<String>>,
     pub window_bounds: Mutex<WindowStateConfig>,
 }
 
@@ -60,42 +59,66 @@ fn lock_conn<'a>(
     })
 }
 
-fn resolve_token(
-    state: &State<'_, AppState>,
-    token: Option<String>,
-) -> Result<String, ErrorPayload> {
-    if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
-        return Ok(t);
-    }
-    state
-        .active_token
-        .lock()
-        .map_err(|_| ErrorPayload {
-            code: "LOCK_ERROR",
-            message: "Error interno de sesión.".into(),
-        })?
-        .clone()
+fn resolve_token(token: Option<String>) -> Result<String, ErrorPayload> {
+    token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| ErrorPayload {
             code: "UNAUTHORIZED",
             message: "Debe iniciar sesión primero.".into(),
         })
 }
 
+fn validate_file_path(
+    raw: &str,
+    must_exist: bool,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, ErrorPayload> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ErrorPayload {
+            code: "VALIDATION",
+            message: "Ruta de archivo inválida.".into(),
+        });
+    }
+    let path = PathBuf::from(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ErrorPayload {
+            code: "VALIDATION",
+            message: "No se permiten segmentos '..' en la ruta de archivo.".into(),
+        });
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|allowed| *allowed == ext) {
+        let joined = allowed_exts.join(", ");
+        return Err(ErrorPayload {
+            code: "VALIDATION",
+            message: format!("Extensión de archivo no permitida (permitido: {joined})."),
+        });
+    }
+    if must_exist && !path.is_file() {
+        return Err(ErrorPayload {
+            code: "NOT_FOUND",
+            message: "El archivo seleccionado no existe o no es legible.".into(),
+        });
+    }
+    Ok(path)
+}
+
 fn require_session_allow_pwd_change(
-    state: &State<'_, AppState>,
     conn: &Connection,
     token: Option<String>,
 ) -> Result<UserAccount, ErrorPayload> {
-    let tok = resolve_token(state, token)?;
+    let tok = resolve_token(token)?;
     validate_session(conn, &tok).map_err(map_err)
 }
 
-fn require_session(
-    state: &State<'_, AppState>,
-    conn: &Connection,
-    token: Option<String>,
-) -> Result<UserAccount, ErrorPayload> {
-    let user = require_session_allow_pwd_change(state, conn, token)?;
+fn require_session(conn: &Connection, token: Option<String>) -> Result<UserAccount, ErrorPayload> {
+    let user = require_session_allow_pwd_change(conn, token)?;
     require_password_changed(&user).map_err(map_err)?;
     Ok(user)
 }
@@ -123,13 +146,8 @@ fn cmd_bootstrap_admin(
     display_name: String,
     password: String,
 ) -> Result<BootstrapResult, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let res = bootstrap_admin(&conn, &username, &display_name, &password);
-    let res = res.map_err(map_err)?;
-    if let Ok(mut guard) = state.active_token.lock() {
-        *guard = Some(res.session.token.clone());
-    }
-    Ok(res)
+    let mut conn = lock_conn(&state)?;
+    bootstrap_admin(&mut conn, &username, &display_name, &password).map_err(map_err)
 }
 
 #[tauri::command]
@@ -139,11 +157,7 @@ fn cmd_login(
     password: String,
 ) -> Result<SessionInfo, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let session = login_session(&conn, &username, &password).map_err(map_err)?;
-    if let Ok(mut guard) = state.active_token.lock() {
-        *guard = Some(session.token.clone());
-    }
-    Ok(session)
+    login_session(&conn, &username, &password).map_err(map_err)
 }
 
 #[tauri::command]
@@ -152,17 +166,14 @@ fn cmd_validate_session(
     token: Option<String>,
 ) -> Result<UserAccount, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    require_session_allow_pwd_change(&state, &conn, token)
+    require_session_allow_pwd_change(&conn, token)
 }
 
 #[tauri::command]
 fn cmd_logout(state: State<'_, AppState>, token: Option<String>) -> Result<(), ErrorPayload> {
     let conn = lock_conn(&state)?;
-    if let Ok(tok) = resolve_token(&state, token) {
+    if let Ok(tok) = resolve_token(token) {
         logout_session(&conn, &tok).map_err(map_err)?;
-    }
-    if let Ok(mut guard) = state.active_token.lock() {
-        *guard = None;
     }
     Ok(())
 }
@@ -174,9 +185,9 @@ fn cmd_change_password(
     new_password: String,
     token: Option<String>,
 ) -> Result<PasswordResetResult, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let tok = resolve_token(&state, token)?;
-    change_password(&conn, &tok, &current_password, &new_password).map_err(map_err)
+    let mut conn = lock_conn(&state)?;
+    let tok = resolve_token(token)?;
+    change_password(&mut conn, &tok, &current_password, &new_password).map_err(map_err)
 }
 
 #[tauri::command]
@@ -186,8 +197,9 @@ fn cmd_recover_password(
     recovery_code: String,
     new_password: String,
 ) -> Result<PasswordResetResult, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let res = reset_password_with_recovery_code(&conn, &username, &recovery_code, &new_password);
+    let mut conn = lock_conn(&state)?;
+    let res =
+        reset_password_with_recovery_code(&mut conn, &username, &recovery_code, &new_password);
     res.map_err(map_err)
 }
 
@@ -197,7 +209,7 @@ fn cmd_list_users(
     token: Option<String>,
 ) -> Result<Vec<UserAccount>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     list_users(&conn, &actor).map_err(map_err)
 }
 
@@ -207,9 +219,9 @@ fn cmd_save_user(
     input: AdminUserSaveInput,
     token: Option<String>,
 ) -> Result<AdminUserSaveResult, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    admin_save_user(&conn, &actor, input).map_err(map_err)
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&conn, token)?;
+    admin_save_user(&mut conn, &actor, input).map_err(map_err)
 }
 
 #[tauri::command]
@@ -219,9 +231,9 @@ fn cmd_admin_reset_user_password(
     custom_temp_password: Option<String>,
     token: Option<String>,
 ) -> Result<AdminUserSaveResult, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    let res = admin_reset_user_password(&conn, &actor, &user_id, custom_temp_password);
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&conn, token)?;
+    let res = admin_reset_user_password(&mut conn, &actor, &user_id, custom_temp_password);
     res.map_err(map_err)
 }
 
@@ -231,9 +243,9 @@ fn cmd_delete_user(
     user_id: String,
     token: Option<String>,
 ) -> Result<Vec<UserAccount>, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    admin_delete_user(&conn, &actor, &user_id).map_err(map_err)
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&conn, token)?;
+    admin_delete_user(&mut conn, &actor, &user_id).map_err(map_err)
 }
 
 #[tauri::command]
@@ -251,7 +263,7 @@ fn cmd_update_own_avatar(
     token: Option<String>,
 ) -> Result<UserAccount, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let tok = resolve_token(&state, token)?;
+    let tok = resolve_token(token)?;
     update_own_avatar(&conn, &tok, avatar_data).map_err(map_err)
 }
 
@@ -270,7 +282,7 @@ fn cmd_save_system_ui_settings(
     token: Option<String>,
 ) -> Result<SystemUiSettings, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_system_ui_settings(&conn, &actor, settings).map_err(map_err)
 }
 
@@ -281,7 +293,7 @@ fn cmd_list_auth_audit(
     token: Option<String>,
 ) -> Result<Vec<AuthAuditEntry>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     list_auth_audit_logs(&conn, &actor, limit.unwrap_or(50)).map_err(map_err)
 }
 
@@ -291,7 +303,7 @@ fn cmd_list_months(
     token: Option<String>,
 ) -> Result<Vec<MonthRecord>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     list_months(&conn).map_err(map_err)
 }
 
@@ -303,7 +315,7 @@ fn cmd_create_month(
     token: Option<String>,
 ) -> Result<MonthRecord, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     create_empty_month(&conn, &actor, &period, &label).map_err(map_err)
 }
 
@@ -316,7 +328,7 @@ fn cmd_copy_month(
     token: Option<String>,
 ) -> Result<MonthRecord, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     copy_month(
         &mut conn,
         &actor,
@@ -335,7 +347,7 @@ fn cmd_set_month_closed(
     token: Option<String>,
 ) -> Result<Vec<MonthRecord>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     set_month_closed(&conn, &actor, &month_id, closed).map_err(map_err)
 }
 
@@ -343,17 +355,17 @@ fn cmd_set_month_closed(
 fn cmd_delete_month(
     state: State<'_, AppState>,
     month_id: String,
-    typed_confirmation: Option<String>,
+    typed_confirmation: String,
     token: Option<String>,
 ) -> Result<BackupInfo, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     delete_month_with_backup(
         &mut conn,
         &state.db_path,
         &actor,
         &month_id,
-        typed_confirmation.as_deref(),
+        &typed_confirmation,
     )
     .map_err(map_err)
 }
@@ -366,7 +378,7 @@ fn cmd_clear_month(
     token: Option<String>,
 ) -> Result<BackupInfo, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     clear_month_with_backup(
         &mut conn,
         &state.db_path,
@@ -384,7 +396,7 @@ fn cmd_list_workers(
     token: Option<String>,
 ) -> Result<WorkerPageResult, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     list_workers_paginated(&conn, query).map_err(map_err)
 }
 
@@ -395,7 +407,7 @@ fn cmd_save_worker(
     token: Option<String>,
 ) -> Result<WorkerRecord, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_worker(&mut conn, &actor, worker).map_err(map_err)
 }
 
@@ -407,7 +419,7 @@ fn cmd_delete_workers(
     token: Option<String>,
 ) -> Result<usize, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     delete_workers(&mut conn, &actor, &month_id, &ids).map_err(map_err)
 }
 
@@ -417,7 +429,7 @@ fn cmd_get_schema(
     token: Option<String>,
 ) -> Result<Vec<SchemaColumn>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     get_schema(&conn).map_err(map_err)
 }
 
@@ -428,7 +440,7 @@ fn cmd_save_schema_column(
     token: Option<String>,
 ) -> Result<Vec<SchemaColumn>, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_schema_column(&mut conn, &actor, col).map_err(map_err)
 }
 
@@ -439,7 +451,7 @@ fn cmd_delete_schema_column(
     token: Option<String>,
 ) -> Result<Vec<SchemaColumn>, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     delete_schema_column(&mut conn, &actor, &key).map_err(map_err)
 }
 
@@ -449,7 +461,7 @@ fn cmd_get_catalogs(
     token: Option<String>,
 ) -> Result<Vec<CatalogItem>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     get_catalogs(&conn).map_err(map_err)
 }
 
@@ -459,9 +471,9 @@ fn cmd_save_catalog_item(
     item: CatalogItem,
     token: Option<String>,
 ) -> Result<Vec<CatalogItem>, ErrorPayload> {
-    let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    save_catalog_item(&conn, &actor, item).map_err(map_err)
+    let mut conn = lock_conn(&state)?;
+    let actor = require_session(&conn, token)?;
+    save_catalog_item(&mut conn, &actor, item).map_err(map_err)
 }
 
 #[tauri::command]
@@ -471,7 +483,7 @@ fn cmd_delete_catalog_item(
     token: Option<String>,
 ) -> Result<Vec<CatalogItem>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     delete_catalog_item(&conn, &actor, &id).map_err(map_err)
 }
 
@@ -481,7 +493,7 @@ fn cmd_get_salary_scales(
     token: Option<String>,
 ) -> Result<Vec<SalaryScale>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     get_salary_scales(&conn).map_err(map_err)
 }
 
@@ -492,7 +504,7 @@ fn cmd_save_salary_scale(
     token: Option<String>,
 ) -> Result<Vec<SalaryScale>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_salary_scale(&conn, &actor, scale).map_err(map_err)
 }
 
@@ -502,7 +514,7 @@ fn cmd_recalculate_open_scales(
     token: Option<String>,
 ) -> Result<usize, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     apply_salary_scales_to_open_months(&mut conn, &actor).map_err(map_err)
 }
 
@@ -513,7 +525,7 @@ fn cmd_get_audit_items(
     token: Option<String>,
 ) -> Result<Vec<AuditItem>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     list_audit_items(&conn, month_id.as_deref()).map_err(map_err)
 }
 
@@ -525,7 +537,7 @@ fn cmd_update_audit_status(
     token: Option<String>,
 ) -> Result<AuditBatchResult, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     update_audit_status(&mut conn, &actor, &ids, status).map_err(map_err)
 }
 
@@ -535,7 +547,7 @@ fn cmd_get_dashboard_widgets(
     token: Option<String>,
 ) -> Result<Vec<DashboardWidget>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     get_dashboard_widgets(&conn).map_err(map_err)
 }
 
@@ -546,7 +558,7 @@ fn cmd_save_dashboard_widgets(
     token: Option<String>,
 ) -> Result<Vec<DashboardWidget>, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_dashboard_widgets(&mut conn, &actor, widgets).map_err(map_err)
 }
 
@@ -558,7 +570,7 @@ fn cmd_get_dashboard_summary(
     token: Option<String>,
 ) -> Result<DashboardSummaryResponse, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     compute_dashboard_summary(&conn, &month_id, filter).map_err(map_err)
 }
 
@@ -570,7 +582,7 @@ fn cmd_compare_months(
     token: Option<String>,
 ) -> Result<ComparisonReport, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     compare_months_from_db(&conn, &base_month_id, &target_month_id).map_err(map_err)
 }
 
@@ -580,7 +592,7 @@ fn cmd_list_backups(
     token: Option<String>,
 ) -> Result<Vec<BackupInfo>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     require_admin(&actor).map_err(map_err)?;
     list_backups(&conn).map_err(map_err)
 }
@@ -591,7 +603,7 @@ fn cmd_create_backup(
     token: Option<String>,
 ) -> Result<BackupInfo, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     require_admin(&actor).map_err(map_err)?;
     create_verified_backup(&conn, &state.db_path).map_err(map_err)
 }
@@ -603,9 +615,10 @@ fn cmd_preview_excel(
     token: Option<String>,
 ) -> Result<Vec<SheetPreview>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     require_admin(&actor).map_err(map_err)?;
-    preview_xlsx(&PathBuf::from(file_path)).map_err(map_err)
+    let path = validate_file_path(&file_path, true, &["xlsx", "xlsm"])?;
+    preview_xlsx(&path).map_err(map_err)
 }
 
 #[tauri::command]
@@ -613,15 +626,18 @@ fn cmd_analyze_excel(
     state: State<'_, AppState>,
     file_path: String,
     overrides_by_sheet: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    target_periods_by_sheet: Option<BTreeMap<String, String>>,
     token: Option<String>,
 ) -> Result<Vec<ExcelSheetAnalysis>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     require_admin(&actor).map_err(map_err)?;
+    let path = validate_file_path(&file_path, true, &["xlsx", "xlsm"])?;
     analyze_xlsx_with_db(
         &conn,
-        &PathBuf::from(file_path),
+        &path,
         overrides_by_sheet.as_ref(),
+        target_periods_by_sheet.as_ref(),
     )
     .map_err(map_err)
 }
@@ -634,15 +650,9 @@ fn cmd_import_excel(
     token: Option<String>,
 ) -> Result<Vec<ImportSummary>, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    import_sheets_from_xlsx(
-        &mut conn,
-        &state.db_path,
-        &actor,
-        &PathBuf::from(file_path),
-        mappings,
-    )
-    .map_err(map_err)
+    let actor = require_session(&conn, token)?;
+    let path = validate_file_path(&file_path, true, &["xlsx", "xlsm"])?;
+    import_sheets_from_xlsx(&mut conn, &state.db_path, &actor, &path, mappings).map_err(map_err)
 }
 
 #[tauri::command]
@@ -654,16 +664,10 @@ fn cmd_import_excel_with_options(
     token: Option<String>,
 ) -> Result<Vec<ImportSummary>, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    import_workbook_with_options(
-        &mut conn,
-        &state.db_path,
-        &actor,
-        &PathBuf::from(file_path),
-        mappings,
-        options,
-    )
-    .map_err(map_err)
+    let actor = require_session(&conn, token)?;
+    let path = validate_file_path(&file_path, true, &["xlsx", "xlsm"])?;
+    import_workbook_with_options(&mut conn, &state.db_path, &actor, &path, mappings, options)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -673,7 +677,7 @@ fn cmd_resequence_card_ids(
     token: Option<String>,
 ) -> Result<usize, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     resequence_card_ids_for_year(&mut conn, &actor, year).map_err(map_err)
 }
 
@@ -684,7 +688,7 @@ fn cmd_list_approved_positions(
     token: Option<String>,
 ) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     list_approved_positions(&conn, year).map_err(map_err)
 }
 
@@ -695,7 +699,7 @@ fn cmd_save_approved_position(
     token: Option<String>,
 ) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     save_approved_position(&conn, &actor, item).map_err(map_err)
 }
 
@@ -707,7 +711,7 @@ fn cmd_delete_approved_position(
     token: Option<String>,
 ) -> Result<Vec<ApprovedPosition>, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     delete_approved_position(&conn, &actor, &id, year).map_err(map_err)
 }
 
@@ -719,7 +723,7 @@ fn cmd_get_approved_positions_overview(
     token: Option<String>,
 ) -> Result<ApprovedPositionsOverview, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let _actor = require_session(&state, &conn, token)?;
+    let _actor = require_session(&conn, token)?;
     get_approved_positions_overview(&conn, year, month_id.as_deref()).map_err(map_err)
 }
 
@@ -751,8 +755,8 @@ fn cmd_export_excel(
     token: Option<String>,
 ) -> Result<usize, ErrorPayload> {
     let conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
-    let path = PathBuf::from(output_path);
+    let actor = require_session(&conn, token)?;
+    let path = validate_file_path(&output_path, false, &["xlsx"])?;
     let res = export_workbook_from_db(&conn, &actor, &path, scope);
     res.map_err(map_err)
 }
@@ -766,7 +770,7 @@ fn cmd_restore_backup(
     token: Option<String>,
 ) -> Result<RestoreBackupResult, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     require_admin(&actor).map_err(map_err)?;
     if typed_confirmation.trim() != "RESTAURAR RESPALDO" {
         return Err(ErrorPayload {
@@ -774,10 +778,11 @@ fn cmd_restore_backup(
             message: "Escriba exactamente 'RESTAURAR RESPALDO' para confirmar.".into(),
         });
     }
+    let path = validate_file_path(&backup_path, true, &["sqlite", "db"])?;
     let res = restore_verified_backup(
         &mut conn,
         &state.db_path,
-        &PathBuf::from(backup_path),
+        &path,
         expected_sha256.as_deref(),
     )
     .map_err(map_err)?;
@@ -793,9 +798,6 @@ fn cmd_restore_backup(
         true,
         &detail,
     );
-    if let Ok(mut guard) = state.active_token.lock() {
-        *guard = None;
-    }
     Ok(res)
 }
 
@@ -806,7 +808,7 @@ fn cmd_danger_reset_database(
     token: Option<String>,
 ) -> Result<BackupInfo, ErrorPayload> {
     let mut conn = lock_conn(&state)?;
-    let actor = require_session(&state, &conn, token)?;
+    let actor = require_session(&conn, token)?;
     let res = reset_database_with_backup(&mut conn, &state.db_path, &actor, &typed_confirmation);
     res.map_err(map_err)
 }
@@ -827,11 +829,17 @@ pub fn run() {
         });
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             db_path,
             conn: Mutex::new(conn),
-            active_token: Mutex::new(None),
             window_bounds: Mutex::new(initial_bounds),
         })
         .setup(|app| {

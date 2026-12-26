@@ -313,6 +313,35 @@ pub fn update_audit_status(
             continue;
         };
 
+        let closed: Option<i64> = tx
+            .query_row(
+                "SELECT closed FROM months WHERE month_id = ?1",
+                params![month_id],
+                |r| r.get(0),
+            )
+            .ok();
+        match closed {
+            None => {
+                error_count += 1;
+                outcomes.push(AuditBatchOutcome {
+                    id: id.clone(),
+                    outcome: "error".to_string(),
+                    reason: "El mes asociado al hallazgo ya no existe.".to_string(),
+                });
+                continue;
+            }
+            Some(c) if c != 0 => {
+                error_count += 1;
+                outcomes.push(AuditBatchOutcome {
+                    id: id.clone(),
+                    outcome: "error".to_string(),
+                    reason: "El mes está cerrado y no permite modificar auditoría.".to_string(),
+                });
+                continue;
+            }
+            Some(_) => {}
+        }
+
         match status {
             AuditStatus::Ignored => {
                 tx.execute(
@@ -370,41 +399,13 @@ pub fn update_audit_status(
                     continue;
                 };
 
-                let closed: Option<i64> = tx
-                    .query_row(
-                        "SELECT closed FROM months WHERE month_id = ?1",
-                        params![month_id],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                match closed {
-                    None => {
-                        error_count += 1;
-                        outcomes.push(AuditBatchOutcome {
-                            id: id.clone(),
-                            outcome: "error".to_string(),
-                            reason: "El mes asociado al hallazgo ya no existe.".to_string(),
-                        });
-                        continue;
-                    }
-                    Some(c) if c != 0 => {
-                        error_count += 1;
-                        outcomes.push(AuditBatchOutcome {
-                            id: id.clone(),
-                            outcome: "error".to_string(),
-                            reason: "El mes está cerrado y no permite correcciones.".to_string(),
-                        });
-                        continue;
-                    }
-                    Some(_) => {}
-                }
-
                 let affected_res = if fkey == "grupo" {
                     if let Some(sugg) = suggested_value.as_deref().filter(|s| !s.trim().is_empty())
                     {
                         Ok(tx.execute(
-                            "UPDATE workers SET grupo = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![sugg, now, wid],
+                            "UPDATE workers SET grupo = ?1, updated_at = ?2
+                             WHERE id = ?3 AND month_id = ?4",
+                            params![sugg, now, wid, month_id],
                         )?)
                     } else {
                         Err("No hay un valor sugerido para corregir el grupo.")
@@ -413,8 +414,8 @@ pub fn update_audit_status(
                     Ok(tx.execute(
                         "UPDATE workers
                          SET excel_total_cents = calculated_total_cents, updated_at = ?1
-                         WHERE id = ?2",
-                        params![now, wid],
+                         WHERE id = ?2 AND month_id = ?3",
+                        params![now, wid, month_id],
                     )?)
                 } else {
                     Err("Este tipo de hallazgo requiere corrección manual en Plantilla.")

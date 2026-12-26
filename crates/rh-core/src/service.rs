@@ -1,6 +1,6 @@
 use chrono::{NaiveDate, Utc};
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -12,8 +12,8 @@ use crate::models::{
     ApprovedPosition, ApprovedPositionSummaryRow, ApprovedPositionsOverview, BackupInfo,
     CatalogItem, ComparisonEstamentoRow, ComparisonMovement, ComparisonReport, DashboardChartData,
     DashboardChartPoint, DashboardFilter, DashboardKpiValue, DashboardSummaryResponse,
-    DashboardWidget, FieldType, GroupSummary, MonthRecord, Role, SalaryScale, SchemaColumn,
-    UserAccount, WindowStateConfig, WorkerPageResult, WorkerQuery, WorkerRecord,
+    DashboardWidget, FieldType, GroupSummary, MonthRecord, SalaryScale, SchemaColumn, UserAccount,
+    WindowStateConfig, WorkerPageResult, WorkerQuery, WorkerRecord,
 };
 use crate::money::MoneyCents;
 
@@ -203,7 +203,73 @@ pub fn copy_month(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
+    let src_year = source.period.get(0..4).unwrap_or("2025");
+    let dst_year = target_period.get(0..4).unwrap_or("2025");
+    let same_year = src_year == dst_year;
+
+    let mut used_dst_ids: HashSet<i64> = HashSet::new();
+    let mut dst_by_slot: HashMap<(String, String), i64> = HashMap::new();
+    if !same_year {
+        let dst_like = format!("{dst_year}-%");
+        let mut id_stmt = tx.prepare(
+            "SELECT w.ci, w.plaza, w.id_tarjeta
+             FROM workers w
+             INNER JOIN months m ON m.month_id = w.month_id
+             WHERE m.period LIKE ?1 AND w.id_tarjeta IS NOT NULL",
+        )?;
+        for row in id_stmt.query_map(params![dst_like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (ci, plaza, cid) = row?;
+            used_dst_ids.insert(cid);
+            if !ci.trim().is_empty() {
+                dst_by_slot.insert((ci.trim().to_string(), plaza.trim().to_string()), cid);
+            }
+        }
+        drop(id_stmt);
+    }
+    let mut next_dst_id = used_dst_ids.iter().copied().max().unwrap_or(0) + 1;
+
     for w in rows {
+        let target_card_id = if same_year {
+            if w.plaza_ocupada != 0 {
+                w.id_tarjeta
+            } else {
+                None
+            }
+        } else if w.plaza_ocupada == 0 {
+            None
+        } else {
+            let ci_trim = w.ci.trim().to_string();
+            let plaza_trim = w.plaza.trim().to_string();
+            if !ci_trim.is_empty() {
+                if let Some(&existing) = dst_by_slot.get(&(ci_trim.clone(), plaza_trim.clone())) {
+                    Some(existing)
+                } else {
+                    while used_dst_ids.contains(&next_dst_id) {
+                        next_dst_id += 1;
+                    }
+                    let cid = next_dst_id;
+                    next_dst_id += 1;
+                    used_dst_ids.insert(cid);
+                    dst_by_slot.insert((ci_trim, plaza_trim), cid);
+                    Some(cid)
+                }
+            } else {
+                while used_dst_ids.contains(&next_dst_id) {
+                    next_dst_id += 1;
+                }
+                let cid = next_dst_id;
+                next_dst_id += 1;
+                used_dst_ids.insert(cid);
+                Some(cid)
+            }
+        };
+
         tx.execute(
             "INSERT INTO workers (
                 id, month_id, row_order, id_tarjeta, estamento, nombre, categoria, grupo, ci,
@@ -218,7 +284,7 @@ pub fn copy_month(
                 Uuid::new_v4().to_string(),
                 new_month_id,
                 w.row_order,
-                w.id_tarjeta,
+                target_card_id,
                 w.estamento,
                 w.nombre,
                 w.categoria,
@@ -289,13 +355,13 @@ pub fn delete_month_with_backup(
     db_path: &Path,
     actor: &UserAccount,
     month_id: &str,
-    typed_confirmation: Option<&str>,
+    typed_confirmation: &str,
 ) -> RhResult<BackupInfo> {
-    require_admin(actor)?;
-    if let Some(phrase) = typed_confirmation {
-        ensure_danger_confirmation(actor, "ELIMINAR MES", phrase)?;
-    }
+    ensure_danger_confirmation(actor, "ELIMINAR MES", typed_confirmation)?;
     let month = get_month(conn, month_id)?;
+    if month.closed {
+        return Err(RhError::MonthClosed(month.label));
+    }
     let backup = create_verified_backup(conn, db_path)?;
 
     let tx = conn.transaction()?;
@@ -332,6 +398,9 @@ pub fn clear_month_with_backup(
 ) -> RhResult<BackupInfo> {
     ensure_danger_confirmation(actor, "VACIAR MES", typed_confirmation)?;
     let month = get_month(conn, month_id)?;
+    if month.closed {
+        return Err(RhError::MonthClosed(month.label));
+    }
     let backup = create_verified_backup(conn, db_path)?;
 
     let tx = conn.transaction()?;
@@ -568,6 +637,48 @@ pub fn delete_schema_column(
         return Err(RhError::Conflict(msg.into()));
     }
 
+    let widget_refs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dashboard_widgets
+         WHERE column_key = ?1 OR filter_key = ?1 OR group_by = ?1",
+        params![key],
+        |r| r.get(0),
+    )?;
+    if widget_refs > 0 {
+        let msg = format!(
+            "No se puede eliminar la columna '{key}' porque la utilizan {widget_refs} widget(s) \
+             del tablero."
+        );
+        return Err(RhError::Conflict(msg));
+    }
+
+    let mut closed_stmt = conn.prepare(
+        "SELECT w.fields_json
+         FROM workers w
+         INNER JOIN months m ON m.month_id = w.month_id
+         WHERE m.closed = 1",
+    )?;
+    let closed_jsons = closed_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(closed_stmt);
+
+    for fjson in closed_jsons {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&fjson) {
+            let has_val = match map.get(key) {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                Some(serde_json::Value::Number(n)) => n.as_i64() != Some(0),
+                Some(_) => true,
+            };
+            if has_val {
+                let msg = format!(
+                    "No se puede eliminar '{key}' porque tiene valores registrados en meses cerrados."
+                );
+                return Err(RhError::Conflict(msg));
+            }
+        }
+    }
+
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM schema_columns WHERE key = ?1", params![key])?;
     recalculate_open_month_totals(&tx)?;
@@ -596,32 +707,95 @@ pub fn get_catalogs(conn: &Connection) -> RhResult<Vec<CatalogItem>> {
 }
 
 pub fn save_catalog_item(
-    conn: &Connection,
+    conn: &mut Connection,
     actor: &UserAccount,
     item: CatalogItem,
 ) -> RhResult<Vec<CatalogItem>> {
     require_admin(actor)?;
-    if item.label.trim().is_empty() {
+    let cat_key = item.catalog_key.trim();
+    let label = item.label.trim();
+    if label.is_empty() {
         let msg = "El nombre del elemento de catálogo es obligatorio.";
         return Err(RhError::Validation(msg.into()));
     }
+    if cat_key == "estamentos"
+        && (label.eq_ignore_ascii_case("cuadros") || label.eq_ignore_ascii_case("cuadro"))
+    {
+        let msg = "'Cuadros' es un marcador sí/no y no puede registrarse como Área de catálogo.";
+        return Err(RhError::Validation(msg.into()));
+    }
+
     let id = if item.id.trim().is_empty() {
         format!("cat-{}", Uuid::new_v4())
     } else {
         item.id.trim().to_string()
     };
     let code = if item.code.trim().is_empty() {
-        item.label
-            .trim()
-            .chars()
-            .take(4)
-            .collect::<String>()
-            .to_uppercase()
+        label.chars().take(4).collect::<String>().to_uppercase()
     } else {
         item.code.trim().to_string()
     };
 
-    conn.execute(
+    let existing: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT catalog_key, code, label FROM catalogs WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+
+    if let Some((old_key, old_code, old_label)) = &existing {
+        if old_key == cat_key && old_label != label {
+            let closed_usage: i64 = match cat_key {
+                "estamentos" => conn.query_row(
+                    "SELECT COUNT(*) FROM workers w
+                     INNER JOIN months m ON m.month_id = w.month_id
+                     WHERE m.closed = 1 AND w.estamento = ?1",
+                    params![old_label],
+                    |r| r.get(0),
+                )?,
+                "cargos" => conn.query_row(
+                    "SELECT COUNT(*) FROM workers w
+                     INNER JOIN months m ON m.month_id = w.month_id
+                     WHERE m.closed = 1 AND w.cargo = ?1",
+                    params![old_label],
+                    |r| r.get(0),
+                )?,
+                "vinculos" => conn.query_row(
+                    "SELECT COUNT(*) FROM workers w
+                     INNER JOIN months m ON m.month_id = w.month_id
+                     WHERE m.closed = 1 AND w.vinculo = ?1",
+                    params![old_label],
+                    |r| r.get(0),
+                )?,
+                "categorias" => conn.query_row(
+                    "SELECT COUNT(*) FROM workers w
+                     INNER JOIN months m ON m.month_id = w.month_id
+                     WHERE m.closed = 1 AND (w.categoria = ?1 OR w.categoria = ?2)",
+                    params![old_code, old_label],
+                    |r| r.get(0),
+                )?,
+                "grupos" => conn.query_row(
+                    "SELECT COUNT(*) FROM workers w
+                     INNER JOIN months m ON m.month_id = w.month_id
+                     WHERE m.closed = 1 AND (w.grupo = ?1 OR w.grupo = ?2)",
+                    params![old_code, old_label],
+                    |r| r.get(0),
+                )?,
+                _ => 0,
+            };
+            if closed_usage > 0 {
+                let msg = format!(
+                    "No se puede renombrar '{old_label}' porque figura en {closed_usage} \
+                     registro(s) de meses cerrados."
+                );
+                return Err(RhError::MonthClosed(msg));
+            }
+        }
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO catalogs (id, catalog_key, code, label, sort_order, active)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET
@@ -630,17 +804,70 @@ pub fn save_catalog_item(
             label = excluded.label,
             sort_order = excluded.sort_order,
             active = excluded.active",
-        params![
-            id,
-            item.catalog_key.trim(),
-            code,
-            item.label.trim(),
-            item.sort_order,
-            item.active as i64
-        ],
+        params![id, cat_key, code, label, item.sort_order, item.active as i64],
     )
     .map_err(|e| RhError::Conflict(format!("No se pudo guardar en catálogo: {e}")))?;
 
+    if let Some((old_key, old_code, old_label)) = existing {
+        if old_key == cat_key && old_label != label {
+            let now = Utc::now().to_rfc3339();
+            match cat_key {
+                "estamentos" => {
+                    tx.execute(
+                        "UPDATE workers SET estamento = ?1, updated_at = ?2
+                         WHERE estamento = ?3
+                           AND month_id IN (SELECT month_id FROM months WHERE closed = 0)",
+                        params![label, now, old_label],
+                    )?;
+                    tx.execute(
+                        "UPDATE approved_positions SET area_label = ?1, updated_at = ?2
+                         WHERE area_label = ?3",
+                        params![label, now, old_label],
+                    )?;
+                }
+                "cargos" => {
+                    tx.execute(
+                        "UPDATE workers SET cargo = ?1, updated_at = ?2
+                         WHERE cargo = ?3
+                           AND month_id IN (SELECT month_id FROM months WHERE closed = 0)",
+                        params![label, now, old_label],
+                    )?;
+                    tx.execute(
+                        "UPDATE approved_positions SET cargo_label = ?1, updated_at = ?2
+                         WHERE cargo_label = ?3",
+                        params![label, now, old_label],
+                    )?;
+                }
+                "vinculos" => {
+                    tx.execute(
+                        "UPDATE workers SET vinculo = ?1, updated_at = ?2
+                         WHERE vinculo = ?3
+                           AND month_id IN (SELECT month_id FROM months WHERE closed = 0)",
+                        params![label, now, old_label],
+                    )?;
+                }
+                "categorias" => {
+                    tx.execute(
+                        "UPDATE workers SET categoria = ?1, updated_at = ?2
+                         WHERE categoria = ?3
+                           AND month_id IN (SELECT month_id FROM months WHERE closed = 0)",
+                        params![code, now, old_code],
+                    )?;
+                }
+                "grupos" => {
+                    tx.execute(
+                        "UPDATE workers SET grupo = ?1, updated_at = ?2
+                         WHERE grupo = ?3
+                           AND month_id IN (SELECT month_id FROM months WHERE closed = 0)",
+                        params![code, now, old_code],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    tx.commit()?;
     get_catalogs(conn)
 }
 
@@ -695,6 +922,27 @@ pub fn delete_catalog_item(
         let msg = format!(
             "No se puede eliminar '{label}' porque está en uso por {usage} trabajador(es). \
              Desactívelo en su lugar."
+        );
+        return Err(RhError::Conflict(msg));
+    }
+
+    let approved_usage: i64 = match catalog_key.as_str() {
+        "estamentos" => conn.query_row(
+            "SELECT COUNT(*) FROM approved_positions WHERE lower(trim(area_label)) = lower(?1)",
+            params![label],
+            |r| r.get(0),
+        )?,
+        "cargos" => conn.query_row(
+            "SELECT COUNT(*) FROM approved_positions WHERE lower(trim(cargo_label)) = lower(?1)",
+            params![label],
+            |r| r.get(0),
+        )?,
+        _ => 0,
+    };
+    if approved_usage > 0 {
+        let msg = format!(
+            "No se puede eliminar '{label}' porque tiene {approved_usage} definición(es) en \
+             Plazas aprobadas."
         );
         return Err(RhError::Conflict(msg));
     }
@@ -1021,10 +1269,54 @@ fn compute_group_summaries(workers: &[WorkerRecord], group_by: &str) -> Vec<Grou
     map.into_values().collect()
 }
 
+fn cmp_worker_by_column(a: &WorkerRecord, b: &WorkerRecord, col: &str) -> std::cmp::Ordering {
+    match col {
+        "id_tarjeta" => a
+            .id_tarjeta
+            .unwrap_or(i64::MAX)
+            .cmp(&b.id_tarjeta.unwrap_or(i64::MAX)),
+        "nombre" => a.nombre.to_lowercase().cmp(&b.nombre.to_lowercase()),
+        "categoria" => a.categoria.to_lowercase().cmp(&b.categoria.to_lowercase()),
+        "grupo" => a.grupo.to_lowercase().cmp(&b.grupo.to_lowercase()),
+        "ci" => a.ci.cmp(&b.ci),
+        "plaza" => a.plaza.to_lowercase().cmp(&b.plaza.to_lowercase()),
+        "cargo" => a.cargo.to_lowercase().cmp(&b.cargo.to_lowercase()),
+        "estamento" => a.estamento.to_lowercase().cmp(&b.estamento.to_lowercase()),
+        "vinculo" => a.vinculo.to_lowercase().cmp(&b.vinculo.to_lowercase()),
+        "es_cuadro" => a.es_cuadro.cmp(&b.es_cuadro),
+        "plaza_ocupada" => a.plaza_ocupada.cmp(&b.plaza_ocupada),
+        "en_mision" => a.en_mision.cmp(&b.en_mision),
+        "certificado_medico" => a.certificado_medico.cmp(&b.certificado_medico),
+        "licencia_maternidad" => a.licencia_maternidad.cmp(&b.licencia_maternidad),
+        "total_calculado" => a.calculated_total_cents.0.cmp(&b.calculated_total_cents.0),
+        other => match (a.fields.get(other), b.fields.get(other)) {
+            (Some(serde_json::Value::Number(na)), Some(serde_json::Value::Number(nb))) => {
+                if let (Some(ia), Some(ib)) = (na.as_i64(), nb.as_i64()) {
+                    ia.cmp(&ib)
+                } else {
+                    let fa = na.as_f64().unwrap_or(0.0);
+                    let fb = nb.as_f64().unwrap_or(0.0);
+                    fa.total_cmp(&fb)
+                }
+            }
+            (Some(serde_json::Value::Bool(ba)), Some(serde_json::Value::Bool(bb))) => ba.cmp(bb),
+            (Some(va), Some(vb)) => {
+                let sa = va.as_str().map(|s| s.to_lowercase()).unwrap_or_else(|| va.to_string());
+                let sb = vb.as_str().map(|s| s.to_lowercase()).unwrap_or_else(|| vb.to_string());
+                sa.cmp(&sb)
+            }
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+    }
+}
+
 pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult<WorkerPageResult> {
     if query.month_id.trim().is_empty() {
         return Ok(WorkerPageResult {
             items: Vec::new(),
+            filtered_ids: Vec::new(),
             total_count: 0,
             filtered_count: 0,
             grand_total_cents: MoneyCents::ZERO,
@@ -1053,12 +1345,25 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
         solo_cuadros: query.solo_cuadros.unwrap_or(false),
     };
 
-    let filtered: Vec<WorkerRecord> = all
+    let mut filtered: Vec<WorkerRecord> = all
         .into_iter()
         .filter(|w| worker_matches_filters(w, &filters))
         .collect();
 
+    if let Some(sort_col) = query.sort_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let desc = query
+            .sort_dir
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+        filtered.sort_by(|a, b| {
+            let ord = cmp_worker_by_column(a, b, sort_col);
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| a.row_order.cmp(&b.row_order))
+        });
+    }
+
     let filtered_count = filtered.len();
+    let filtered_ids: Vec<String> = filtered.iter().map(|w| w.id.clone()).collect();
     let grand_total_cents = filtered
         .iter()
         .fold(MoneyCents::ZERO, |acc, w| acc + w.calculated_total_cents);
@@ -1076,6 +1381,7 @@ pub fn list_workers_paginated(conn: &Connection, query: WorkerQuery) -> RhResult
 
     Ok(WorkerPageResult {
         items,
+        filtered_ids,
         total_count,
         filtered_count,
         grand_total_cents,
@@ -1320,6 +1626,20 @@ pub fn save_worker(
     let is_new = worker.id.trim().is_empty();
     if is_new {
         worker.id = Uuid::new_v4().to_string();
+    } else {
+        let existing_mid: Option<String> = conn
+            .query_row(
+                "SELECT month_id FROM workers WHERE id = ?1",
+                params![worker.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(mid) = existing_mid {
+            if mid != worker.month_id {
+                let msg = "El trabajador pertenece a otro mes y no puede sobrescribirse aquí.";
+                return Err(RhError::Conflict(msg.into()));
+            }
+        }
     }
 
     // Validación explícita de unicidad compuesta (month_id, ci, plaza) solo cuando CI no está vacío:
@@ -1528,6 +1848,29 @@ pub fn resequence_card_ids_for_year(
     let year_like = format!("{year}-%");
     let tx = conn.transaction()?;
 
+    let mut locked_ids: HashSet<i64> = HashSet::new();
+    let mut assigned: HashMap<(String, String), i64> = HashMap::new();
+    let mut c_stmt = tx.prepare(
+        "SELECT w.ci, w.plaza, w.id_tarjeta
+         FROM workers w
+         INNER JOIN months m ON m.month_id = w.month_id
+         WHERE m.period LIKE ?1 AND m.closed != 0 AND w.id_tarjeta IS NOT NULL",
+    )?;
+    for row in c_stmt.query_map(params![year_like], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (ci, plaza, cid) = row?;
+        locked_ids.insert(cid);
+        if !ci.trim().is_empty() {
+            assigned.insert((ci.trim().to_string(), plaza.trim().to_string()), cid);
+        }
+    }
+    drop(c_stmt);
+
     let mut stmt = tx.prepare(
         "SELECT w.id, w.ci, w.plaza, w.plaza_ocupada
          FROM workers w
@@ -1547,7 +1890,7 @@ pub fn resequence_card_ids_for_year(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    let mut assigned: HashMap<(String, String), i64> = HashMap::new();
+    let mut used_in_run: HashSet<i64> = locked_ids.clone();
     let mut seq = 1_i64;
     let mut updated = 0_usize;
     let now = Utc::now().to_rfc3339();
@@ -1565,14 +1908,22 @@ pub fn resequence_card_ids_for_year(
             if let Some(&existing) = assigned.get(&key) {
                 existing
             } else {
+                while used_in_run.contains(&seq) {
+                    seq += 1;
+                }
                 let next = seq;
                 seq += 1;
+                used_in_run.insert(next);
                 assigned.insert(key, next);
                 next
             }
         } else {
+            while used_in_run.contains(&seq) {
+                seq += 1;
+            }
             let next = seq;
             seq += 1;
+            used_in_run.insert(next);
             next
         };
         tx.execute(
@@ -1688,7 +2039,7 @@ pub fn save_dashboard_widgets(
 
 fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) -> i64 {
     match widget.metric.as_str() {
-        "count" => workers.len() as i64,
+        "count" => workers.iter().filter(|w| w.plaza_ocupada).count() as i64,
         "vacantes" => workers.iter().filter(|w| !w.plaza_ocupada).count() as i64,
         "pluriempleo" => workers
             .iter()
@@ -1713,10 +2064,12 @@ fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) ->
             })
             .sum(),
         "avg" => {
-            if workers.is_empty() {
+            let occupied: Vec<&&WorkerRecord> =
+                workers.iter().filter(|w| w.plaza_ocupada).collect();
+            if occupied.is_empty() {
                 0
             } else {
-                let sum: i64 = workers
+                let sum: i64 = occupied
                     .iter()
                     .map(|w| {
                         if widget.column_key == "total_calculado" {
@@ -1729,10 +2082,46 @@ fn eval_metric_for_slice(widget: &DashboardWidget, workers: &[&WorkerRecord]) ->
                         }
                     })
                     .sum();
-                sum / (workers.len() as i64)
+                sum / (occupied.len() as i64)
             }
         }
         _ => 0,
+    }
+}
+
+fn worker_matches_widget_filter(w: &WorkerRecord, fk: &str, fv: &str) -> bool {
+    let want = fv.trim().to_lowercase();
+    if want.is_empty() {
+        return true;
+    }
+    match fk.trim() {
+        "estamento" | "area" => w.estamento.trim().to_lowercase() == want,
+        "vinculo" => w.vinculo.trim().to_lowercase() == want,
+        "grupo" => w.grupo.trim().to_lowercase() == want,
+        "categoria" => w.categoria.trim().to_lowercase() == want,
+        "cargo" => w.cargo.trim().to_lowercase() == want,
+        "plaza" => w.plaza.trim().to_lowercase() == want,
+        "es_cuadro" => {
+            let want_bool = matches!(want.as_str(), "si" | "sí" | "true" | "1");
+            w.es_cuadro == want_bool
+        }
+        "en_mision" => {
+            let want_bool = matches!(want.as_str(), "si" | "sí" | "true" | "1");
+            (w.en_mision || w.vinculo == "Misión") == want_bool
+        }
+        "plaza_ocupada" | "plazaOcupada" => {
+            let want_bool = matches!(want.as_str(), "si" | "sí" | "true" | "1");
+            w.plaza_ocupada == want_bool
+        }
+        other => match w.fields.get(other) {
+            Some(serde_json::Value::String(s)) => s.trim().to_lowercase() == want,
+            Some(serde_json::Value::Bool(b)) => {
+                let want_bool = matches!(want.as_str(), "si" | "sí" | "true" | "1");
+                *b == want_bool
+            }
+            Some(v) => v.to_string().trim().to_lowercase() == want,
+            None => false,
+        },
     }
 }
 
@@ -1778,21 +2167,40 @@ pub fn compute_dashboard_summary(
     let mut charts = Vec::new();
 
     for w in &widgets {
+        let filtered_refs: Vec<&WorkerRecord> = match (
+            w.filter_key.as_deref().filter(|s| !s.trim().is_empty()),
+            w.filter_value.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(fk), Some(fv)) => refs
+                .iter()
+                .copied()
+                .filter(|row| worker_matches_widget_filter(row, fk, fv))
+                .collect(),
+            _ => refs.clone(),
+        };
+
         if w.kind == "kpi" {
             kpis.push(DashboardKpiValue {
                 widget_id: w.id.clone(),
-                value: eval_metric_for_slice(w, &refs),
+                value: eval_metric_for_slice(w, &filtered_refs),
             });
         } else if w.kind == "chart" {
             let group_key = w.group_by.as_deref().unwrap_or("estamento");
             let mut buckets: BTreeMap<String, Vec<&WorkerRecord>> = BTreeMap::new();
-            for row in &refs {
+            for row in &filtered_refs {
                 let key = match group_key {
                     "categoria" => row.categoria.as_str(),
                     "grupo" => row.grupo.as_str(),
                     "vinculo" => row.vinculo.as_str(),
                     "cargo" => row.cargo.as_str(),
                     "plaza" => row.plaza.as_str(),
+                    "estamento_con_cuadros" => {
+                        if row.es_cuadro {
+                            "Cuadros"
+                        } else {
+                            row.estamento.as_str()
+                        }
+                    }
                     _ => row.estamento.as_str(),
                 };
                 let clean = if key.trim().is_empty() {
@@ -1859,6 +2267,7 @@ pub fn compare_months_from_db(
 }
 
 /// Genera informe comparativo entre dos meses reales: KPI, estamentos y movimientos persona+plaza.
+/// Excluye filas vacantes del conteo de plazas cubiertas para reflejar altas/bajas reales.
 pub fn compare_months(
     base_month_id: &str,
     target_month_id: &str,
@@ -1871,11 +2280,16 @@ pub fn compare_months(
 
     let mut base_total = MoneyCents::ZERO;
     let mut target_total = MoneyCents::ZERO;
+    let mut base_occupied_count = 0_i64;
+    let mut target_occupied_count = 0_i64;
 
     for w in base_workers {
         base_total = base_total + w.calculated_total_cents;
-        if !w.ci.trim().is_empty() {
-            base_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        if w.plaza_ocupada {
+            base_occupied_count += 1;
+            if !w.ci.trim().is_empty() {
+                base_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+            }
         }
         let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
@@ -1887,14 +2301,19 @@ pub fn compare_months(
             delta_total_cents: MoneyCents::ZERO,
         };
         let entry = est_map.entry(w.estamento.clone()).or_insert(default_row);
-        entry.base_count += 1;
+        if w.plaza_ocupada {
+            entry.base_count += 1;
+        }
         entry.base_total_cents = entry.base_total_cents + w.calculated_total_cents;
     }
 
     for w in target_workers {
         target_total = target_total + w.calculated_total_cents;
-        if !w.ci.trim().is_empty() {
-            target_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+        if w.plaza_ocupada {
+            target_occupied_count += 1;
+            if !w.ci.trim().is_empty() {
+                target_by_slot.insert((w.ci.as_str(), w.plaza.as_str()), w);
+            }
         }
         let default_row = ComparisonEstamentoRow {
             estamento: w.estamento.clone(),
@@ -1906,7 +2325,9 @@ pub fn compare_months(
             delta_total_cents: MoneyCents::ZERO,
         };
         let entry = est_map.entry(w.estamento.clone()).or_insert(default_row);
-        entry.target_count += 1;
+        if w.plaza_ocupada {
+            entry.target_count += 1;
+        }
         entry.target_total_cents = entry.target_total_cents + w.calculated_total_cents;
     }
 
@@ -1980,8 +2401,8 @@ pub fn compare_months(
     ComparisonReport {
         base_month_id: base_month_id.to_string(),
         target_month_id: target_month_id.to_string(),
-        base_count: base_workers.len() as i64,
-        target_count: target_workers.len() as i64,
+        base_count: base_occupied_count,
+        target_count: target_occupied_count,
         base_total_cents: base_total,
         target_total_cents: target_total,
         estamentos,
@@ -1994,10 +2415,7 @@ pub fn ensure_danger_confirmation(
     expected_phrase: &str,
     typed_phrase: &str,
 ) -> RhResult<()> {
-    if actor.role != Role::Admin {
-        let msg = "Solo el Administrador puede ejecutar operaciones de Zona Peligrosa.";
-        return Err(RhError::PermissionDenied(msg.into()));
-    }
+    require_admin(actor)?;
     if typed_phrase.trim() != expected_phrase {
         let msg = format!("Confirmación inválida. Debe escribir exactamente: {expected_phrase}");
         return Err(RhError::Validation(msg));
@@ -2107,40 +2525,38 @@ pub fn get_approved_positions_overview(
         None => Vec::new(),
     };
 
-    let mut counts: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+    let mut counts: BTreeMap<(String, String), (String, String, i64, i64)> = BTreeMap::new();
     for w in &workers {
-        let key = (w.estamento.trim().to_string(), w.cargo.trim().to_string());
-        let entry = counts.entry(key).or_insert((0, 0));
+        let area_raw = w.estamento.trim().to_string();
+        let cargo_raw = w.cargo.trim().to_string();
+        let norm_key = (area_raw.to_lowercase(), cargo_raw.to_lowercase());
+        let entry = counts
+            .entry(norm_key)
+            .or_insert((area_raw, cargo_raw, 0, 0));
         if w.plaza_ocupada {
-            entry.0 += 1;
+            entry.2 += 1;
         } else {
-            entry.1 += 1;
+            entry.3 += 1;
         }
     }
 
+    let (specific_aps, area_aps): (Vec<ApprovedPosition>, Vec<ApprovedPosition>) = approved
+        .into_iter()
+        .partition(|ap| !ap.cargo_label.trim().is_empty());
+
     let mut rows = Vec::new();
-    let mut consumed: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
+    let mut consumed: HashSet<(String, String)> = HashSet::new();
 
-    for ap in approved {
-        let key = (ap.area_label.clone(), ap.cargo_label.clone());
-        let (occ, vac) = if ap.cargo_label.is_empty() {
-            // Si la definición aprobada no filtra cargo, suma toda el Área que no esté ya desglosada.
-            let mut o_sum = 0_i64;
-            let mut v_sum = 0_i64;
-            for ((a, c), (o, v)) in &counts {
-                if a.eq_ignore_ascii_case(&ap.area_label) {
-                    o_sum += *o;
-                    v_sum += *v;
-                    consumed.insert((a.clone(), c.clone()));
-                }
-            }
-            (o_sum, v_sum)
-        } else {
-            consumed.insert(key.clone());
-            counts.get(&key).copied().unwrap_or((0, 0))
-        };
-
+    for ap in specific_aps {
+        let norm_key = (
+            ap.area_label.trim().to_lowercase(),
+            ap.cargo_label.trim().to_lowercase(),
+        );
+        consumed.insert(norm_key.clone());
+        let (occ, vac) = counts
+            .get(&norm_key)
+            .map(|(_, _, o, v)| (*o, *v))
+            .unwrap_or((0, 0));
         rows.push(ApprovedPositionSummaryRow {
             id: Some(ap.id),
             year,
@@ -2155,8 +2571,33 @@ pub fn get_approved_positions_overview(
         });
     }
 
-    for ((area, cargo), (occ, vac)) in counts {
-        if consumed.contains(&(area.clone(), cargo.clone())) {
+    for ap in area_aps {
+        let ap_area_lc = ap.area_label.trim().to_lowercase();
+        let mut o_sum = 0_i64;
+        let mut v_sum = 0_i64;
+        for (norm_key, (_, _, o, v)) in &counts {
+            if norm_key.0 == ap_area_lc && !consumed.contains(norm_key) {
+                o_sum += *o;
+                v_sum += *v;
+                consumed.insert(norm_key.clone());
+            }
+        }
+        rows.push(ApprovedPositionSummaryRow {
+            id: Some(ap.id),
+            year,
+            area_label: ap.area_label,
+            cargo_label: ap.cargo_label,
+            approved_count: ap.approved_count,
+            occupied_count: o_sum,
+            vacant_count: v_sum,
+            missing_count: ap.approved_count - o_sum,
+            registered_gap: ap.approved_count - (o_sum + v_sum),
+            note: ap.note,
+        });
+    }
+
+    for (norm_key, (area, cargo, occ, vac)) in counts {
+        if consumed.contains(&norm_key) {
             continue;
         }
         rows.push(ApprovedPositionSummaryRow {

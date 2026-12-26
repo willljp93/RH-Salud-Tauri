@@ -142,12 +142,15 @@ export interface WorkerQuery {
   includeVacantes?: boolean;
   soloCuadros?: boolean;
   groupBy?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
   page?: number;
   pageSize?: number;
 }
 
 export interface WorkerPageResult {
   items: WorkerRecord[];
+  filteredIds: string[];
   totalCount: number;
   filteredCount: number;
   grandTotalCents: number;
@@ -289,7 +292,7 @@ export interface DashboardWidget {
   subtitle: string;
   metric: 'count' | 'sum' | 'avg' | 'vacantes' | 'pluriempleo' | 'mision';
   columnKey: string;
-  groupBy?: 'estamento' | 'categoria' | 'grupo' | 'vinculo';
+  groupBy?: 'estamento' | 'estamento_con_cuadros' | 'categoria' | 'grupo' | 'vinculo';
   chartType?: 'bar' | 'line' | 'pie' | 'stacked_bar';
   sortOrder: number;
   filterKey?: string;
@@ -387,6 +390,15 @@ export interface ExcelDetectedColumn {
   letter: string;
   headerText: string;
   mappedKey: string | null;
+  inferredType?: FieldType | null;
+}
+
+export interface ExcelScaleDiff {
+  grupo: string;
+  currentCents: number | null;
+  detectedCents: number;
+  conflictValuesCents: number[];
+  workerCount: number;
 }
 
 export interface ExcelDiffSummary {
@@ -427,6 +439,7 @@ export interface ExcelPreviewWorker {
 
 export interface ExcelSheetAnalysis {
   sheetName: string;
+  fileSha256?: string;
   detectedPeriod: string | null;
   estimatedWorkers: number;
   vacantCount: number;
@@ -441,6 +454,7 @@ export interface ExcelSheetAnalysis {
   auditWarnings: number;
   rowErrors: string[];
   diffVsDb: ExcelDiffSummary | null;
+  scaleDiffs?: ExcelScaleDiff[];
   previewWorkers: ExcelPreviewWorker[];
 }
 
@@ -451,6 +465,7 @@ export interface ImportExecutionOptions {
   importSchema: boolean;
   strategy: 'merge' | 'replace';
   legacyCuadroArea?: string | null;
+  expectedFileSha256?: string | null;
 }
 
 export interface ImportSheetPreview {

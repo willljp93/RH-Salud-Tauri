@@ -50,15 +50,16 @@ Aplicación de escritorio Windows profesional, no comercial y bajo licencia **MI
    - Bloqueo temporal progresivo (`auth_rate_limits`: 5 fallos → 30 s, hasta 900 s máx., nunca permanente) en login y recuperación, auditado sin secretos.
    - Cambio obligatorio de contraseña (`must_change_password`) bloqueado tanto en UI como en todos los comandos protegidos de Rust hasta actualizar la clave (permitiendo solo cambio y cierre de sesión).
 6. **Importación y exportación Excel real (`.xlsx`) ida y vuelta**:
-   - Exportación de todas las columnas exportables del esquema en orden estable (`sort_order`) más `Plaza cubierta` y `En misión` (excluyendo explícitamente campos internos de BD: `id`, `month_id`, `row_order`, `updated_at` y el auxiliar `excel_total_cents`).
-   - Importador dinámico por encabezados que reconoce el archivo exportado con tipos fieles (conservando ceros iniciales de CI, fechas, enteros, decimales, booleanos y plazas de pluriempleo), manteniendo compatibilidad con hojas heredadas `FEBRERO`.
+   - Exportación de todas las columnas exportables del esquema en orden estable (`sort_order`) más `Plaza cubierta` y `En misión` (excluyendo explícitamente campos internos de BD: `id`, `month_id`, `row_order`, `updated_at` y el auxiliar `excel_total_cents`), con fórmulas `=SUM(...)` horizontales/verticales y respeto a columnas ocultas.
+   - Importador dinámico por encabezados (exigiendo cobertura monetaria completa) con fallback al mapa posicional `FEBRERO` A–AA de doble encabezado sin perder `I–L`, `R–S` ni columnas ocultas `G/O/T/W/X`, además de contraste por periodo elegido, verificación SHA-256 (`expectedFileSha256`) y auditoría `unknown_catalog`.
 7. **Respaldos verificados, restauración y Zona de Peligro**:
    - Respaldo mediante `VACUUM INTO`, verificación `PRAGMA integrity_check`, conteos exactos por tabla, SHA-256 y bitácora en `backups_log`.
    - Restauración verificada desde Zona de Peligro (`cmd_restore_backup`): valida existencia, SHA-256 opcional, integridad SQLite y tablas base; crea respaldo previo automático; realiza intercambio seguro con reversión ante fallos; revoca todas las sesiones y audita el evento.
-8. **Experiencia 0.4.0 (asistente Excel, Áreas, Ajustes, Mica y login visual)**:
-   - Asistente Excel de 5 pasos (`cmd_analyze_excel`, `cmd_import_excel_with_options`) con selección independiente de bloques (Mes, Catálogos, Escalas, Esquema) y estrategia Fusionar/Reemplazar.
-   - Migración `v4`: `approved_positions` (plazas aprobadas por área y cargo con vigencia anual), `users.avatar_data` (avatares circulares ≤256×256) e índice único parcial para admitir vacantes sin CI (`cmd_resequence_card_ids`, `id_tarjeta`).
-   - Sección **Ajustes** para todos los roles (perfil/avatar/clave y preferencias locales: tema, acento global, paleta de gráficos, filas cebra, cierre automático de notificaciones y transparencias Mica/Acrylic); ajustes institucionales y del selector de inicio reservados al Administrador.
+   - Acciones destructivas protegidas en Rust con confirmación escrita obligatoria (`ELIMINAR MES`, `VACIAR MES`, `RESTABLECER BASE`) y bloqueo estricto de meses cerrados.
+8. **Experiencia 0.4.0 (asistente Excel atómico, Áreas, Ajustes por usuario, Mica y login visual)**:
+   - Asistente Excel de 5 pasos (`cmd_analyze_excel`, `cmd_import_excel_with_options`) con selección independiente de bloques (Mes, Catálogos, Escalas por moda, Esquema con inferencia de tipo), estrategia Fusionar/Reemplazar atómica por libro, `overrides` validados y vista previa antes de confirmar.
+   - Migraciones `v4` y `v5`: `approved_positions` (plazas aprobadas sin doble conteo por área/cargo con vigencia anual), `users.avatar_data`, unicidad parcial de `(month_id, ci, plaza)` para admitir vacantes, unicidad mensual `idx_workers_month_card_id` (`id_tarjeta`) y blindaje de columnas base `A–Z`.
+   - Sección **Ajustes** para todos los roles con preferencias visuales aisladas por usuario (perfil/avatar/clave, tema, acento real de sistema, paleta de gráficos, filas cebra, cierre automático de notificaciones y Mica/Acrylic); ajustes institucionales, instancia única en Windows y selector de inicio reservados al Administrador.
    - Login visual estilo Windows con tarjetas de usuario, avatar circular y despliegue suave únicamente de la contraseña de la aplicación (no usa Windows Hello ni clave de Windows), además de ventana maximizada con memoria de tamaño y posición.
 
 ## Pendiente documentado

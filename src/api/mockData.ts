@@ -321,7 +321,7 @@ function generateMonthWorkers(monthId: string, seedOffset: number, schema: Schem
       let excelTotal: number | null = total;
       if (monthId === 'm-2025-02') {
         if (rowOrder === 14) grupo = 'X1';
-        if (rowOrder === 31) grupo = 'x';
+        if (rowOrder === 31) grupo = 'X';
         if (rowOrder === 18) excelTotal = total - 35000;
         if (rowOrder === 47) excelTotal = total - 18000;
         if (rowOrder === 73) excelTotal = total + 12000;
@@ -445,7 +445,7 @@ export function buildInitialAuditItems(workersMap: Record<string, WorkerRecord[]
         createdAt: now,
       });
     }
-    if (w.grupo.toUpperCase() === 'X1' || w.grupo.toUpperCase() === 'X') {
+    if (w.grupo.toUpperCase() === 'X1') {
       items.push({
         id: `aud-grp-${w.id}`,
         monthId: 'm-2025-02',

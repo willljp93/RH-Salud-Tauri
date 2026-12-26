@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import type { SortingState } from '@tanstack/react-table';
 import {
   Badge,
   Button,
@@ -185,13 +186,15 @@ export function PlantillaPage() {
 
   const [searchText, setSearchText] = useState('');
   const [page, setPage] = useState(1);
+  const [sorting, setSorting] = useState<SortingState>([]);
   const [filterAreas, setFilterAreas] = useState<string[]>([]);
   const [filterVinculos, setFilterVinculos] = useState<string[]>([]);
   const [filterSoloCuadros, setFilterSoloCuadros] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingWorker, setEditingWorker] = useState<WorkerRecord | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<WorkerRecord[] | null>(null);
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
+  const [deleteTargetSummary, setDeleteTargetSummary] = useState<string>('');
 
   const effectiveGroupBy =
     prefs.groupBy === 'estamento' && prefs.groupCuadrosAsArea
@@ -203,6 +206,7 @@ export function PlantillaPage() {
     if (plantillaQuickFilter?.key === 'vinculo' && !vinculos.includes(plantillaQuickFilter.value)) {
       vinculos.push(plantillaQuickFilter.value);
     }
+    const primarySort = sorting[0];
     return {
       monthId: currentMonthId,
       search: searchText.trim() || undefined,
@@ -212,6 +216,8 @@ export function PlantillaPage() {
       includeVacantes: prefs.showVacantes,
       soloCuadros: filterSoloCuadros || undefined,
       groupBy: effectiveGroupBy,
+      sortBy: primarySort?.id || undefined,
+      sortDir: primarySort ? (primarySort.desc ? 'desc' : 'asc') : undefined,
       page,
       pageSize: PAGE_SIZE,
     };
@@ -224,11 +230,16 @@ export function PlantillaPage() {
     plantillaQuickFilter,
     prefs.showVacantes,
     effectiveGroupBy,
+    sorting,
     page,
   ]);
 
   const { data: pageResult, error: workersError } = useWorkersPageQuery(queryParams);
   const workers = pageResult?.items ?? [];
+  const filteredIds = useMemo(
+    () => (pageResult?.filteredIds && pageResult.filteredIds.length > 0 ? pageResult.filteredIds : workers.map((w) => w.id)),
+    [pageResult?.filteredIds, workers]
+  );
   const totalCount = pageResult?.totalCount ?? 0;
   const filteredCount = pageResult?.filteredCount ?? 0;
   const grandTotalCents = pageResult?.grandTotalCents ?? 0;
@@ -456,7 +467,9 @@ export function PlantillaPage() {
     const schemaDefaultHidden = schema
       .filter((c) => !c.visible && !INDICATOR_GOVERNED_SCHEMA_KEYS.has(c.key))
       .map((c) => c.key);
-    if (prefs.hiddenColumns.length === 0) return schemaDefaultHidden;
+    if (prefs.hiddenColumns === null || prefs.hiddenColumns === undefined) {
+      return schemaDefaultHidden;
+    }
     return prefs.hiddenColumns;
   }, [schema, prefs.hiddenColumns]);
 
@@ -583,6 +596,12 @@ export function PlantillaPage() {
         }}
         getSearchText={(w) => `${w.idTarjeta ?? ''} ${w.nombre} ${w.ci} ${w.cargo} ${w.plaza}`}
         disableClientSearchFilter
+        manualSorting
+        sorting={sorting}
+        onSortingChange={(next) => {
+          setSorting(next);
+          setPage(1);
+        }}
         groupByOptions={GROUP_BY_OPTIONS}
         groupBy={prefs.groupBy}
         onGroupByChange={(g) => updateTablePrefs('plantilla', { groupBy: g })}
@@ -719,7 +738,12 @@ export function PlantillaPage() {
           });
           setModalOpen(true);
         }}
-        onDeleteRow={(w) => setDeleteTarget([w])}
+        onDeleteRow={(w) => {
+          setDeleteTargetIds([w.id]);
+          setDeleteTargetSummary(
+            `¿Eliminar a "${w.nombre}" (${w.ci || 'Sin CI'} · ${w.plaza}) del mes ${activeMonth?.label ?? ''}?`
+          );
+        }}
         activeFilterCount={activeFilterCount}
         filterPopoverContent={
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -844,12 +868,41 @@ export function PlantillaPage() {
         }
         topActions={
           <>
+            {canMutate && filteredCount > workers.length && (
+              <Button
+                size="small"
+                appearance="subtle"
+                onClick={() => {
+                  const allFilteredSelected =
+                    filteredIds.length > 0 && filteredIds.every((id) => selectedIds.includes(id));
+                  setSelectedIds(allFilteredSelected ? [] : filteredIds);
+                }}
+              >
+                {filteredIds.length > 0 && filteredIds.every((id) => selectedIds.includes(id))
+                  ? 'Deseleccionar filtrados'
+                  : `Seleccionar ${formatIntegerLocale(filteredCount)} filtrados`}
+              </Button>
+            )}
             {selectedIds.length > 0 && canMutate && (
               <Button
                 size="small"
                 appearance="outline"
                 icon={<DeleteRegular />}
-                onClick={() => setDeleteTarget(workers.filter((w) => selectedIds.includes(w.id)))}
+                onClick={() => {
+                  if (selectedIds.length === 1) {
+                    const one = workers.find((w) => w.id === selectedIds[0]);
+                    setDeleteTargetSummary(
+                      one
+                        ? `¿Eliminar a "${one.nombre}" (${one.ci || 'Sin CI'} · ${one.plaza}) del mes ${activeMonth?.label ?? ''}?`
+                        : `¿Eliminar el registro seleccionado del mes ${activeMonth?.label ?? ''}?`
+                    );
+                  } else {
+                    setDeleteTargetSummary(
+                      `¿Eliminar los ${selectedIds.length} registros seleccionados del mes ${activeMonth?.label ?? ''}?`
+                    );
+                  }
+                  setDeleteTargetIds([...selectedIds]);
+                }}
               >
                 Eliminar ({selectedIds.length})
               </Button>
@@ -951,28 +1004,24 @@ export function PlantillaPage() {
         }}
       />
 
-      <Dialog open={Boolean(deleteTarget)} onOpenChange={(_, d) => !d.open && setDeleteTarget(null)}>
+      <Dialog open={Boolean(deleteTargetIds)} onOpenChange={(_, d) => !d.open && setDeleteTargetIds(null)}>
         <DialogSurface style={{ maxWidth: '420px' }}>
           <DialogBody>
             <DialogTitle>Confirmar eliminación</DialogTitle>
-            <DialogContent>
-              {deleteTarget?.length === 1
-                ? `¿Eliminar a "${deleteTarget[0].nombre}" (${deleteTarget[0].ci || 'Sin CI'} · ${deleteTarget[0].plaza}) del mes ${activeMonth?.label ?? ''}?`
-                : `¿Eliminar los ${deleteTarget?.length ?? 0} registros seleccionados del mes ${activeMonth?.label ?? ''}?`}
-            </DialogContent>
+            <DialogContent>{deleteTargetSummary}</DialogContent>
             <DialogActions>
-              <Button appearance="secondary" onClick={() => setDeleteTarget(null)}>
+              <Button appearance="secondary" onClick={() => setDeleteTargetIds(null)}>
                 Cancelar
               </Button>
               <Button
                 appearance="primary"
                 style={{ backgroundColor: tokens.colorPaletteRedBackground3 }}
                 onClick={async () => {
-                  if (!deleteTarget) return;
+                  if (!deleteTargetIds || deleteTargetIds.length === 0) return;
                   try {
-                    await deleteWorkers.mutateAsync(deleteTarget.map((w) => w.id));
+                    await deleteWorkers.mutateAsync(deleteTargetIds);
                     setSelectedIds([]);
-                    setDeleteTarget(null);
+                    setDeleteTargetIds(null);
                   } catch (err) {
                     pushBanner({
                       intent: 'error',

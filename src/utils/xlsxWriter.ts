@@ -116,10 +116,52 @@ function buildZip(entries: ZipEntry[]): Uint8Array {
   return out;
 }
 
+function buildRowSumFormula(colIndices: number[], rowNum: number): string | null {
+  if (colIndices.length === 0) return null;
+  const sorted = [...colIndices].sort((a, b) => a - b);
+  const ranges: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === prev + 1) {
+      prev = sorted[i];
+    } else {
+      ranges.push(
+        start === prev
+          ? `${colLetter(start)}${rowNum}`
+          : `${colLetter(start)}${rowNum}:${colLetter(prev)}${rowNum}`
+      );
+      start = sorted[i];
+      prev = sorted[i];
+    }
+  }
+  ranges.push(
+    start === prev
+      ? `${colLetter(start)}${rowNum}`
+      : `${colLetter(start)}${rowNum}:${colLetter(prev)}${rowNum}`
+  );
+  return `SUM(${ranges.join(',')})`;
+}
+
 function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: SchemaColumn[]): string {
   const cols = [...schema].filter((c) => c.exportable).sort((a, b) => a.sortOrder - b.sortOrder);
   const totalCols = cols.length + 2;
   const lastCol = colLetter(Math.max(0, totalCols - 1));
+  const totalColIdx = cols.findIndex((c) => c.key === 'total_calculado');
+  const moneySumColIndices = cols
+    .map((c, idx) => (c.sumsToTotal && c.fieldType === 'money' ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const colsXmlParts = [
+    ...cols.map((c, idx) => {
+      const w = Math.min(44, Math.max(11, Math.round((c.width || 110) / 7.2)));
+      const hiddenAttr = !c.visible ? ' hidden="1"' : '';
+      return `<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"${hiddenAttr}/>`;
+    }),
+    `<col min="${cols.length + 1}" max="${cols.length + 1}" width="13" customWidth="1"/>`,
+    `<col min="${cols.length + 2}" max="${cols.length + 2}" width="12" customWidth="1"/>`,
+  ];
+
   const rowsXml: string[] = [];
 
   // Fila 1: Título combinado
@@ -138,23 +180,27 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
   const merges: string[] = [`<mergeCell ref="A1:${lastCol}1"/>`];
   let r = 3;
   let lastEst = '';
+  let areaStartRow = 3;
   let areaCount = 0;
   let areaTotal = 0;
   let grandTotal = 0;
   let parity = 0;
+  const areaSubtotalRefs: string[] = [];
 
   const grouped = [...workers].sort((a, b) => a.estamento.localeCompare(b.estamento) || a.rowOrder - b.rowOrder);
 
-  const pushSubtotal = (area: string, count: number, totalCents: number) => {
+  const pushSubtotal = (area: string, count: number, startRow: number, totalCents: number) => {
     if (!area || count === 0) return;
-    const totalColIdx = cols.findIndex((c) => c.key === 'total_calculado');
+    const endRow = Math.max(startRow, r - 1);
     const cells = Array.from({ length: totalCols }, (_, idx) => {
       const ref = `${colLetter(idx)}${r}`;
       if (idx === 0) {
         return `<c r="${ref}" t="inlineStr" s="5"><is><t>${xmlEscape(`SUBTOTAL ${area.toUpperCase()} (${count} plazas)`)}</t></is></c>`;
       }
       if (idx === totalColIdx) {
-        return `<c r="${ref}" s="6"><v>${(totalCents / 100).toFixed(2)}</v></c>`;
+        areaSubtotalRefs.push(ref);
+        const f = `${colLetter(idx)}${startRow}:${colLetter(idx)}${endRow}`;
+        return `<c r="${ref}" s="6"><f>SUM(${f})</f><v>${(totalCents / 100).toFixed(2)}</v></c>`;
       }
       return `<c r="${ref}" s="5"/>`;
     }).join('');
@@ -164,7 +210,7 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
 
   for (const w of grouped) {
     if (w.estamento !== lastEst) {
-      pushSubtotal(lastEst, areaCount, areaTotal);
+      pushSubtotal(lastEst, areaCount, areaStartRow, areaTotal);
       lastEst = w.estamento;
       areaCount = 0;
       areaTotal = 0;
@@ -175,6 +221,7 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
       );
       merges.push(`<mergeCell ref="A${r}:${lastCol}${r}"/>`);
       r++;
+      areaStartRow = r;
     }
 
     const isVac = !w.plazaOcupada;
@@ -227,7 +274,10 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
           return `<c r="${ref}" t="inlineStr" s="${txtStyle}"><is><t>${w.licenciaMaternidad ? 'Sí' : 'No'}</t></is></c>`;
         }
         if (c.key === 'total_calculado') {
-          return `<c r="${ref}" s="${moneyStyle}"><v>${(w.calculatedTotalCents / 100).toFixed(2)}</v></c>`;
+          const formula = buildRowSumFormula(moneySumColIndices, r);
+          return formula
+            ? `<c r="${ref}" s="${moneyStyle}"><f>${formula}</f><v>${(w.calculatedTotalCents / 100).toFixed(2)}</v></c>`
+            : `<c r="${ref}" s="${moneyStyle}"><v>${(w.calculatedTotalCents / 100).toFixed(2)}</v></c>`;
         }
         const rawVal = w.fields[c.key];
         if (c.fieldType === 'money') {
@@ -248,18 +298,20 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
     r++;
   }
 
-  pushSubtotal(lastEst, areaCount, areaTotal);
+  pushSubtotal(lastEst, areaCount, areaStartRow, areaTotal);
 
   const lastDataRow = Math.max(2, r - 1);
   if (grouped.length > 0) {
-    const totalColIdx = cols.findIndex((c) => c.key === 'total_calculado');
     const grandCells = Array.from({ length: totalCols }, (_, idx) => {
       const ref = `${colLetter(idx)}${r}`;
       if (idx === 0) {
         return `<c r="${ref}" t="inlineStr" s="1"><is><t>${xmlEscape(`TOTAL GENERAL (${grouped.length} plazas)`)}</t></is></c>`;
       }
       if (idx === totalColIdx) {
-        return `<c r="${ref}" s="10"><v>${(grandTotal / 100).toFixed(2)}</v></c>`;
+        const formula = areaSubtotalRefs.length > 0 ? `SUM(${areaSubtotalRefs.join(',')})` : null;
+        return formula
+          ? `<c r="${ref}" s="10"><f>${formula}</f><v>${(grandTotal / 100).toFixed(2)}</v></c>`
+          : `<c r="${ref}" s="10"><v>${(grandTotal / 100).toFixed(2)}</v></c>`;
       }
       return `<c r="${ref}" s="1"/>`;
     }).join('');
@@ -271,10 +323,13 @@ function buildWorksheetXml(month: MonthRecord, workers: WorkerRecord[], schema: 
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
   <sheetViews><sheetView workbookViewId="0"><pane xSplit="${freezeCols}" ySplit="2" topLeftCell="${freezeRef}" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>
+  <cols>${colsXmlParts.join('')}</cols>
   <sheetData>${rowsXml.join('')}</sheetData>
   <autoFilter ref="A2:${lastCol}${lastDataRow}"/>
   <mergeCells count="${merges.length}">${merges.join('')}</mergeCells>
+  <pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>
 </worksheet>`;
 }
 
@@ -372,23 +427,40 @@ export function downloadRealXlsxWorkbook(
     data: enc.encode(
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="3">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="#,##0.00"/>
+  </numFmts>
+  <fonts count="4">
     <font><sz val="10"/><name val="Segoe UI"/></font>
     <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Segoe UI"/></font>
     <font><b/><sz val="10"/><color rgb="FF0F4C66"/><name val="Segoe UI"/></font>
+    <font><i/><sz val="10"/><color rgb="FF64748B"/><name val="Segoe UI"/></font>
   </fonts>
-  <fills count="4">
+  <fills count="7">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF0F4C66"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFDCEEF3"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF8FAFC"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF1F7F9"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/></patternFill></fill>
   </fills>
-  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
-  <cellXfs count="4">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
-    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" applyFont="1" applyFill="1"/>
-    <xf numFmtId="0" fontId="2" fillId="3" borderId="0" applyFont="1" applyFill="1"/>
-    <xf numFmtId="4" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border><left style="thin"><color rgb="FFCBD5E1"/></left><right style="thin"><color rgb="FFCBD5E1"/></right><top style="thin"><color rgb="FFCBD5E1"/></top><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>
+  </borders>
+  <cellXfs count="11">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="1" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="0" fillId="4" borderId="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="2" fillId="5" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="2" fillId="5" borderId="1" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="3" fillId="6" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="3" fillId="6" borderId="1" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="0" fillId="4" borderId="1" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="1" fillId="2" borderId="1" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
   </cellXfs>
 </styleSheet>`
     ),

@@ -9,6 +9,8 @@ use uuid::Uuid;
 use crate::error::{RhError, RhResult};
 use crate::models::{BackupInfo, RestoreBackupResult, ESTAMENTOS};
 
+const CURRENT_SCHEMA_VERSION: i64 = 5;
+
 const CORE_TABLES: &[&str] = &[
     "users",
     "months",
@@ -589,6 +591,63 @@ pub fn run_migrations(conn: &Connection) -> RhResult<()> {
         tx.commit()?;
     }
 
+    if current < 5 {
+        let has_workers = has_table(conn, "workers")?;
+        let has_schema_cols = has_table(conn, "schema_columns")?;
+        let tx = conn.unchecked_transaction()?;
+
+        if has_workers {
+            let mut seen_cards: HashSet<(String, i64)> = HashSet::new();
+            let mut card_stmt = tx.prepare(
+                "SELECT id, month_id, id_tarjeta
+                 FROM workers
+                 WHERE id_tarjeta IS NOT NULL
+                 ORDER BY month_id ASC, row_order ASC, id ASC",
+            )?;
+            let card_rows = card_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(card_stmt);
+
+            for (wid, mid, cid) in card_rows {
+                if !seen_cards.insert((mid, cid)) {
+                    tx.execute(
+                        "UPDATE workers SET id_tarjeta = NULL WHERE id = ?1",
+                        params![wid],
+                    )?;
+                }
+            }
+
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_workers_month_card_id
+                 ON workers(month_id, id_tarjeta) WHERE id_tarjeta IS NOT NULL;",
+            )?;
+        }
+
+        if has_schema_cols {
+            tx.execute(
+                "UPDATE schema_columns
+                 SET locked_base = 1
+                 WHERE excel_col IS NOT NULL AND length(trim(excel_col)) = 1",
+                [],
+            )?;
+        }
+
+        let description = "Blindaje columnas base A-Z y unicidad mensual de ID de tarjeta v5";
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            params![5_i64, description, applied_at],
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
 
@@ -1011,7 +1070,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 95,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "antiguedad",
@@ -1043,7 +1102,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "antig_2",
@@ -1059,7 +1118,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "antig_3",
@@ -1075,7 +1134,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "antig_4",
@@ -1091,7 +1150,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "cond_laborables",
@@ -1107,7 +1166,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 125,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "cond_especiales",
@@ -1123,7 +1182,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 125,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "sium",
@@ -1139,7 +1198,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "maestria",
@@ -1155,7 +1214,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "cat_docente",
@@ -1171,7 +1230,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "prov_r",
@@ -1187,7 +1246,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "prov_s",
@@ -1203,7 +1262,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 110,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "as_doc",
@@ -1219,7 +1278,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "pac_hosp",
@@ -1235,7 +1294,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 130,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "c_espc",
@@ -1251,7 +1310,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "g_elec",
@@ -1267,7 +1326,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "ptes_hosp_x",
@@ -1283,7 +1342,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 115,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "guayabo",
@@ -1299,7 +1358,7 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
             catalog_key: None,
             width: 105,
             exportable: 1,
-            locked_base: 0,
+            locked_base: 1,
         },
         BaseColumnSeed {
             key: "total_calculado",
@@ -1395,8 +1454,67 @@ fn seed_default_schema_and_catalogs(conn: &Connection) -> RhResult<()> {
     Ok(())
 }
 
+fn verify_backup_schema_and_fks(conn: &Connection) -> RhResult<()> {
+    if !has_table(conn, "schema_migrations")? {
+        let msg = "Falta la tabla 'schema_migrations' en el respaldo.";
+        return Err(RhError::BackupFailed(msg.into()));
+    }
+    let version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| RhError::BackupFailed(format!("No se pudo leer versión de esquema: {e}")))?;
+    if !(1..=CURRENT_SCHEMA_VERSION).contains(&version) {
+        let msg = format!(
+            "Versión de esquema no compatible en respaldo ({version}; permitido 1..={CURRENT_SCHEMA_VERSION})."
+        );
+        return Err(RhError::BackupFailed(msg));
+    }
+
+    let required_columns: &[(&str, &[&str])] = &[
+        (
+            "workers",
+            &[
+                "id",
+                "month_id",
+                "ci",
+                "plaza",
+                "calculated_total_cents",
+                "fields_json",
+            ],
+        ),
+        ("months", &["month_id", "period", "closed"]),
+        ("users", &["id", "username", "role"]),
+        ("schema_columns", &["key", "field_type"]),
+        ("catalogs", &["id", "catalog_key", "label"]),
+        ("salary_scales", &["grupo", "salario_escala_cents"]),
+        ("audit_items", &["id", "month_id", "status"]),
+        ("dashboard_widgets", &["id", "kind", "metric"]),
+    ];
+    for (table, cols) in required_columns {
+        for col in *cols {
+            if !has_column(conn, table, col)? {
+                let msg = format!(
+                    "Falta la columna obligatoria '{col}' en la tabla '{table}' del respaldo."
+                );
+                return Err(RhError::BackupFailed(msg));
+            }
+        }
+    }
+
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let fk_broken = fk_stmt.query_map([], |_| Ok(()))?.next().is_some();
+    if fk_broken {
+        let msg = "El respaldo presenta inconsistencias de claves foráneas (foreign_key_check).";
+        return Err(RhError::BackupFailed(msg.into()));
+    }
+    Ok(())
+}
+
 /// Verifica una copia de respaldo comprobando `PRAGMA integrity_check`, existencia de tablas
-/// clave, coincidencia exacta de conteos respecto a la base origen y cálculo SHA-256.
+/// clave, columnas esenciales, claves foráneas, conteos exactos y cálculo SHA-256.
 pub fn verify_backup_file(
     source_conn: &Connection,
     backup_path: &Path,
@@ -1439,6 +1557,7 @@ pub fn verify_backup_file(
         }
         table_counts.push(format!("{table}:{bak_count}"));
     }
+    verify_backup_schema_and_fks(&verify_conn)?;
 
     let bytes = fs::read(backup_path)?;
     if bytes.is_empty() {
@@ -1555,6 +1674,7 @@ fn validate_standalone_backup(
             check_conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
         table_counts.push(format!("{table}:{count}"));
     }
+    verify_backup_schema_and_fks(&check_conn)?;
 
     let summary = format!("{} tablas ({})", CORE_TABLES.len(), table_counts.join(", "));
     Ok((actual_sha, summary))

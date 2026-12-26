@@ -181,6 +181,8 @@ pub struct WorkerQuery {
     pub include_vacantes: Option<bool>,
     pub solo_cuadros: Option<bool>,
     pub group_by: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
 }
@@ -207,6 +209,8 @@ pub struct WorkerPageResult {
     pub filtered_count: usize,
     pub grand_total_cents: MoneyCents,
     pub group_summaries: Vec<GroupSummary>,
+    #[serde(default)]
+    pub filtered_ids: Vec<String>,
     pub page: usize,
     pub page_size: usize,
 }
@@ -485,6 +489,18 @@ pub struct ExcelDetectedColumn {
     pub letter: String,
     pub header_text: String,
     pub mapped_key: Option<String>,
+    #[serde(default)]
+    pub inferred_type: Option<FieldType>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelScaleDiff {
+    pub grupo: String,
+    pub current_cents: Option<MoneyCents>,
+    pub detected_cents: MoneyCents,
+    pub conflict_values_cents: Vec<MoneyCents>,
+    pub worker_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,6 +547,8 @@ pub struct ExcelPreviewWorker {
 #[serde(rename_all = "camelCase")]
 pub struct ExcelSheetAnalysis {
     pub sheet_name: String,
+    #[serde(default)]
+    pub file_sha256: String,
     pub detected_period: Option<String>,
     pub estimated_workers: usize,
     pub vacant_count: usize,
@@ -545,6 +563,8 @@ pub struct ExcelSheetAnalysis {
     pub audit_warnings: usize,
     pub row_errors: Vec<String>,
     pub diff_vs_db: Option<ExcelDiffSummary>,
+    #[serde(default)]
+    pub scale_diffs: Vec<ExcelScaleDiff>,
     pub preview_workers: Vec<ExcelPreviewWorker>,
 }
 
@@ -558,6 +578,8 @@ pub struct ImportExecutionOptions {
     pub strategy: String, // "merge" | "replace"
     #[serde(default)]
     pub legacy_cuadro_area: Option<String>,
+    #[serde(default)]
+    pub expected_file_sha256: Option<String>,
 }
 
 impl Default for ImportExecutionOptions {
@@ -569,6 +591,7 @@ impl Default for ImportExecutionOptions {
             import_schema: false,
             strategy: "replace".to_string(),
             legacy_cuadro_area: None,
+            expected_file_sha256: None,
         }
     }
 }

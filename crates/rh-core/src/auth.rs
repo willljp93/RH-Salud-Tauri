@@ -244,7 +244,7 @@ pub fn needs_first_run_setup(conn: &Connection) -> RhResult<bool> {
 /// Genera un código de recuperación de un solo uso (almacenado solo como hash Argon2id)
 /// y abre la sesión inicial autenticada.
 pub fn bootstrap_admin(
-    conn: &Connection,
+    conn: &mut Connection,
     username: &str,
     display_name: &str,
     password: &str,
@@ -275,7 +275,8 @@ pub fn bootstrap_admin(
     let rec_hash = hash_secret(&recovery_code)?;
     let now = Utc::now().to_rfc3339();
 
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO users (
             id, username, display_name, role, password_hash, recovery_code_hash,
             can_export, must_change_password, active, created_at, avatar_data
@@ -295,15 +296,16 @@ pub fn bootstrap_admin(
         avatar_data: None,
     };
 
-    let session = create_session_for_user(conn, user)?;
+    let session = create_session_for_user(&tx, user)?;
     record_auth_audit(
-        conn,
+        &tx,
         "bootstrap_admin",
         &uname,
         Some(&id),
         true,
         "Administrador inicial creado con código de recuperación.",
     )?;
+    tx.commit()?;
 
     Ok(BootstrapResult {
         session,
@@ -520,7 +522,7 @@ pub fn logout_session(conn: &Connection, token: &str) -> RhResult<()> {
 /// invalidando todas las demás sesiones activas del usuario y entregando un nuevo código de
 /// recuperación de un solo uso (almacenado solo como hash Argon2id).
 pub fn change_password(
-    conn: &Connection,
+    conn: &mut Connection,
     token: &str,
     current_password: &str,
     new_password: &str,
@@ -553,8 +555,10 @@ pub fn change_password(
     let recovery = generate_recovery_code();
     let rec_hash = hash_secret(&recovery)?;
     let now = Utc::now().to_rfc3339();
+    let current_hash_tok = hash_session_token(token);
 
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE users
          SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 0
          WHERE id = ?3",
@@ -562,8 +566,7 @@ pub fn change_password(
     )?;
 
     // Invalida otras sesiones activas para proteger la cuenta tras cambio de clave.
-    let current_hash_tok = hash_session_token(token);
-    conn.execute(
+    tx.execute(
         "UPDATE sessions
          SET revoked_at = ?1
          WHERE user_id = ?2 AND token_hash != ?3 AND revoked_at IS NULL",
@@ -571,13 +574,14 @@ pub fn change_password(
     )?;
 
     record_auth_audit(
-        conn,
+        &tx,
         "password_change",
         &actor.username,
         Some(&actor.id),
         true,
         "Contraseña actualizada y otras sesiones invalidadas.",
     )?;
+    tx.commit()?;
 
     Ok(PasswordResetResult {
         new_recovery_code: recovery,
@@ -587,7 +591,7 @@ pub fn change_password(
 /// Restablece contraseña usando el código de recuperación de un solo uso, invalida sesiones
 /// previas y regenera inmediatamente un nuevo código de recuperación de un solo uso.
 pub fn reset_password_with_recovery_code(
-    conn: &Connection,
+    conn: &mut Connection,
     username: &str,
     recovery_code: &str,
     new_password: &str,
@@ -678,32 +682,34 @@ pub fn reset_password_with_recovery_code(
         return Err(RhError::Auth(msg.into()));
     }
 
-    clear_rate_limit(conn, &rate_key);
     let new_hash = hash_secret(new_password)?;
     let next_recovery = generate_recovery_code();
     let next_rec_hash = hash_secret(&next_recovery)?;
     let now = Utc::now().to_rfc3339();
 
-    conn.execute(
+    let tx = conn.transaction()?;
+    clear_rate_limit(&tx, &rate_key);
+    tx.execute(
         "UPDATE users
          SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 0
          WHERE id = ?3",
         params![new_hash, next_rec_hash, id],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
         params![now, id],
     )?;
 
     record_auth_audit(
-        conn,
+        &tx,
         "recovery_used",
         &uname,
         Some(&id),
         true,
         "Recuperación ejecutada; sesiones cerradas y código regenerado.",
     )?;
+    tx.commit()?;
 
     Ok(PasswordResetResult {
         new_recovery_code: next_recovery,
@@ -841,7 +847,7 @@ fn active_admin_count(conn: &Connection, exclude_user_id: Option<&str>) -> RhRes
 }
 
 pub fn admin_save_user(
-    conn: &Connection,
+    conn: &mut Connection,
     actor: &UserAccount,
     input: AdminUserSaveInput,
 ) -> RhResult<AdminUserSaveResult> {
@@ -877,8 +883,9 @@ pub fn admin_save_user(
         } else {
             None
         };
+        let tx = conn.transaction()?;
         let updated = if has_avatar_field {
-            conn.execute(
+            tx.execute(
                 "UPDATE users
                  SET username = ?1, display_name = ?2, role = ?3, can_export = ?4,
                      active = ?5, avatar_data = ?6
@@ -886,7 +893,7 @@ pub fn admin_save_user(
                 params![uname, dname, role_str, can_exp, act, clean_avatar, uid],
             )
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE users
                  SET username = ?1, display_name = ?2, role = ?3, can_export = ?4, active = ?5
                  WHERE id = ?6",
@@ -901,14 +908,14 @@ pub fn admin_save_user(
 
         if !input.active {
             let now = Utc::now().to_rfc3339();
-            conn.execute(
+            tx.execute(
                 "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
                 params![now, uid],
             )?;
         }
 
         record_auth_audit(
-            conn,
+            &tx,
             "admin_user_update",
             &uname,
             Some(uid),
@@ -918,6 +925,7 @@ pub fn admin_save_user(
                 actor.username, input.active
             ),
         )?;
+        tx.commit()?;
 
         return Ok(AdminUserSaveResult {
             users: list_users(conn, actor)?,
@@ -944,7 +952,8 @@ pub fn admin_save_user(
     let rec_hash = hash_secret(&recovery_code)?;
     let now = Utc::now().to_rfc3339();
 
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO users (
             id, username, display_name, role, password_hash, recovery_code_hash,
             can_export, must_change_password, active, created_at, avatar_data
@@ -965,13 +974,14 @@ pub fn admin_save_user(
     .map_err(|e| RhError::Conflict(format!("No se pudo crear usuario '{uname}': {e}")))?;
 
     record_auth_audit(
-        conn,
+        &tx,
         "admin_user_create",
         &uname,
         Some(&id),
         true,
         &format!("Cuenta creada por {} (rol: {role_str}).", actor.username),
     )?;
+    tx.commit()?;
 
     Ok(AdminUserSaveResult {
         users: list_users(conn, actor)?,
@@ -981,7 +991,7 @@ pub fn admin_save_user(
 }
 
 pub fn admin_reset_user_password(
-    conn: &Connection,
+    conn: &mut Connection,
     actor: &UserAccount,
     user_id: &str,
     custom_temp_password: Option<String>,
@@ -1011,26 +1021,28 @@ pub fn admin_reset_user_password(
     let rec_hash = hash_secret(&recovery_code)?;
     let now = Utc::now().to_rfc3339();
 
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE users
          SET password_hash = ?1, recovery_code_hash = ?2, must_change_password = 1
          WHERE id = ?3",
         params![pw_hash, rec_hash, user_id],
     )?;
 
-    conn.execute(
+    tx.execute(
         "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
         params![now, user_id],
     )?;
 
     record_auth_audit(
-        conn,
+        &tx,
         "admin_password_reset",
         &target_username,
         Some(user_id),
         true,
         &format!("Clave restablecida por administrador {}.", actor.username),
     )?;
+    tx.commit()?;
 
     Ok(AdminUserSaveResult {
         users: list_users(conn, actor)?,
@@ -1040,7 +1052,7 @@ pub fn admin_reset_user_password(
 }
 
 pub fn admin_delete_user(
-    conn: &Connection,
+    conn: &mut Connection,
     actor: &UserAccount,
     user_id: &str,
 ) -> RhResult<Vec<UserAccount>> {
@@ -1062,15 +1074,17 @@ pub fn admin_delete_user(
         return Err(RhError::Conflict(msg.into()));
     }
 
-    conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
     record_auth_audit(
-        conn,
+        &tx,
         "admin_user_delete",
         &uname,
         Some(user_id),
         true,
         &format!("Cuenta eliminada por {}.", actor.username),
     )?;
+    tx.commit()?;
     list_users(conn, actor)
 }
 
