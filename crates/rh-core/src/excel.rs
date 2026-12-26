@@ -385,8 +385,7 @@ fn detect_header_row_and_map(
     if schema.is_empty() {
         return None;
     }
-    for row_idx in 0..rows.len().min(6) {
-        let row = &rows[row_idx];
+    for (row_idx, row) in rows.iter().enumerate().take(6) {
         let mut map: HashMap<String, usize> = HashMap::new();
         let mut detected_cols = Vec::new();
         for (idx, cell) in row.iter().enumerate() {
@@ -948,26 +947,30 @@ struct ParsedCiOutcome {
     missing_ci_occupied: bool,
 }
 
-fn parse_worker_ci_cell(
-    cell: &Data,
-    raw_text: &str,
+struct CiParseContext<'a> {
+    cell: &'a Data,
+    raw_text: &'a str,
     vacant: bool,
     row_num: usize,
-    worker_name: &str,
-    worker_id: &str,
-    month_id: &str,
-    now: &str,
+    worker_name: &'a str,
+    worker_id: &'a str,
+    month_id: &'a str,
+    now: &'a str,
+}
+
+fn parse_worker_ci_cell(
+    ctx: &CiParseContext<'_>,
     row_errors: &mut Vec<String>,
     audit_items: &mut Vec<AuditItem>,
 ) -> ParsedCiOutcome {
-    let trimmed = raw_text.trim();
+    let trimmed = ctx.raw_text.trim();
     if trimmed.is_empty() {
-        if !vacant {
+        if !ctx.vacant {
             audit_items.push(AuditItem {
                 id: Uuid::new_v4().to_string(),
-                month_id: month_id.to_string(),
-                worker_id: Some(worker_id.to_string()),
-                worker_name: worker_name.to_string(),
+                month_id: ctx.month_id.to_string(),
+                worker_id: Some(ctx.worker_id.to_string()),
+                worker_name: ctx.worker_name.to_string(),
                 ci: String::new(),
                 kind: "missing_ci".to_string(),
                 severity: AuditSeverity::Error,
@@ -976,7 +979,7 @@ fn parse_worker_ci_cell(
                 current_value: String::new(),
                 suggested_value: None,
                 status: AuditStatus::Open,
-                created_at: now.to_string(),
+                created_at: ctx.now.to_string(),
             });
             return ParsedCiOutcome {
                 ci_string: String::new(),
@@ -989,7 +992,7 @@ fn parse_worker_ci_cell(
         };
     }
 
-    let ci_res = match cell {
+    let ci_res = match ctx.cell {
         Data::Float(f) => Ci11::from_excel_numeric(*f),
         Data::Int(i) => Ci11::from_excel_numeric(*i as f64),
         _ => Ci11::parse(trimmed),
@@ -1000,13 +1003,15 @@ fn parse_worker_ci_cell(
             missing_ci_occupied: false,
         },
         Err(e) => {
+            let row_num = ctx.row_num;
+            let worker_name = ctx.worker_name;
             let err_txt = format!("Fila {row_num}: CI inválido en '{worker_name}' ({e}).");
             row_errors.push(err_txt);
             audit_items.push(AuditItem {
                 id: Uuid::new_v4().to_string(),
-                month_id: month_id.to_string(),
-                worker_id: Some(worker_id.to_string()),
-                worker_name: worker_name.to_string(),
+                month_id: ctx.month_id.to_string(),
+                worker_id: Some(ctx.worker_id.to_string()),
+                worker_name: ctx.worker_name.to_string(),
                 ci: trimmed.to_string(),
                 kind: "invalid_ci".to_string(),
                 severity: AuditSeverity::Error,
@@ -1015,7 +1020,7 @@ fn parse_worker_ci_cell(
                 current_value: trimmed.to_string(),
                 suggested_value: None,
                 status: AuditStatus::Open,
-                created_at: now.to_string(),
+                created_at: ctx.now.to_string(),
             });
             ParsedCiOutcome {
                 ci_string: trimmed.to_string(),
@@ -1131,14 +1136,16 @@ fn parse_sheet_rows_by_headers(
         }
 
         let ci_outcome = parse_worker_ci_cell(
-            col_d_cell,
-            &col_d_text,
-            vacant,
-            idx + 1,
-            &worker_name,
-            &worker_id,
-            month_id,
-            &now,
+            &CiParseContext {
+                cell: col_d_cell,
+                raw_text: &col_d_text,
+                vacant,
+                row_num: idx + 1,
+                worker_name: &worker_name,
+                worker_id: &worker_id,
+                month_id,
+                now: &now,
+            },
             &mut row_errors,
             &mut audit_items,
         );
@@ -1488,14 +1495,16 @@ fn parse_sheet_rows_positional(
         }
 
         let ci_outcome = parse_worker_ci_cell(
-            col_d_cell,
-            &col_d_text,
-            vacant,
-            idx + 1,
-            &worker_name,
-            &worker_id,
-            month_id,
-            &now,
+            &CiParseContext {
+                cell: col_d_cell,
+                raw_text: &col_d_text,
+                vacant,
+                row_num: idx + 1,
+                worker_name: &worker_name,
+                worker_id: &worker_id,
+                month_id,
+                now: &now,
+            },
             &mut row_errors,
             &mut audit_items,
         );
@@ -1980,7 +1989,6 @@ pub fn import_workbook_with_options(
             }
         }
 
-        let target_month_id: String;
         let existing_month_id: Option<String> = if options.import_month {
             conn.query_row(
                 "SELECT month_id FROM months WHERE period = ?1",
@@ -1992,13 +2000,13 @@ pub fn import_workbook_with_options(
             None
         };
 
-        if options.import_month && !is_replace {
-            target_month_id = existing_month_id
+        let target_month_id = if options.import_month && !is_replace {
+            existing_month_id
                 .clone()
-                .unwrap_or_else(|| format!("m-{}", Uuid::new_v4()));
+                .unwrap_or_else(|| format!("m-{}", Uuid::new_v4()))
         } else {
-            target_month_id = format!("m-{}", Uuid::new_v4());
-        }
+            format!("m-{}", Uuid::new_v4())
+        };
 
         let mut parsed = read_sheet_for_import_with_schema(
             excel_path,
@@ -2008,7 +2016,7 @@ pub fn import_workbook_with_options(
             &schema,
         )?;
 
-        if let Some(ref area) = options
+        if let Some(area) = options
             .legacy_cuadro_area
             .as_ref()
             .map(|s| s.trim())
@@ -2016,7 +2024,7 @@ pub fn import_workbook_with_options(
         {
             for w in &mut parsed.workers {
                 if w.es_cuadro && w.estamento == "Sin clasificar" {
-                    w.estamento = (*area).to_string();
+                    w.estamento = area.to_string();
                 }
             }
         }
