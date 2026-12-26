@@ -366,7 +366,9 @@ fn match_header_alias(norm: &str) -> Option<&'static str> {
         "cert. medico" | "certificado medico" | "cert_medico" | "certificado_medico" => {
             Some("certificado_medico")
         }
-        "lic. maternidad" | "licencia maternidad" | "licencia de maternidad"
+        "lic. maternidad"
+        | "licencia maternidad"
+        | "licencia de maternidad"
         | "licencia_maternidad" => Some("licencia_maternidad"),
         "plaza cubierta" | "plaza_ocupada" | "plaza ocupada" | "cubierta" => {
             Some("__plaza_ocupada")
@@ -1329,8 +1331,7 @@ fn parse_sheet_rows_by_headers(
         let en_mision = cell_at(header_map, row, "__en_mision")
             .and_then(|c| parse_bool_cell(c).ok().flatten())
             .unwrap_or_else(|| {
-                vinculo.to_lowercase().contains("misión")
-                    || col_e.to_lowercase().contains("misión")
+                vinculo.to_lowercase().contains("misión") || col_e.to_lowercase().contains("misión")
             });
         let es_cuadro = cell_at(header_map, row, "es_cuadro")
             .and_then(|c| parse_bool_cell(c).ok().flatten())
@@ -1405,8 +1406,12 @@ fn parse_sheet_rows_positional(
     let idx_cargo = resolve_col_index("cargo", 4, overrides);
     let idx_antig_anios = resolve_col_index("antig_anios", 6, overrides);
     let idx_total_z = resolve_col_index("total_calculado", 25, overrides);
-    let opt_idx_card = overrides.get("id_tarjeta").and_then(|s| excel_col_to_index(s));
-    let opt_idx_cuadro = overrides.get("es_cuadro").and_then(|s| excel_col_to_index(s));
+    let opt_idx_card = overrides
+        .get("id_tarjeta")
+        .and_then(|s| excel_col_to_index(s));
+    let opt_idx_cuadro = overrides
+        .get("es_cuadro")
+        .and_then(|s| excel_col_to_index(s));
 
     for (idx, row) in rows.iter().enumerate().skip(2) {
         let get = |c: usize| row.get(c).unwrap_or(&Data::Empty);
@@ -1853,7 +1858,11 @@ fn assign_missing_card_ids_for_import(
          WHERE m.period LIKE ?1 AND w.id_tarjeta IS NOT NULL",
     )?;
     for row in stmt.query_map(params![year_like], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     })? {
         let (ci, plaza, cid) = row?;
         used_ids.insert(cid);

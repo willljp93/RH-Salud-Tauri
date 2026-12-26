@@ -3,9 +3,9 @@ use std::sync::Mutex;
 
 use rh_core::audit::{list_audit_items, update_audit_status};
 use rh_core::auth::{
-    admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin, change_password,
-    get_system_ui_settings, list_auth_audit_logs, list_login_profiles, list_users, login_session,
-    logout_session, needs_first_run_setup, record_auth_audit, require_admin,
+    admin_delete_user, admin_reset_user_password, admin_save_user, bootstrap_admin,
+    change_password, get_system_ui_settings, list_auth_audit_logs, list_login_profiles, list_users,
+    login_session, logout_session, needs_first_run_setup, record_auth_audit, require_admin,
     require_password_changed, reset_password_with_recovery_code, save_system_ui_settings,
     update_own_avatar, validate_session,
 };
@@ -815,13 +815,16 @@ fn cmd_danger_reset_database(
 pub fn run() {
     let db_path = default_db_path().expect("No se pudo inicializar ruta en %LOCALAPPDATA%");
     let conn = open_database(&db_path).expect("No se pudo abrir base SQLite");
-    let initial_bounds = get_window_state(&conn).ok().flatten().unwrap_or(WindowStateConfig {
-        width: 1366,
-        height: 768,
-        x: None,
-        y: None,
-        maximized: true,
-    });
+    let initial_bounds = get_window_state(&conn)
+        .ok()
+        .flatten()
+        .unwrap_or(WindowStateConfig {
+            width: 1366,
+            height: 768,
+            x: None,
+            y: None,
+            maximized: true,
+        });
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
