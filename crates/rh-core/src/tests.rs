@@ -1477,7 +1477,8 @@ fn febrero_a_aa_double_header_hidden_cols_large_sheet_and_sha_check() {
     assert!(summary[0].backup_path.is_some());
 
     let schema = get_schema(&conn).unwrap();
-    let ab_schema = schema.iter().find(|c| c.key == "imp_bono_guardias").unwrap();
+    let ab_key = "imp_bono_guardias";
+    let ab_schema = schema.iter().find(|c| c.key == ab_key).unwrap();
     assert_eq!(ab_schema.field_type, FieldType::Money);
     assert!(!schema.iter().any(|c| c.excel_col.as_deref() == Some("AA")));
 
@@ -1756,12 +1757,9 @@ fn closed_months_danger_confirmations_and_cross_year_card_isolation() {
 
     // Mes 2026-01 ocupado con otro ID, luego cerrado
     let m26_jan = create_empty_month(&conn, &admin, "2026-01", "Enero 2026").unwrap();
-    let w_jan = save_worker(
-        &mut conn,
-        &admin,
-        sample_worker("", &m26_jan.month_id, "81010154321", "Plantilla", "Plantilla"),
-    )
-    .unwrap();
+    let jan_mid = &m26_jan.month_id;
+    let w_jan_in = sample_worker("", jan_mid, "81010154321", "Plantilla", "Plantilla");
+    let w_jan = save_worker(&mut conn, &admin, w_jan_in).unwrap();
     assert_eq!(w_jan.id_tarjeta, Some(1));
 
     let tx = conn.transaction().unwrap();
@@ -1894,7 +1892,8 @@ fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
     assert!(cats.iter().any(|c| c.id == "cat-exp-area"));
 
     let m_open = create_empty_month(&conn, &admin, "2026-04", "Abril 2026").unwrap();
-    let mut w_exp = sample_worker("", &m_open.month_id, "83030312345", "Plantilla", "Plantilla");
+    let open_mid = &m_open.month_id;
+    let mut w_exp = sample_worker("", open_mid, "83030312345", "Plantilla", "Plantilla");
     w_exp.estamento = "Área Temporal".into();
     w_exp.es_cuadro = true;
     save_worker(&mut conn, &admin, w_exp).unwrap();
@@ -2020,7 +2019,11 @@ fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
     });
     save_dashboard_widgets(&mut conn, &admin, widgets).unwrap();
     let dash = compute_dashboard_summary(&conn, &m_may.month_id, None).unwrap();
-    let c_kpi = dash.kpis.iter().find(|k| k.widget_id == "kpi-trab").unwrap();
+    let c_kpi = dash
+        .kpis
+        .iter()
+        .find(|k| k.widget_id == "kpi-trab")
+        .unwrap();
     assert_eq!(c_kpi.value, 3);
     let ch = dash
         .charts
@@ -2057,7 +2060,13 @@ fn catalog_and_schema_protections_with_approved_positions_and_dashboard() {
     )
     .unwrap();
     let m_closed = create_empty_month(&conn, &admin, "2026-07", "Julio 2026").unwrap();
-    let mut wc = sample_worker("", &m_closed.month_id, "87010112345", "Plantilla", "Plantilla");
+    let mut wc = sample_worker(
+        "",
+        &m_closed.month_id,
+        "87010112345",
+        "Plantilla",
+        "Plantilla",
+    );
     wc.fields
         .insert("ext_bono_cierre".into(), serde_json::json!(7));
     save_worker(&mut conn, &admin, wc).unwrap();
@@ -2159,18 +2168,14 @@ fn migration_v5_dedups_card_ids_and_locks_base_schema() {
     run_migrations(&conn).unwrap();
 
     let card1: Option<i64> = conn
-        .query_row(
-            "SELECT id_tarjeta FROM workers WHERE id = 'w1'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT id_tarjeta FROM workers WHERE id = 'w1'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let card2: Option<i64> = conn
-        .query_row(
-            "SELECT id_tarjeta FROM workers WHERE id = 'w2'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT id_tarjeta FROM workers WHERE id = 'w2'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(card1, Some(7));
     assert_eq!(card2, None);
@@ -2221,7 +2226,10 @@ fn export_experimental_area_hidden_col_and_formulas_roundtrip() {
     assert_eq!(analysis[0].total_calculated_cents.0, 492_500);
     assert_eq!(analysis[0].total_excel_cents.0, 492_500);
     assert_eq!(analysis[0].reconciliation_diff_cents.0, 0);
-    assert_eq!(analysis[0].preview_workers[0].estamento, "Área Experimental");
+    assert_eq!(
+        analysis[0].preview_workers[0].estamento,
+        "Área Experimental"
+    );
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
